@@ -1,34 +1,73 @@
 import type { EarningsBasis } from "../api";
-import { isManager, loadMyProfile } from "../agency";
+import {
+  deleteShift,
+  isManager,
+  loadMyProfile,
+  readLocalDismissedShifts,
+  type LocalDismissedShift,
+} from "../agency";
 import { shiftLabel } from "../shifts";
 import { supabase } from "../supabase";
 import { roundMoney } from "./format";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts, type ZonedParts } from "./timeZone";
 
-export type ReportRangeId = "today" | "month" | "days90" | "year" | "all";
+export type ReportRangeId = "today" | "yesterday" | "week" | "month" | "days90" | "year" | "all";
 
 export const REPORT_RANGES: { id: ReportRangeId; label: string }[] = [
   { id: "today", label: "Hoy" },
-  { id: "month", label: "This month" },
-  { id: "days90", label: "90 days" },
-  { id: "year", label: "This year" },
-  { id: "all", label: "All" },
+  { id: "yesterday", label: "Ayer" },
+  { id: "week", label: "Esta semana" },
+  { id: "month", label: "Este mes" },
+  { id: "days90", label: "90 días" },
+  { id: "year", label: "Este año" },
+  { id: "all", label: "Todo" },
 ];
+
+export type ChatterModelBreakdown = {
+  id: string;
+  modelId: string;
+  accountName: string;
+  sales: number;
+  salesCount: number;
+};
+
+export type ChatterSummaryRow = {
+  id: string;
+  name: string;
+  schedule: string;
+  sales: number;
+  salesCount: number;
+  shifts: number;
+  workedMinutes: number;
+  modelsCount: number;
+  models: ChatterModelBreakdown[];
+};
+
+export type ChatterShiftGroup = {
+  id: string;
+  shiftId: string;
+  chatterUserId: string;
+  chatterName: string;
+  shiftStart: string;
+  shiftEnd: string | null;
+  scheduleLabel: string;
+  status: "active" | "completed";
+  sales: number;
+  salesCount: number;
+  workedMinutes: number;
+  accountsCount: number;
+  models: ChatterModelBreakdown[];
+};
 
 export type EmployeeReport = {
   labels: string[];
   series: { id: string; name: string; values: number[] }[];
-  ranking: { id: string; name: string }[];
+  ranking: { id: string; name: string; amount: number }[];
   totalSales: number;
-  unlockRate: null;
-  averageReplySeconds: null;
-  scheduledHours: null;
-  rows: {
-    id: string;
-    name: string;
-    sales: number;
-    unlockRatio: null;
-  }[];
+  totalWorkedMinutes: number;
+  totalShifts: number;
+  rows: ChatterSummaryRow[];
+  shiftGroups: ChatterShiftGroup[];
 };
 
 export type CreatorReport = {
@@ -60,6 +99,20 @@ type SalePoint = {
   gross: number;
   net: number;
   at: string;
+  modelId?: string;
+  fanId?: string;
+  category?: string;
+  sourceId?: string | null;
+};
+
+type ModelSaleTxRow = {
+  modelId: string;
+  txId: string;
+  fanId: string;
+  category: "ppv" | "tip";
+  gross: number;
+  net: number;
+  at: string;
 };
 
 type ModelEarningRow = {
@@ -74,12 +127,45 @@ type Bucket = { key: string; label: string };
 
 const REPORT_CACHE_TTL_MS = 8_000;
 
+/**
+ * Hard launch cutoffs:
+ * - Droppers: nothing on or before 2026-11-25 (only >= 2026-11-26 00:00:00 in the report timezone).
+ * - Chatters: nothing on or before 2026-11-26 (only >= 2026-11-27 00:00:00 in the report timezone).
+ */
+function dropperMinDate(timeZone: string): Date {
+  return zonedDate(2026, 11, 26, 0, 0, 0, timeZone);
+}
+
+function chatterMinDate(timeZone: string): Date {
+  return zonedDate(2026, 11, 27, 0, 0, 0, timeZone);
+}
+
+function clampMinIso(from: string | null, minDate: Date): string {
+  if (!from) return minDate.toISOString();
+  const fromMs = new Date(from).getTime();
+  if (!Number.isFinite(fromMs) || fromMs < minDate.getTime()) {
+    return minDate.toISOString();
+  }
+  return from;
+}
+
+function isShiftUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+}
+
 let employeeCache: {
   key: string;
   at: number;
+  inputs: EmployeeReportInputs;
+} | null = null;
+
+type EmployeeReportInputs = {
   chatters: { id: string; name: string }[];
   sales: SalePoint[];
-} | null = null;
+  slotsByChatter: Map<string, ScheduleSlot[]>;
+  accountsByChatter: Map<string, AssignedAccount[]>;
+  shifts: DropperShiftRow[];
+};
 
 let creatorCache: {
   key: string;
@@ -94,22 +180,103 @@ export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBa
   if (!profile) throw new Error("No hay una sesión activa");
   const cacheKey = `${profile.id}:${range}:${timeZone}`;
   if (employeeCache && employeeCache.key === cacheKey && Date.now() - employeeCache.at < REPORT_CACHE_TTL_MS) {
-    return buildEmployeeReport({
-      range,
-      basis,
-      timeZone,
-      chatters: employeeCache.chatters,
-      sales: employeeCache.sales,
-    });
+    return buildEmployeeReport({ range, basis, timeZone, ...employeeCache.inputs });
   }
 
   const manager = isManager(profile.role);
-  const [chatters, sales] = await Promise.all([
-    manager ? listActiveChatters() : Promise.resolve([]),
+  const chatters = manager
+    ? await listActiveChatters()
+    : profile.role === "chatter"
+      ? [{ id: profile.id, name: displayName(profile.full_name, profile.username) }]
+      : [];
+  const chatterIds = chatters.map((chatter) => chatter.id);
+
+  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx] = await Promise.all([
     listChatterSales(range, timeZone, manager ? null : profile.id),
+    listScheduleSlots(chatterIds),
+    listAssignedAccounts(chatterIds),
+    listChatterShifts(chatterIds, range, timeZone),
+    chatterIds.length > 0 ? listModelSaleTransactions(range, timeZone) : Promise.resolve([]),
   ]);
-  employeeCache = { key: cacheKey, at: Date.now(), chatters, sales };
-  return buildEmployeeReport({ range, basis, timeZone, chatters, sales });
+
+  const sales = mergeAttributedModelSales({
+    chatters,
+    recordedSales,
+    modelSaleTx,
+    slotsByChatter,
+    accountsByChatter,
+    shifts: chatterShifts,
+    timeZone,
+  });
+
+  const inputs: EmployeeReportInputs = {
+    chatters,
+    sales,
+    slotsByChatter,
+    accountsByChatter,
+    shifts: chatterShifts,
+  };
+  employeeCache = { key: cacheKey, at: Date.now(), inputs };
+  return buildEmployeeReport({ range, basis, timeZone, ...inputs });
+}
+
+export function invalidateEmployeeReportCache(): void {
+  employeeCache = null;
+}
+
+export async function deleteChatterShift(group: ChatterShiftGroup): Promise<void> {
+  await deleteShift(group.shiftId);
+  employeeCache = null;
+}
+
+/**
+ * Chatter ranking for an arbitrary window (used by the Dashboard "Empleados" card).
+ * Merges recorded public.sales with real model_transactions attributed through
+ * assignment + schedule + check-in, so it matches Employee Reports.
+ */
+export async function loadChatterRankings(
+  window: { from: string; to: string },
+  timeZone: string,
+): Promise<{ net: { employeeId: string; name: string; amount: number }[]; gross: { employeeId: string; name: string; amount: number }[] }> {
+  const profile = await loadMyProfile();
+  if (!profile) return { net: [], gross: [] };
+  const manager = isManager(profile.role);
+  const chatters = manager
+    ? await listActiveChatters()
+    : profile.role === "chatter"
+      ? [{ id: profile.id, name: displayName(profile.full_name, profile.username) }]
+      : [];
+  const chatterIds = chatters.map((chatter) => chatter.id);
+  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx] = await Promise.all([
+    listChatterSales(window, timeZone, manager ? null : profile.id),
+    listScheduleSlots(chatterIds),
+    listAssignedAccounts(chatterIds),
+    listChatterShifts(chatterIds, window, timeZone),
+    chatterIds.length > 0 ? listModelSaleTransactions(window, timeZone) : Promise.resolve([]),
+  ]);
+  const sales = mergeAttributedModelSales({
+    chatters,
+    recordedSales,
+    modelSaleTx,
+    slotsByChatter,
+    accountsByChatter,
+    shifts: chatterShifts,
+    timeZone,
+  });
+  const totals = new Map<string, { name: string; gross: number; net: number }>();
+  for (const sale of sales) {
+    if (sale.role !== "chatter") continue;
+    const current = totals.get(sale.employeeId) ?? { name: sale.name, gross: 0, net: 0 };
+    current.gross = roundMoney(current.gross + (Number.isFinite(sale.gross) ? sale.gross : 0));
+    current.net = roundMoney(current.net + (Number.isFinite(sale.net) ? sale.net : 0));
+    totals.set(sale.employeeId, current);
+  }
+  const rank = (pick: "gross" | "net") =>
+    [...totals.entries()]
+      .map(([employeeId, row]) => ({ employeeId, name: row.name, amount: row[pick] }))
+      .filter((row) => row.amount > 0)
+      .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name, "es"));
+  return { net: rank("net"), gross: rank("gross") };
 }
 
 export function buildEmployeeReport(input: {
@@ -118,8 +285,25 @@ export function buildEmployeeReport(input: {
   timeZone: string;
   chatters: { id: string; name: string }[];
   sales: SalePoint[];
+  slotsByChatter?: Map<string, ScheduleSlot[]>;
+  accountsByChatter?: Map<string, AssignedAccount[]>;
+  shifts?: DropperShiftRow[];
+  now?: Date;
 }): EmployeeReport {
-  const salesByChatter = input.sales.filter((sale) => sale.role === "chatter" && Number.isFinite(new Date(sale.at).getTime()));
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+  const slotsByChatter = input.slotsByChatter ?? new Map<string, ScheduleSlot[]>();
+  const accountsByChatter = input.accountsByChatter ?? new Map<string, AssignedAccount[]>();
+  const minChatterMs = chatterMinDate(input.timeZone).getTime();
+  const { from, to } = queryWindow(input.range, input.timeZone, now);
+  const rangeStartMs = Math.max(from ? new Date(from).getTime() : minChatterMs, minChatterMs);
+  const rangeEndMs = new Date(to).getTime();
+
+  const salesByChatter = input.sales.filter((sale) => {
+    if (sale.role !== "chatter") return false;
+    const ms = new Date(sale.at).getTime();
+    return Number.isFinite(ms) && ms >= minChatterMs && ms >= rangeStartMs && ms < rangeEndMs;
+  });
   const granularity = resolveBucketGranularity(
     input.range,
     salesByChatter.map((sale) => sale.at),
@@ -128,24 +312,133 @@ export function buildEmployeeReport(input: {
   const keys = salesByChatter
     .map((sale) => bucketKeyFor(granularity, sale.at, input.timeZone))
     .filter((key): key is string => Boolean(key));
-  const buckets = collectBuckets(input.range, keys, input.timeZone, granularity);
-  const byEmployee = new Map<string, { name: string; total: number; byBucket: Map<string, number> }>();
+  const buckets = collectBuckets(input.range, keys, input.timeZone, granularity, now);
 
-  for (const chatter of input.chatters) {
-    byEmployee.set(chatter.id, { name: chatter.name, total: 0, byBucket: new Map() });
+  const modelNames = new Map<string, string>();
+  for (const accounts of accountsByChatter.values()) {
+    for (const account of accounts) modelNames.set(account.modelId, account.name);
   }
+  const modelName = (modelId: string | undefined) => (modelId ? modelNames.get(modelId) : undefined) ?? "Cuenta";
+
+  type Agg = {
+    name: string;
+    total: number;
+    count: number;
+    byBucket: Map<string, number>;
+    byModel: Map<string, { sales: number; count: number }>;
+  };
+  const byEmployee = new Map<string, Agg>();
+  const ensure = (id: string, name: string): Agg => {
+    const existing = byEmployee.get(id);
+    if (existing) {
+      if (name) existing.name = name;
+      return existing;
+    }
+    const created: Agg = { name, total: 0, count: 0, byBucket: new Map(), byModel: new Map() };
+    byEmployee.set(id, created);
+    return created;
+  };
+  for (const chatter of input.chatters) ensure(chatter.id, chatter.name);
+
+  // Real check-in shifts that overlap the range.
+  const shiftsInRange = (input.shifts ?? [])
+    .map((shift) => {
+      const startMs = new Date(shift.clockIn).getTime();
+      const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
+      return { shift, startMs, endMs: Number.isFinite(endRaw) ? endRaw : nowMs };
+    })
+    .filter(({ startMs, endMs }) => Number.isFinite(startMs) && startMs >= minChatterMs && endMs > rangeStartMs && startMs < rangeEndMs);
+
+  type ShiftAgg = {
+    shift: DropperShiftRow;
+    startMs: number;
+    endMs: number;
+    windowStart: number | null;
+    windowEnd: number | null;
+    scheduleLabel: string;
+    sales: number;
+    count: number;
+    byModel: Map<string, { sales: number; count: number }>;
+  };
+  const shiftAggs: ShiftAgg[] = shiftsInRange.map(({ shift, startMs, endMs }) => {
+    const win = findShiftScheduleWindow(startMs, endMs, slotsByChatter.get(shift.userId) ?? [], input.timeZone);
+    return {
+      shift,
+      startMs,
+      endMs,
+      windowStart: win?.start ?? null,
+      windowEnd: win?.end ?? null,
+      scheduleLabel: win?.label ?? summarizeSlots(slotsByChatter.get(shift.userId) ?? []),
+      sales: 0,
+      count: 0,
+      byModel: new Map(),
+    };
+  });
+  const shiftsByUser = new Map<string, ShiftAgg[]>();
+  for (const agg of shiftAggs) {
+    const list = shiftsByUser.get(agg.shift.userId) ?? [];
+    list.push(agg);
+    shiftsByUser.set(agg.shift.userId, list);
+  }
+
+  const addModel = (map: Map<string, { sales: number; count: number }>, modelId: string, amount: number) => {
+    const current = map.get(modelId) ?? { sales: 0, count: 0 };
+    current.sales = roundMoney(current.sales + amount);
+    current.count += 1;
+    map.set(modelId, current);
+  };
 
   for (const sale of salesByChatter) {
     const raw = input.basis === "net" ? sale.net : sale.gross;
     if (!Number.isFinite(raw)) continue;
     const amount = roundMoney(raw);
+    const saleMs = new Date(sale.at).getTime();
     const key = bucketKeyFor(granularity, sale.at, input.timeZone);
-    const current = byEmployee.get(sale.employeeId) ?? { name: sale.name, total: 0, byBucket: new Map() };
-    current.name = sale.name || current.name;
+    const current = ensure(sale.employeeId, sale.name);
     current.total = roundMoney(current.total + amount);
+    current.count += 1;
     if (key) current.byBucket.set(key, roundMoney((current.byBucket.get(key) ?? 0) + amount));
-    byEmployee.set(sale.employeeId, current);
+    const modelKey = sale.modelId || "unassigned";
+    addModel(current.byModel, modelKey, amount);
+
+    const userShifts = shiftsByUser.get(sale.employeeId) ?? [];
+    const target =
+      userShifts.find((agg) => saleMs >= agg.startMs - 60_000 && saleMs <= agg.endMs + 60_000) ??
+      userShifts.find(
+        (agg) => agg.windowStart !== null && agg.windowEnd !== null && saleMs >= agg.windowStart && saleMs < agg.windowEnd,
+      );
+    if (target) {
+      target.sales = roundMoney(target.sales + amount);
+      target.count += 1;
+      addModel(target.byModel, modelKey, amount);
+    }
   }
+
+  const workedMinutesOf = (agg: ShiftAgg) => {
+    const start = Math.max(agg.startMs, rangeStartMs);
+    const end = Math.min(agg.endMs, rangeEndMs, nowMs);
+    return end > start ? Math.round((end - start) / 60_000) : 0;
+  };
+
+  const toBreakdown = (
+    map: Map<string, { sales: number; count: number }>,
+    prefix: string,
+    assigned: AssignedAccount[] = [],
+  ): ChatterModelBreakdown[] => {
+    const ids = new Set<string>([...assigned.map((account) => account.modelId), ...map.keys()]);
+    return [...ids]
+      .map((modelId) => {
+        const totals = map.get(modelId) ?? { sales: 0, count: 0 };
+        return {
+          id: `${prefix}:${modelId}`,
+          modelId,
+          accountName: modelId === "unassigned" ? "Sin cuenta" : modelName(modelId),
+          sales: totals.sales,
+          salesCount: totals.count,
+        };
+      })
+      .sort((a, b) => b.sales - a.sales || a.accountName.localeCompare(b.accountName, "es"));
+  };
 
   const ranked = [...byEmployee.entries()]
     .filter(([, row]) => row.total > 0)
@@ -157,24 +450,55 @@ export function buildEmployeeReport(input: {
     values: buckets.map((bucket) => row.byBucket.get(bucket.key) ?? 0),
   }));
 
-  const rows = [...byEmployee.entries()]
-    .map(([id, row]) => ({
-      id,
-      name: row.name,
-      sales: row.total,
-      unlockRatio: null,
-    }))
-    .sort((a, b) => b.sales - a.sales || a.name.localeCompare(b.name, "es"));
+  const rows: ChatterSummaryRow[] = [...byEmployee.entries()]
+    .map(([id, row]) => {
+      const userShifts = shiftsByUser.get(id) ?? [];
+      const assigned = accountsByChatter.get(id) ?? [];
+      const models = toBreakdown(row.byModel, id, assigned);
+      return {
+        id,
+        name: row.name,
+        schedule: summarizeSlots(slotsByChatter.get(id) ?? []),
+        sales: row.total,
+        salesCount: row.count,
+        shifts: userShifts.length,
+        workedMinutes: userShifts.reduce((sum, agg) => sum + workedMinutesOf(agg), 0),
+        modelsCount: assigned.length,
+        models,
+      };
+    })
+    .sort((a, b) => b.sales - a.sales || b.workedMinutes - a.workedMinutes || a.name.localeCompare(b.name, "es"));
+
+  const shiftGroups: ChatterShiftGroup[] = shiftAggs
+    .map((agg) => {
+      const assigned = accountsByChatter.get(agg.shift.userId) ?? [];
+      return {
+        id: agg.shift.id,
+        shiftId: agg.shift.id,
+        chatterUserId: agg.shift.userId,
+        chatterName: byEmployee.get(agg.shift.userId)?.name ?? "Chatter",
+        shiftStart: agg.shift.clockIn,
+        shiftEnd: agg.shift.clockOut,
+        scheduleLabel: agg.scheduleLabel,
+        status: agg.shift.status,
+        sales: agg.sales,
+        salesCount: agg.count,
+        workedMinutes: workedMinutesOf(agg),
+        accountsCount: assigned.length,
+        models: toBreakdown(agg.byModel, agg.shift.id, assigned),
+      };
+    })
+    .sort((a, b) => new Date(b.shiftStart).getTime() - new Date(a.shiftStart).getTime());
 
   return {
     labels: buckets.map((bucket) => bucket.label),
     series,
-    ranking: series.map((item) => ({ id: item.id, name: item.name })),
+    ranking: ranked.slice(0, 3).map(([id, row]) => ({ id, name: row.name, amount: row.total })),
     totalSales: roundMoney(rows.reduce((sum, row) => sum + row.sales, 0)),
-    unlockRate: null,
-    averageReplySeconds: null,
-    scheduledHours: null,
+    totalWorkedMinutes: rows.reduce((sum, row) => sum + row.workedMinutes, 0),
+    totalShifts: shiftGroups.length,
     rows,
+    shiftGroups,
   };
 }
 
@@ -218,7 +542,7 @@ export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBas
 
   const currentWin = queryWindow(range, timeZone);
   const prevWin = previousQueryWindow(range, timeZone);
-  const bucketKind = range === "today" || range === "month" ? "day" : "month";
+  const bucketKind = range === "today" || range === "yesterday" || range === "week" || range === "month" ? "day" : "month";
 
   const modelsPromise = supabase
     .from("models")
@@ -227,9 +551,10 @@ export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBas
     .order("handle", { ascending: true })
     .order("id", { ascending: true });
 
-  // For "today", use row-level query so we can render hourly buckets immediately without requiring an RPC migration.
+  // For "today" and "month", use row-level query so real timestamped transactions (00:00–23:59 local)
+  // always override coarse UTC 'chart:' rows even before SQL view migration is applied.
   const aggPromise =
-    range === "today"
+    range === "today" || range === "yesterday" || range === "week" || range === "month"
       ? Promise.resolve({ data: null, error: null })
       : supabase.rpc("creator_report_agg", {
           p_from: currentWin.from,
@@ -261,7 +586,7 @@ export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBas
           : prevWin.from
         : currentWin.from;
     const maxTo = prevWin && prevWin.to > currentWin.to ? prevWin.to : currentWin.to;
-    const allRows = await listModelEarnings(minFrom, maxTo);
+    const allRows = await listModelEarnings(minFrom, maxTo, timeZone);
     const curStart = currentWin.from ? new Date(currentWin.from).getTime() : null;
     const curEnd = new Date(currentWin.to).getTime();
     const prevStart = prevWin ? new Date(prevWin.from).getTime() : null;
@@ -467,13 +792,27 @@ function percentChange(current: number, previous: number): number | null {
   return roundMoney(((current - previous) / previous) * 100);
 }
 
-async function listModelEarnings(from: string | null, to: string): Promise<ModelEarningRow[]> {
+async function listModelEarnings(
+  from: string | null,
+  to: string,
+  timeZone = DEFAULT_TIME_ZONE,
+): Promise<ModelEarningRow[]> {
   const pageSize = 1000;
-  const rows: ModelEarningRow[] = [];
+  const rawRows: {
+    modelId: string;
+    txId: string;
+    type: string;
+    gross: number;
+    net: number;
+    at: string;
+    dayKey: string;
+  }[] = [];
+
   for (let page = 0; page < 50; page += 1) {
     let query = supabase
-      .from("model_earnings")
-      .select("id,model_id,type,gross_amount,net_amount,created_at")
+      .from("model_transactions")
+      .select("id,model_id,of_transaction_id,type,gross_amount,net_amount,created_at")
+      .neq("created_at", "1970-01-01T00:00:00Z")
       .order("created_at", { ascending: true })
       .order("id", { ascending: true })
       .range(page * pageSize, page * pageSize + pageSize - 1);
@@ -483,17 +822,62 @@ async function listModelEarnings(from: string | null, to: string): Promise<Model
     if (error) throw error;
     const batch = data ?? [];
     for (const row of batch) {
-      rows.push({
+      const at = row.created_at as string;
+      const date = new Date(at);
+      if (Number.isNaN(date.getTime())) continue;
+      const parts = zonedParts(date, timeZone);
+      rawRows.push({
         modelId: row.model_id as string,
+        txId: String(row.of_transaction_id ?? ""),
         type: String(row.type ?? ""),
         gross: Number(row.gross_amount ?? 0),
         net: Number(row.net_amount ?? 0),
-        at: row.created_at as string,
+        at,
+        dayKey: dayKeyFromParts(parts),
       });
     }
-    if (batch.length < pageSize) return rows;
+    if (batch.length < pageSize) break;
   }
-  return rows;
+
+  const earliestRealMsByModel = new Map<string, number>();
+  const realModelTypeDays = new Set<string>();
+  for (const row of rawRows) {
+    if (!row.txId.startsWith("chart:")) {
+      realModelTypeDays.add(`${row.modelId}:${row.type}:${row.dayKey}`);
+      const ms = new Date(row.at).getTime();
+      if (Number.isFinite(ms)) {
+        const prev = earliestRealMsByModel.get(row.modelId);
+        if (prev === undefined || ms < prev) {
+          earliestRealMsByModel.set(row.modelId, ms);
+        }
+      }
+    }
+  }
+
+  const nowParts = zonedParts(new Date(), timeZone);
+  const todayKey = dayKeyFromParts(nowParts);
+  const yesterdayKey = dayKeyFromParts(zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone));
+
+  const out: ModelEarningRow[] = [];
+  for (const row of rawRows) {
+    if (row.txId.startsWith("chart:")) {
+      if (row.dayKey === todayKey || row.dayKey === yesterdayKey) continue;
+      if (realModelTypeDays.has(`${row.modelId}:${row.type}:${row.dayKey}`)) continue;
+      const earliestRealMs = earliestRealMsByModel.get(row.modelId);
+      const rowMs = new Date(row.at).getTime();
+      if (earliestRealMs !== undefined && Number.isFinite(rowMs) && rowMs >= earliestRealMs - 24 * 3_600_000) {
+        continue;
+      }
+    }
+    out.push({
+      modelId: row.modelId,
+      type: row.type,
+      gross: row.gross,
+      net: row.net,
+      at: row.at,
+    });
+  }
+  return out;
 }
 
 export type DropperShiftRecord = {
@@ -627,12 +1011,13 @@ export async function loadDropperReport(range: ReportRangeId, timeZone: string):
     });
   }
 
-  const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote] = await Promise.all([
+  const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
     listScheduleSlots(ids),
     listAssignedAccounts(ids),
     listDropperShifts(ids, range, timeZone),
     listDropperActivity(range, timeZone),
     listRemoteDropperShiftRecords(ids, range, timeZone),
+    listDismissedDropperShifts(ids),
   ]);
   const report = buildDropperReport({
     range,
@@ -642,10 +1027,25 @@ export async function loadDropperReport(range: ReportRangeId, timeZone: string):
     accountsByPerson,
     shifts,
     storedRecords: storedRemote,
+    dismissedShifts,
     activity,
   });
   void persistDropperShiftEntriesIfChanged(report.shiftRecords, storedRemote);
   return report;
+}
+
+export async function deleteDropperShiftGroup(group: DropperShiftGroup): Promise<void> {
+  await deleteShift(group.shiftId, {
+    dropperUserId: group.dropperUserId,
+    shiftStart: group.shiftStart,
+    shiftEnd: group.shiftEnd,
+  });
+  const prefix = `${group.shiftId}:`;
+  for (const key of [...lastSavedShiftFingerprints.keys()]) {
+    if (key.startsWith(prefix)) {
+      lastSavedShiftFingerprints.delete(key);
+    }
+  }
 }
 
 export async function syncDropperShiftRecords(
@@ -666,18 +1066,32 @@ export function buildDropperReport(input: {
   accountsByPerson: Map<string, AssignedAccount[]>;
   shifts?: DropperShiftRow[];
   storedRecords?: DropperShiftRecord[];
+  dismissedShifts?: LocalDismissedShift[];
   activity: ActivityEvent[];
   now?: Date;
 }): DropperReport {
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
+  const minDropperMs = dropperMinDate(input.timeZone).getTime();
   const { from, to } = queryWindow(input.range, input.timeZone, now);
-  const rangeStartMs = from ? new Date(from).getTime() : null;
+  const rawRangeStartMs = from ? new Date(from).getTime() : null;
+  const rangeStartMs =
+    rawRangeStartMs === null ? minDropperMs : Math.max(rawRangeStartMs, minDropperMs);
   const rangeEndMs = new Date(to).getTime();
-  const inRange = (ms: number) => (rangeStartMs === null || ms >= rangeStartMs) && ms < rangeEndMs;
+
+  const dismissedKeySet = new Set<string>();
+  for (const dismissed of input.dismissedShifts ?? []) {
+    if (!dismissed.dropperUserId || !dismissed.shiftKey) continue;
+    dismissedKeySet.add(`${dismissed.dropperUserId}:${dismissed.shiftKey}`);
+  }
+  const isShiftDismissed = (dropperUserId: string, shiftId: string): boolean =>
+    dismissedKeySet.has(`${dropperUserId}:${shiftId}`);
 
   const peopleById = new Map(input.people.map((person) => [person.id, person]));
-  const counted = input.activity.filter((event) => Number.isFinite(new Date(event.at).getTime()));
+  const counted = input.activity.filter((event) => {
+    const ms = new Date(event.at).getTime();
+    return Number.isFinite(ms) && ms >= minDropperMs;
+  });
 
   const dropperSummaries = new Map<
     string,
@@ -767,14 +1181,17 @@ export function buildDropperReport(input: {
     return entry;
   };
 
-  // 1. Seed one record per actual shift × assigned account.
+  // 1. Seed one record per actual check-in shift × assigned account (never invent past unclocked shifts).
   for (const shift of input.shifts ?? []) {
     const person = peopleById.get(shift.userId);
     if (!person) continue;
     const startMs = new Date(shift.clockIn).getTime();
-    if (!Number.isFinite(startMs)) continue;
+    if (!Number.isFinite(startMs) || startMs < minDropperMs) continue;
     const rawEndMs = shift.clockOut ? new Date(shift.clockOut).getTime() : null;
     const endMs = rawEndMs && Number.isFinite(rawEndMs) ? rawEndMs : Math.max(nowMs, startMs);
+    if (startMs >= rangeEndMs) continue;
+    if (shift.status !== "active" && endMs < rangeStartMs) continue;
+    if (isShiftDismissed(person.id, shift.id)) continue;
     const slots = input.slotsByPerson.get(person.id) ?? [];
     const slotMatch = findShiftScheduleWindow(startMs, endMs, slots, input.timeZone);
     const scheduleLabel = slotMatch?.label || summarizeSlots(slots);
@@ -853,75 +1270,27 @@ export function buildDropperReport(input: {
     return bySchedule[0];
   };
 
-  const ensureScheduledShift = (
-    person: { id: string; name: string },
+  const findMatchingShiftForPost = (
+    personId: string,
     account: AssignedAccount,
-    when: Date,
-    allowUnscheduledFallback: boolean,
-    forFans = false,
+    whenMs: number,
   ): MutableShiftEntry | null => {
-    const slots = input.slotsByPerson.get(person.id) ?? [];
-    const window = shiftWindow(when, slots, input.timeZone, forFans);
-    if (window) {
-      const startIso = new Date(window.start).toISOString();
-      const endIso = new Date(window.end).toISOString();
-      const shiftId = `sched:${person.id}:${startIso}`;
-      const id = `${shiftId}:${account.modelId || "unassigned"}`;
-      return registerShiftEntry({
-        id,
-        shiftId,
-        dropperUserId: person.id,
-        dropperName: person.name,
-        modelId: account.modelId,
-        accountName: account.name,
-        shiftStart: startIso,
-        shiftEnd: window.end <= nowMs ? endIso : null,
-        scheduleLabel: window.label,
-        status: window.end <= nowMs ? "completed" : "active",
-        publicationsCount: 0,
-        subscriptionsCount: 0,
-        isActualShift: false,
-        startMs: window.start,
-        endMs: window.end,
-        slotStartMs: window.start,
-        slotEndMs: window.end,
-        fanSlotEndMs: window.fanEnd,
-        livePosts: 0,
-        liveFans: 0,
-      });
-    }
-    if (!allowUnscheduledFallback) return null;
-    const parts = zonedParts(when, input.timeZone);
-    const dayStart = zonedDate(parts.year, parts.month, parts.day, 0, 0, 0, input.timeZone);
-    const dayEnd = addZonedDays(parts, 1, input.timeZone);
-    const dayKey = dayKeyFromParts(parts);
-    const shiftId = `day:${person.id}:${dayKey}`;
-    const id = `${shiftId}:${account.modelId || "unassigned"}`;
-    return registerShiftEntry({
-      id,
-      shiftId,
-      dropperUserId: person.id,
-      dropperName: person.name,
-      modelId: account.modelId,
-      accountName: account.name,
-      shiftStart: when.toISOString(),
-      shiftEnd: dayEnd.getTime() <= nowMs ? dayEnd.toISOString() : null,
-      scheduleLabel: summarizeSlots(slots),
-      status: dayEnd.getTime() <= nowMs ? "completed" : "active",
-      publicationsCount: 0,
-      subscriptionsCount: 0,
-      isActualShift: false,
-      startMs: dayStart.getTime(),
-      endMs: dayEnd.getTime(),
-      slotStartMs: null,
-      slotEndMs: null,
-      fanSlotEndMs: null,
-      livePosts: 0,
-      liveFans: 0,
-    });
+    const direct = findMatchingActualShift(personId, account, whenMs);
+    if (direct) return direct;
+    const bySchedule = (actualShiftsByPerson.get(personId) ?? []).filter(
+      (entry) =>
+        entry.modelId === account.modelId &&
+        entry.slotStartMs !== null &&
+        entry.slotEndMs !== null &&
+        whenMs >= entry.slotStartMs &&
+        whenMs <= Math.max(entry.slotEndMs, entry.endMs) + 60_000,
+    );
+    if (bySchedule.length === 0) return null;
+    bySchedule.sort((a, b) => a.startMs - b.startMs);
+    return bySchedule[0];
   };
 
-  // 2. Attribute publications to shifts.
+  // 2. Attribute publications ONLY to real check-in shifts (never synthesize unclocked shifts).
   for (const event of counted) {
     if (event.kind !== "post") continue;
     const when = new Date(event.at);
@@ -943,26 +1312,15 @@ export function buildDropperReport(input: {
       if (!person) continue;
       const account = resolveAccountForEvent(authorId, event.modelId);
       ensureDropperAccount(authorId, person.name, account);
-      const actualShift = findMatchingActualShift(authorId, account, whenMs);
+      const actualShift = findMatchingShiftForPost(authorId, account, whenMs);
       if (actualShift) {
         actualShift.livePosts += 1;
         actualShift.publicationsCount = actualShift.livePosts;
-      } else if (inRange(whenMs)) {
-        const scheduledShift = ensureScheduledShift(
-          person,
-          account,
-          when,
-          event.authorUserId === authorId,
-        );
-        if (scheduledShift) {
-          scheduledShift.livePosts += 1;
-          scheduledShift.publicationsCount = scheduledShift.livePosts;
-        }
       }
     }
   }
 
-  // 3. Attribute fan subscriptions arriving during a dropper's active/completed shift or scheduled hours & chart timestamps.
+  // 3. Attribute fan subscriptions ONLY to real check-in shifts & chart timestamps.
   const chartFanEvents: { dropperId: string; at: string; count: number }[] = [];
   for (const event of counted) {
     if (event.kind !== "fan") continue;
@@ -977,36 +1335,23 @@ export function buildDropperReport(input: {
         actualShift.liveFans += 1;
         actualShift.subscriptionsCount = actualShift.liveFans;
         chartFanEvents.push({ dropperId: person.id, at: event.at, count: 1 });
-        continue;
-      }
-      const window = shiftWindow(when, input.slotsByPerson.get(person.id) ?? [], input.timeZone, true);
-      const windowOverlapsRange =
-        window !== null &&
-        (rangeStartMs === null
-          ? window.start < rangeEndMs
-          : window.start < rangeEndMs && window.fanEnd > rangeStartMs);
-      if (inRange(whenMs) || windowOverlapsRange) {
-        const scheduledShift = ensureScheduledShift(person, account, when, false, true);
-        if (scheduledShift) {
-          scheduledShift.liveFans += 1;
-          scheduledShift.subscriptionsCount = scheduledShift.liveFans;
-          chartFanEvents.push({ dropperId: person.id, at: event.at, count: 1 });
-        }
       }
     }
   }
 
-  // 4. Merge persisted shift records from Supabase so saved shifts are never lost.
+  // 4. Merge persisted real shift records from Supabase (>= 2026-11-26 only).
   for (const stored of input.storedRecords ?? []) {
     if (!peopleById.has(stored.dropperUserId)) continue;
+    if (!isShiftUuid(stored.shiftId)) continue;
     const person = peopleById.get(stored.dropperUserId)!;
     const startMs = new Date(stored.shiftStart).getTime();
-    if (!Number.isFinite(startMs)) continue;
+    if (!Number.isFinite(startMs) || startMs < minDropperMs) continue;
     const endMs = stored.shiftEnd ? new Date(stored.shiftEnd).getTime() : Math.max(nowMs, startMs);
+    if (isShiftDismissed(person.id, stored.shiftId)) {
+      continue;
+    }
     const overlapsRange =
-      rangeStartMs === null
-        ? startMs < rangeEndMs
-        : startMs < rangeEndMs && (stored.status === "active" || endMs >= rangeStartMs);
+      startMs < rangeEndMs && (stored.status === "active" || endMs >= rangeStartMs);
     if (!overlapsRange) continue;
 
     const assignedAccounts = input.accountsByPerson.get(person.id) ?? [];
@@ -1403,24 +1748,27 @@ function minutesOf(value: string): number {
 }
 
 async function listDropperActivity(range: ReportRangeId, timeZone: string): Promise<ActivityEvent[]> {
+  const minDropper = dropperMinDate(timeZone);
   const { from, to } = queryWindow(range, timeZone);
-  const bufferedFrom = from ? new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString() : null;
+  if (new Date(to).getTime() <= minDropper.getTime()) return [];
+  const rawBuffered = from ? new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString() : null;
+  const bufferedFrom = clampMinIso(rawBuffered, minDropper);
 
-  let pubQuery = supabase
+  const pubQuery = supabase
     .from("publications")
     .select("model_id,created_at,author_user_id")
+    .gte("created_at", bufferedFrom)
     .lt("created_at", to)
     .order("created_at", { ascending: false })
     .limit(5000);
-  if (bufferedFrom) pubQuery = pubQuery.gte("created_at", bufferedFrom);
 
-  let fanQuery = supabase
+  const fanQuery = supabase
     .from("fan_arrivals")
     .select("model_id,arrived_at")
+    .gte("arrived_at", bufferedFrom)
     .lt("arrived_at", to)
     .order("arrived_at", { ascending: false })
     .limit(5000);
-  if (bufferedFrom) fanQuery = fanQuery.gte("arrived_at", bufferedFrom);
 
   const [pubRes, fanRes] = await Promise.all([pubQuery, fanQuery]);
   const events: ActivityEvent[] = [];
@@ -1454,16 +1802,19 @@ async function listDropperShifts(
   timeZone: string,
 ): Promise<DropperShiftRow[]> {
   if (ids.length === 0) return [];
+  const minDropper = dropperMinDate(timeZone);
+  const minIso = minDropper.toISOString();
   const { from, to } = queryWindow(range, timeZone);
-  let query = supabase
+  if (new Date(to).getTime() <= minDropper.getTime()) return [];
+  const effectiveFrom = clampMinIso(from, minDropper);
+  const query = supabase
     .from("shifts")
     .select("id,user_id,clock_in,clock_out,status")
     .in("user_id", ids)
+    .gte("clock_in", minIso)
     .lt("clock_in", to)
+    .or(`clock_out.gte.${effectiveFrom},status.eq.active,clock_in.gte.${effectiveFrom}`)
     .order("clock_in", { ascending: false });
-  if (from) {
-    query = query.or(`clock_out.gte.${from},status.eq.active`);
-  }
   const { data, error } = await query;
   if (error) throw error;
   return (data ?? []).map((row) => ({
@@ -1482,18 +1833,21 @@ async function listRemoteDropperShiftRecords(
 ): Promise<DropperShiftRecord[]> {
   if (ids.length === 0) return [];
   try {
+    const minDropper = dropperMinDate(timeZone);
+    const minIso = minDropper.toISOString();
     const { from, to } = queryWindow(range, timeZone);
-    let query = supabase
+    if (new Date(to).getTime() <= minDropper.getTime()) return [];
+    const effectiveFrom = clampMinIso(from, minDropper);
+    const query = supabase
       .from("dropper_shift_reports")
       .select(
         "id,shift_id,dropper_user_id,model_id,shift_start,shift_end,schedule_label,status,publications_count,subscriptions_count,updated_at,models(name,handle),profiles(full_name,username)",
       )
       .in("dropper_user_id", ids)
+      .gte("shift_start", minIso)
       .lt("shift_start", to)
+      .or(`shift_end.gte.${effectiveFrom},status.eq.active,shift_start.gte.${effectiveFrom}`)
       .order("shift_start", { ascending: false });
-    if (from) {
-      query = query.or(`shift_end.gte.${from},status.eq.active,shift_start.gte.${from}`);
-    }
     const { data, error } = await query;
     if (error || !data) return [];
     return data.map((row) => {
@@ -1518,6 +1872,36 @@ async function listRemoteDropperShiftRecords(
     });
   } catch {
     return [];
+  }
+}
+
+async function listDismissedDropperShifts(ids: string[]): Promise<LocalDismissedShift[]> {
+  const local = readLocalDismissedShifts().filter((item) => ids.includes(item.dropperUserId));
+  if (ids.length === 0) return local;
+  try {
+    const { data, error } = await supabase
+      .from("dismissed_dropper_shifts")
+      .select("dropper_user_id,shift_key,window_start,window_end")
+      .in("dropper_user_id", ids);
+    if (error || !data) return local;
+    const byKey = new Map<string, LocalDismissedShift>();
+    for (const item of local) {
+      byKey.set(`${item.dropperUserId}:${item.shiftKey}`, item);
+    }
+    for (const row of data) {
+      const dropperUserId = String(row.dropper_user_id ?? "");
+      const shiftKey = String(row.shift_key ?? "");
+      if (!dropperUserId || !shiftKey) continue;
+      byKey.set(`${dropperUserId}:${shiftKey}`, {
+        dropperUserId,
+        shiftKey,
+        windowStart: (row.window_start as string | null) ?? null,
+        windowEnd: (row.window_end as string | null) ?? null,
+      });
+    }
+    return [...byKey.values()];
+  } catch {
+    return local;
   }
 }
 
@@ -1653,28 +2037,38 @@ async function listActiveByRole(role: "chatter" | "dropper"): Promise<{ id: stri
   }));
 }
 
+type ReportWindow = ReportRangeId | { from: string | null; to: string };
+
+function resolveWindow(range: ReportWindow, timeZone: string): { from: string | null; to: string } {
+  return typeof range === "string" ? queryWindow(range, timeZone) : range;
+}
+
 async function listChatterSales(
-  range: ReportRangeId,
+  range: ReportWindow,
   timeZone: string,
   onlyEmployeeId: string | null,
 ): Promise<SalePoint[]> {
-  const { from, to } = queryWindow(range, timeZone);
+  const minChatter = chatterMinDate(timeZone);
+  const { from, to } = resolveWindow(range, timeZone);
+  const effectiveFrom = clampMinIso(from, minChatter);
+  if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
   const pageSize = 1000;
   const rows: SalePoint[] = [];
   for (let page = 0; page < 50; page += 1) {
     let query = supabase
       .from("sales")
-      .select("id,employee_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
+      .select("id,model_id,employee_id,fan_platform_id,category,source_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
+      .gte("recorded_at", effectiveFrom)
+      .lt("recorded_at", to)
       .order("recorded_at", { ascending: true })
       .order("id", { ascending: true })
       .range(page * pageSize, page * pageSize + pageSize - 1);
     if (onlyEmployeeId) query = query.eq("employee_id", onlyEmployeeId);
-    if (from) query = query.gte("recorded_at", from);
-    if (to) query = query.lt("recorded_at", to);
     const { data, error } = await query;
     if (error) throw error;
     const batch = data ?? [];
     for (const row of batch) {
+      if (!row.employee_id) continue;
       const profile = relation(row.profiles);
       rows.push({
         employeeId: row.employee_id as string,
@@ -1683,6 +2077,10 @@ async function listChatterSales(
         gross: Number(row.amount_gross),
         net: Number(row.amount_net),
         at: row.recorded_at as string,
+        modelId: (row.model_id as string | null) ?? undefined,
+        fanId: normalizeFanId(row.fan_platform_id as string | null),
+        category: String(row.category ?? "").toLowerCase() || undefined,
+        sourceId: (row.source_id as string | null) ?? null,
       });
     }
     if (batch.length < pageSize) return rows;
@@ -1690,12 +2088,279 @@ async function listChatterSales(
   throw new Error("Hay demasiadas ventas para sumarlas en una sola consulta");
 }
 
+async function listChatterShifts(
+  ids: string[],
+  range: ReportWindow,
+  timeZone: string,
+): Promise<DropperShiftRow[]> {
+  if (ids.length === 0) return [];
+  const minCaracas = chatterMinDate(DEFAULT_TIME_ZONE);
+  const minLocal = chatterMinDate(timeZone);
+  const minStart = new Date(Math.min(minCaracas.getTime(), minLocal.getTime()));
+  const { from, to } = resolveWindow(range, timeZone);
+  if (new Date(to).getTime() <= minStart.getTime()) return [];
+  const bufferedFrom = from
+    ? clampMinIso(new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString(), minStart)
+    : minStart.toISOString();
+  const { data, error } = await supabase
+    .from("shifts")
+    .select("id,user_id,clock_in,clock_out,status")
+    .in("user_id", ids)
+    .gte("clock_in", minStart.toISOString())
+    .lt("clock_in", to)
+    .or(`clock_out.gte.${bufferedFrom},status.eq.active,clock_in.gte.${bufferedFrom}`)
+    .order("clock_in", { ascending: false });
+  if (error) return [];
+  return (data ?? []).map((row) => ({
+    id: row.id as string,
+    userId: row.user_id as string,
+    clockIn: row.clock_in as string,
+    clockOut: (row.clock_out as string | null) ?? null,
+    status: row.status === "completed" ? "completed" : "active",
+  }));
+}
+
+async function listModelSaleTransactions(
+  range: ReportWindow,
+  timeZone: string,
+): Promise<ModelSaleTxRow[]> {
+  const minChatter = chatterMinDate(timeZone);
+  const { from, to } = resolveWindow(range, timeZone);
+  const effectiveFrom = clampMinIso(from, minChatter);
+  if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
+  const pageSize = 1000;
+  const rows: ModelSaleTxRow[] = [];
+  for (let page = 0; page < 50; page += 1) {
+    const { data, error } = await supabase
+      .from("model_transactions")
+      .select("id,model_id,of_transaction_id,of_fan_id,type,gross_amount,net_amount,created_at")
+      .in("type", ["message", "tip"])
+      .not("of_transaction_id", "like", "chart:%")
+      .neq("created_at", "1970-01-01T00:00:00Z")
+      .gte("created_at", effectiveFrom)
+      .lt("created_at", to)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(page * pageSize, page * pageSize + pageSize - 1);
+    if (error) return rows;
+    const batch = data ?? [];
+    for (const row of batch) {
+      const txId = String(row.of_transaction_id ?? "").trim();
+      if (!txId || txId.startsWith("chart:")) continue;
+      const type = String(row.type ?? "").toLowerCase();
+      if (type !== "message" && type !== "tip") continue;
+      const gross = Number(row.gross_amount ?? 0);
+      const net = Number(row.net_amount ?? 0);
+      if (!Number.isFinite(gross) || gross <= 0) continue;
+      rows.push({
+        modelId: String(row.model_id ?? ""),
+        txId,
+        fanId: normalizeFanId(row.of_fan_id as string | null),
+        category: type === "message" ? "ppv" : "tip",
+        gross,
+        net: Number.isFinite(net) && net > 0 ? net : roundMoney(gross * 0.8),
+        at: String(row.created_at ?? ""),
+      });
+    }
+    if (batch.length < pageSize) break;
+  }
+  return rows;
+}
+
+function normalizeFanId(value: string | null | undefined): string {
+  return String(value ?? "").trim().replace(/^[uU]/, "");
+}
+
+function normalizeSaleCategory(value: string | undefined): string {
+  if (!value) return "";
+  const lower = value.toLowerCase();
+  return lower === "message" ? "ppv" : lower;
+}
+
+function chatterAllowedAt(
+  atMs: number,
+  slots: ScheduleSlot[],
+  shifts: DropperShiftRow[],
+  timeZone: string,
+  nowMs: number,
+): { allowed: boolean; inClockSpan: boolean } {
+  const minCaracasMs = chatterMinDate(DEFAULT_TIME_ZONE).getTime();
+  const minLocalMs = chatterMinDate(timeZone).getTime();
+  if (!Number.isFinite(atMs) || atMs < minCaracasMs || atMs < minLocalMs) {
+    return { allowed: false, inClockSpan: false };
+  }
+
+  let inClockSpan = false;
+  for (const shift of shifts) {
+    const startMs = new Date(shift.clockIn).getTime();
+    if (!Number.isFinite(startMs) || startMs < minCaracasMs) continue;
+    const endMs = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
+    if (atMs >= startMs - 60_000 && atMs <= (Number.isFinite(endMs) ? endMs : nowMs) + 60_000) {
+      inClockSpan = true;
+    }
+  }
+
+  if (slots.length === 0) {
+    return { allowed: inClockSpan, inClockSpan };
+  }
+
+  const win = shiftWindow(new Date(atMs), slots, timeZone);
+  if (!win) {
+    return { allowed: false, inClockSpan };
+  }
+
+  // Same scheduled occurrence as a real check-in. A sale at 00:21 belongs to the
+  // overnight window that started the previous evening, not to a shift that
+  // clocks in at 21:00 later that calendar day.
+  const allowed = shifts.some((shift) => {
+    const startMs = new Date(shift.clockIn).getTime();
+    if (!Number.isFinite(startMs) || startMs < minCaracasMs) return false;
+    const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
+    const shiftWin = findShiftScheduleWindow(startMs, Number.isFinite(endRaw) ? endRaw : nowMs, slots, timeZone);
+    return shiftWin !== null && shiftWin.start === win.start;
+  });
+  return { allowed, inClockSpan };
+}
+
+function mergeAttributedModelSales(input: {
+  chatters: { id: string; name: string }[];
+  recordedSales: SalePoint[];
+  modelSaleTx: ModelSaleTxRow[];
+  slotsByChatter: Map<string, ScheduleSlot[]>;
+  accountsByChatter: Map<string, AssignedAccount[]>;
+  shifts: DropperShiftRow[];
+  timeZone: string;
+}): SalePoint[] {
+  const nowMs = Date.now();
+  const shiftsByChatter = new Map<string, DropperShiftRow[]>();
+  for (const shift of input.shifts) {
+    const list = shiftsByChatter.get(shift.userId) ?? [];
+    list.push(shift);
+    shiftsByChatter.set(shift.userId, list);
+  }
+
+  const chatterSales = input.recordedSales.filter((sale) => {
+    if (sale.role !== "chatter") return false;
+    return chatterAllowedAt(
+      new Date(sale.at).getTime(),
+      input.slotsByChatter.get(sale.employeeId) ?? [],
+      shiftsByChatter.get(sale.employeeId) ?? [],
+      input.timeZone,
+      nowMs,
+    ).allowed;
+  });
+  if (input.modelSaleTx.length === 0 || input.chatters.length === 0) {
+    return chatterSales;
+  }
+
+  const chattersByModel = new Map<string, { id: string; name: string }[]>();
+  const chatterById = new Map(input.chatters.map((c) => [c.id, c]));
+  for (const [chatterId, accounts] of input.accountsByChatter.entries()) {
+    const chatter = chatterById.get(chatterId);
+    if (!chatter) continue;
+    for (const acc of accounts) {
+      const list = chattersByModel.get(acc.modelId) ?? [];
+      if (!list.some((item) => item.id === chatter.id)) {
+        list.push(chatter);
+      }
+      chattersByModel.set(acc.modelId, list);
+    }
+  }
+
+  const sourceIdSet = new Set<string>();
+  const recordedIndex = chatterSales.map((sale) => {
+    if (sale.sourceId) sourceIdSet.add(sale.sourceId);
+    return {
+      sale,
+      ms: new Date(sale.at).getTime(),
+      gross: roundMoney(sale.gross),
+      category: normalizeSaleCategory(sale.category),
+      fanId: normalizeFanId(sale.fanId),
+      consumed: false,
+    };
+  });
+
+  const merged: SalePoint[] = [...chatterSales];
+
+  for (const tx of input.modelSaleTx) {
+    const txMs = new Date(tx.at).getTime();
+    if (!Number.isFinite(txMs)) continue;
+    const txSourceA = `tx:${tx.modelId}:${tx.txId}`;
+    const txSourceB = `sale:${tx.category}:${tx.modelId}:${tx.txId}`;
+    if (sourceIdSet.has(txSourceA) || sourceIdSet.has(txSourceB)) {
+      continue;
+    }
+
+    const txGross = roundMoney(tx.gross);
+    const existing = recordedIndex.find((entry) => {
+      if (entry.consumed) return false;
+      if (entry.sale.modelId && entry.sale.modelId !== tx.modelId) return false;
+      if (entry.category && entry.category !== tx.category) return false;
+      if (Math.abs(entry.gross - txGross) > 0.01) return false;
+      if (tx.fanId && entry.fanId && tx.fanId !== entry.fanId) return false;
+      return Math.abs(entry.ms - txMs) <= 5 * 60_000;
+    });
+    if (existing) {
+      existing.consumed = true;
+      continue;
+    }
+
+    const candidates = chattersByModel.get(tx.modelId) ?? [];
+    if (candidates.length === 0) continue;
+
+    let chosen: { id: string; name: string } | null = null;
+    let chosenInClockSpan = false;
+    for (const chatter of candidates) {
+      const check = chatterAllowedAt(
+        txMs,
+        input.slotsByChatter.get(chatter.id) ?? [],
+        shiftsByChatter.get(chatter.id) ?? [],
+        input.timeZone,
+        nowMs,
+      );
+      if (!check.allowed) continue;
+      if (
+        !chosen ||
+        (check.inClockSpan && !chosenInClockSpan) ||
+        (check.inClockSpan === chosenInClockSpan && chatter.id < chosen.id)
+      ) {
+        chosen = chatter;
+        chosenInClockSpan = check.inClockSpan;
+      }
+    }
+
+    if (chosen) {
+      merged.push({
+        employeeId: chosen.id,
+        name: chosen.name,
+        role: "chatter",
+        gross: tx.gross,
+        net: tx.net,
+        at: tx.at,
+        modelId: tx.modelId,
+        fanId: tx.fanId,
+        category: tx.category,
+        sourceId: txSourceA,
+      });
+    }
+  }
+
+  return merged;
+}
+
 function queryWindow(range: ReportRangeId, timeZone: string, now = new Date()): { from: string | null; to: string } {
   const today = zonedParts(now, timeZone);
   const tomorrow = addZonedDays(today, 1, timeZone).toISOString();
+  const todayStart = zonedDate(today.year, today.month, today.day, 0, 0, 0, timeZone).toISOString();
   if (range === "all") return { from: null, to: tomorrow };
   if (range === "today") {
-    return { from: zonedDate(today.year, today.month, today.day, 0, 0, 0, timeZone).toISOString(), to: tomorrow };
+    return { from: todayStart, to: tomorrow };
+  }
+  if (range === "yesterday") {
+    return { from: addZonedDays(today, -1, timeZone).toISOString(), to: todayStart };
+  }
+  if (range === "week") {
+    return { from: addZonedDays(today, -daysSinceMonday(today), timeZone).toISOString(), to: tomorrow };
   }
   if (range === "month") {
     return { from: zonedDate(today.year, today.month, 1, 0, 0, 0, timeZone).toISOString(), to: tomorrow };
@@ -1710,9 +2375,24 @@ function queryWindow(range: ReportRangeId, timeZone: string, now = new Date()): 
   return { from: start.toISOString(), to: tomorrow };
 }
 
+function daysSinceMonday(parts: ZonedParts): number {
+  return (new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay() + 6) % 7;
+}
+
 function previousQueryWindow(range: ReportRangeId, timeZone: string): { from: string; to: string } | null {
   if (range === "all") return null;
   const today = zonedParts(new Date(), timeZone);
+  if (range === "yesterday") {
+    const start = addZonedDays(today, -2, timeZone);
+    const end = addZonedDays(today, -1, timeZone);
+    return { from: start.toISOString(), to: end.toISOString() };
+  }
+  if (range === "week") {
+    const monday = -daysSinceMonday(today);
+    const start = addZonedDays(today, monday - 7, timeZone);
+    const end = addZonedDays(today, monday, timeZone);
+    return { from: start.toISOString(), to: end.toISOString() };
+  }
   if (range === "today") {
     const start = addZonedDays(today, -1, timeZone);
     const end = zonedDate(today.year, today.month, today.day, 0, 0, 0, timeZone);
@@ -1742,8 +2422,8 @@ function resolveBucketGranularity(
   timestamps: string[],
   timeZone: string,
 ): BucketGranularity {
-  if (range === "today") return "hour";
-  if (range === "month") return "day";
+  if (range === "today" || range === "yesterday") return "hour";
+  if (range === "month" || range === "week") return "day";
   if (range === "days90" || range === "year") return "month";
 
   // For "all", pick a granularity that matches the actual span of data so charts never collapse into a single dot.
@@ -1773,7 +2453,8 @@ function collectBuckets(
   now = new Date(),
 ): Bucket[] {
   const effective: BucketGranularity =
-    granularity ?? (range === "today" ? "hour" : range === "month" ? "day" : "month");
+    granularity ??
+    (range === "today" || range === "yesterday" ? "hour" : range === "month" || range === "week" ? "day" : "month");
   const keys = new Set(baseKeys(range, timeZone, effective, now));
   for (const key of saleKeys) keys.add(key);
   const filled = fillBucketGaps([...keys].sort(), effective, timeZone);
@@ -1853,6 +2534,22 @@ function baseKeys(
 ): string[] {
   const today = zonedParts(now, timeZone);
   if (range === "all") return [];
+  if (range === "yesterday") {
+    const yesterday = zonedParts(addZonedDays(today, -1, timeZone), timeZone);
+    const keys: string[] = [];
+    for (let hour = 0; hour <= 23; hour += 1) {
+      keys.push(hourKeyFromParts({ ...yesterday, hour }));
+    }
+    return keys;
+  }
+  if (range === "week") {
+    const keys: string[] = [];
+    const back = daysSinceMonday(today);
+    for (let offset = -back; offset <= 0; offset += 1) {
+      keys.push(dayKeyFromParts(zonedParts(addZonedDays(today, offset, timeZone), timeZone)));
+    }
+    return keys;
+  }
   if (range === "today" || granularity === "hour") {
     const maxHour = Math.min(23, Math.max(today.hour, 1));
     const keys: string[] = [];

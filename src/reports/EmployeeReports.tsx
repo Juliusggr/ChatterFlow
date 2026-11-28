@@ -1,5 +1,8 @@
-import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { ChevronDown, Trash2 } from "lucide-react";
+import { Fragment, useEffect, useState } from "react";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { subscribeActiveShifts } from "../agency";
 import { errorMessage, type EarningsBasis } from "../api";
 import {
   CARD,
@@ -7,9 +10,10 @@ import {
   Hairline,
   INK,
   KpiCard,
+  LINE,
   MUTED,
   MoneyTooltip,
-  PendingCell,
+  PILL,
   PersonAvatar,
   ROW_LINE,
   ReportError,
@@ -17,8 +21,17 @@ import {
   Surface,
   TRACK,
 } from "./chrome";
-import { loadEmployeeReport, type EmployeeReport, type ReportRangeId } from "./data";
-import { formatReportMoney, moneyAxis } from "./format";
+import {
+  deleteChatterShift,
+  invalidateEmployeeReportCache,
+  loadEmployeeReport,
+  type ChatterModelBreakdown,
+  type ChatterShiftGroup,
+  type ChatterSummaryRow,
+  type EmployeeReport,
+  type ReportRangeId,
+} from "./data";
+import { formatCount, formatReportMoney, moneyAxis } from "./format";
 
 const SERIES = ["var(--report-series-1)", "var(--report-series-2)", "var(--report-series-3)"] as const;
 const RANKS = [
@@ -27,14 +40,52 @@ const RANKS = [
   { background: "var(--report-rank-3)", color: "var(--report-rank-3-ink)" },
 ] as const;
 
-export function EmployeeReports({ range, basis, timeZone }: { range: ReportRangeId; basis: EarningsBasis; timeZone: string }) {
+export function EmployeeReports({
+  range,
+  basis,
+  timeZone,
+  canDeleteShifts = false,
+}: {
+  range: ReportRangeId;
+  basis: EarningsBasis;
+  timeZone: string;
+  canDeleteShifts?: boolean;
+}) {
   const [report, setReport] = useState<EmployeeReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
     let alive = true;
-    setLoading(true);
+    let timer: number | undefined;
+    const stops: Array<() => void> = [];
+    const bump = () => {
+      if (!alive) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!alive) return;
+        invalidateEmployeeReportCache();
+        setRefresh((current) => current + 1);
+      }, 400);
+    };
+    void listen("cf-notification", bump)
+      .then((stop) => {
+        if (alive) stops.push(stop);
+        else stop();
+      })
+      .catch(() => undefined);
+    stops.push(subscribeActiveShifts(bump));
+    return () => {
+      alive = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      stops.forEach((stop) => stop());
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading((current) => (report === null ? true : current));
     loadEmployeeReport(range, basis, timeZone)
       .then((next) => {
         if (!alive) return;
@@ -52,14 +103,61 @@ export function EmployeeReports({ range, basis, timeZone }: { range: ReportRange
     return () => {
       alive = false;
     };
-  }, [range, basis, timeZone]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [range, basis, timeZone, refresh]);
 
   if (loading) return <ReportLoading />;
   if (error || !report) return <ReportError message={error ?? "No se pudo cargar el reporte"} />;
-  return <EmployeeReportView report={report} />;
+  return (
+    <EmployeeReportView
+      report={report}
+      timeZone={timeZone}
+      canDeleteShifts={canDeleteShifts}
+      onShiftDeleted={() => setRefresh((current) => current + 1)}
+    />
+  );
 }
 
-export function EmployeeReportView({ report }: { report: EmployeeReport }) {
+export function EmployeeReportView({
+  report,
+  timeZone,
+  canDeleteShifts = false,
+  onShiftDeleted = () => undefined,
+}: {
+  report: EmployeeReport;
+  timeZone: string;
+  canDeleteShifts?: boolean;
+  onShiftDeleted?: () => void;
+}) {
+  const [expandedChatters, setExpandedChatters] = useState<Set<string>>(() => new Set());
+  const [expandedShifts, setExpandedShifts] = useState<Set<string>>(() => new Set());
+  const [pendingDeleteShiftId, setPendingDeleteShiftId] = useState<string | null>(null);
+  const [deletingShiftId, setDeletingShiftId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  async function handleDeleteShift(group: ChatterShiftGroup) {
+    setDeletingShiftId(group.id);
+    setDeleteError(null);
+    try {
+      await deleteChatterShift(group);
+      setPendingDeleteShiftId(null);
+      onShiftDeleted();
+    } catch (caught) {
+      setDeleteError(errorMessage(caught));
+    } finally {
+      setDeletingShiftId(null);
+    }
+  }
+
+  const toggle = (setter: typeof setExpandedChatters, id: string) => {
+    setter((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const chartRows = report.labels.map((label, index) => {
     const row: Record<string, string | number> = { label };
     report.series.forEach((series, seriesIndex) => {
@@ -83,13 +181,7 @@ export function EmployeeReportView({ report }: { report: EmployeeReport }) {
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={chartRows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                   <CartesianGrid vertical={false} stroke={TRACK} />
-                  <XAxis
-                    dataKey="label"
-                    axisLine={false}
-                    tickLine={false}
-                    minTickGap={24}
-                    tick={{ fontSize: 12, fill: MUTED }}
-                  />
+                  <XAxis dataKey="label" axisLine={false} tickLine={false} minTickGap={24} tick={{ fontSize: 12, fill: MUTED }} />
                   <YAxis
                     ticks={axis.ticks}
                     domain={[0, axis.top > 0 ? axis.top : 1]}
@@ -124,9 +216,12 @@ export function EmployeeReportView({ report }: { report: EmployeeReport }) {
             return (
               <li key={person.id} className="flex items-center gap-3">
                 <PersonAvatar name={person.name} size={36} />
-                <span className="text-[15px] font-medium" style={{ color: INK }}>{person.name}</span>
+                <span className="min-w-0 truncate text-[15px] font-medium" style={{ color: INK }}>{person.name}</span>
+                <span className="ml-auto text-[15px] font-semibold tabular-nums" style={{ color: INK }}>
+                  {formatReportMoney(person.amount)}
+                </span>
                 <span
-                  className="ml-auto flex h-[34px] w-7 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
+                  className="flex h-[34px] w-7 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
                   style={{ background: rank.background, color: rank.color }}
                 >
                   {index + 1}
@@ -137,43 +232,399 @@ export function EmployeeReportView({ report }: { report: EmployeeReport }) {
         </ol>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <KpiCard label="Total employee sales" value={formatReportMoney(report.totalSales)} />
-        <KpiCard label="Unlock rate" value="—" pending />
-        <KpiCard label="Average reply time" value="—" pending />
-        <KpiCard label="Scheduled hours" value="—" pending />
+        <KpiCard label="Horas trabajadas" value={formatDuration(report.totalWorkedMinutes)} />
+        <KpiCard label="Turnos registrados" value={formatCount(report.totalShifts)} />
       </div>
 
       <Hairline />
-      {report.rows.length === 0 ? (
-        <EmptyNote>No hay empleados en este rango.</EmptyNote>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[640px] table-fixed border-collapse text-left">
-            <thead>
-              <tr className="text-[13px] font-normal" style={{ color: MUTED }}>
-                <th className="w-[40%] pb-3 font-normal">Employee</th>
-                <th className="w-[30%] pb-3 font-normal">Sales</th>
-                <th className="pb-3 font-normal">Unlock ratio</th>
-              </tr>
-            </thead>
-            <tbody>
-              {report.rows.map((row) => (
-                <tr key={row.id} className="border-b text-sm" style={{ borderColor: ROW_LINE, color: INK }}>
-                  <td className="py-3">
-                    <span className="flex items-center gap-3">
-                      <PersonAvatar name={row.name} size={30} />
-                      {row.name}
-                    </span>
-                  </td>
-                  <td className="py-3 tabular-nums">{formatReportMoney(row.sales)}</td>
-                  <td className="py-3 tabular-nums"><PendingCell /></td>
+      <section>
+        <h2 className="mb-4 text-[15px] font-medium" style={{ color: INK }}>
+          Resumen por chatter
+        </h2>
+        {report.rows.length === 0 ? (
+          <EmptyNote>No hay chatters en este rango.</EmptyNote>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] table-fixed border-collapse text-left">
+              <thead>
+                <tr className="text-[13px] font-normal" style={{ color: MUTED }}>
+                  <th className="w-[20%] pb-3 font-normal">Chatter</th>
+                  <th className="w-[14%] pb-3 font-normal">Modelos asignadas</th>
+                  <th className="w-[20%] pb-3 font-normal">Horario</th>
+                  <th className="w-[12%] pb-3 font-normal">Ventas</th>
+                  <th className="w-[13%] pb-3 font-normal">Horas trabajadas</th>
+                  <th className="w-[9%] pb-3 font-normal">Turnos</th>
+                  <th className="w-[8%] pb-3 text-right font-normal">
+                    <span className="sr-only">Detalles</span>
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {report.rows.map((row) => (
+                  <ChatterSummaryTableRow
+                    key={row.id}
+                    row={row}
+                    expanded={expandedChatters.has(row.id)}
+                    onToggle={() => toggle(setExpandedChatters, row.id)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <Hairline />
+      <section>
+        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-[15px] font-medium" style={{ color: INK }}>
+            Registro de turnos
+          </h2>
+          <span className="text-xs" style={{ color: MUTED }}>
+            Horas calculadas con check-in y check-out
+          </span>
         </div>
-      )}
+        {deleteError ? (
+          <p role="alert" className="mb-3 text-xs font-medium" style={{ color: "var(--danger, #dc2626)" }}>
+            {deleteError}
+          </p>
+        ) : null}
+        {report.shiftGroups.length === 0 ? (
+          <EmptyNote>No hay turnos registrados en este rango.</EmptyNote>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[860px] table-fixed border-collapse text-left">
+              <thead>
+                <tr className="text-[13px] font-normal" style={{ color: MUTED }}>
+                  <th className="w-[16%] pb-3 font-normal">Chatter</th>
+                  <th className="w-[12%] pb-3 font-normal">Cuentas asignadas</th>
+                  <th className="w-[11%] pb-3 font-normal">Fecha</th>
+                  <th className="w-[21%] pb-3 font-normal">Turno</th>
+                  <th className="w-[10%] pb-3 font-normal">Ventas</th>
+                  <th className="w-[12%] pb-3 font-normal">Horas trabajadas</th>
+                  <th className="w-[18%] pb-3 text-right font-normal">
+                    <span className="sr-only">Acciones</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.shiftGroups.map((group) => (
+                  <ShiftGroupRow
+                    key={group.id}
+                    group={group}
+                    timeZone={timeZone}
+                    expanded={expandedShifts.has(group.id)}
+                    canDelete={canDeleteShifts}
+                    confirmingDelete={pendingDeleteShiftId === group.id}
+                    deleting={deletingShiftId === group.id}
+                    onRequestDelete={() => setPendingDeleteShiftId(group.id)}
+                    onCancelDelete={() => setPendingDeleteShiftId(null)}
+                    onConfirmDelete={() => void handleDeleteShift(group)}
+                    onToggle={() => toggle(setExpandedShifts, group.id)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
+}
+
+function ChatterSummaryTableRow({
+  row,
+  expanded,
+  onToggle,
+}: {
+  row: ChatterSummaryRow;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const canExpand = row.models.length > 0;
+  return (
+    <Fragment>
+      <tr
+        className={`text-sm ${expanded && canExpand ? "" : "border-b"} ${canExpand ? "cursor-pointer" : ""}`}
+        style={{ borderColor: ROW_LINE, color: INK }}
+        onClick={canExpand ? onToggle : undefined}
+      >
+        <td className="py-3 pr-2">
+          <span className="flex items-center gap-3">
+            <PersonAvatar name={row.name} size={30} />
+            <span className="truncate font-medium">{row.name}</span>
+          </span>
+        </td>
+        <td className="py-3 pr-2">
+          <span
+            className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
+            style={{ background: PILL, color: row.modelsCount > 0 ? INK : MUTED }}
+          >
+            {row.modelsCount > 0 ? formatPlural(row.modelsCount, "modelo", "modelos") : "Sin modelos"}
+          </span>
+        </td>
+        <td className="py-3 pr-2 text-xs" style={{ color: MUTED }}>
+          {row.schedule}
+        </td>
+        <td className="py-3 tabular-nums font-medium">{formatReportMoney(row.sales)}</td>
+        <td className="py-3 tabular-nums">{formatDuration(row.workedMinutes)}</td>
+        <td className="py-3 tabular-nums">{formatCount(row.shifts)}</td>
+        <td className="py-3 text-right">
+          {canExpand ? (
+            <ExpandModelsButton
+              expanded={expanded}
+              label={expanded ? `Ocultar modelos de ${row.name}` : `Mostrar modelos de ${row.name}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggle();
+              }}
+            />
+          ) : null}
+        </td>
+      </tr>
+      {expanded && canExpand ? (
+        <tr className="border-b" style={{ borderColor: ROW_LINE }}>
+          <td colSpan={7} className="pb-4 pt-1">
+            <ModelBreakdownPanel models={row.models} />
+          </td>
+        </tr>
+      ) : null}
+    </Fragment>
+  );
+}
+
+function ShiftGroupRow({
+  group,
+  timeZone,
+  expanded,
+  canDelete,
+  confirmingDelete,
+  deleting,
+  onRequestDelete,
+  onCancelDelete,
+  onConfirmDelete,
+  onToggle,
+}: {
+  group: ChatterShiftGroup;
+  timeZone: string;
+  expanded: boolean;
+  canDelete: boolean;
+  confirmingDelete: boolean;
+  deleting: boolean;
+  onRequestDelete: () => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: () => void;
+  onToggle: () => void;
+}) {
+  const dateLabel = formatZonedDate(group.shiftStart, timeZone);
+  const startLabel = formatZonedTime(group.shiftStart, timeZone);
+  const endLabel = group.shiftEnd ? formatZonedTime(group.shiftEnd, timeZone) : "En curso";
+  const active = group.status === "active";
+  const canExpand = group.models.length > 0;
+
+  return (
+    <Fragment>
+      <tr
+        className={`text-sm ${expanded && canExpand ? "" : "border-b"} ${canExpand ? "cursor-pointer" : ""}`}
+        style={{ borderColor: ROW_LINE, color: INK }}
+        onClick={canExpand ? onToggle : undefined}
+      >
+        <td className="py-3 pr-2">
+          <span className="flex items-center gap-3">
+            <PersonAvatar name={group.chatterName} size={28} />
+            <span className="truncate font-medium">{group.chatterName}</span>
+          </span>
+        </td>
+        <td className="py-3 pr-2">
+          <span
+            className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
+            style={{ background: PILL, color: group.accountsCount > 0 ? INK : MUTED }}
+          >
+            {group.accountsCount > 0 ? formatPlural(group.accountsCount, "cuenta", "cuentas") : "Sin cuentas"}
+          </span>
+        </td>
+        <td className="py-3 pr-2 text-xs tabular-nums" style={{ color: MUTED }}>
+          {dateLabel}
+        </td>
+        <td className="py-3 pr-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tabular-nums text-xs font-medium" style={{ color: INK }}>
+              {startLabel} – {endLabel}
+            </span>
+            <span
+              className="rounded-md px-1.5 py-0.5 text-[11px] font-medium"
+              style={{ background: PILL, color: active ? "var(--live, #16a34a)" : MUTED }}
+            >
+              {active ? "En turno" : "Finalizado"}
+            </span>
+          </div>
+          {group.scheduleLabel && group.scheduleLabel !== "Sin horario" ? (
+            <p className="mt-0.5 text-[11px]" style={{ color: MUTED }}>
+              Horario: {group.scheduleLabel}
+            </p>
+          ) : null}
+        </td>
+        <td className="py-3 tabular-nums font-medium">{formatReportMoney(group.sales)}</td>
+        <td className="py-3 tabular-nums">{formatDuration(group.workedMinutes)}</td>
+        <td className="py-3 text-right">
+          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+            {canExpand ? (
+              <ExpandModelsButton
+                expanded={expanded}
+                label={expanded ? `Ocultar modelos del turno de ${group.chatterName}` : `Expandir modelos del turno de ${group.chatterName}`}
+                withText
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggle();
+                }}
+              />
+            ) : null}
+            {canDelete ? (
+              confirmingDelete ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    className="cursor-pointer whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium"
+                    style={{ background: "var(--danger, #dc2626)", color: "#fff" }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onConfirmDelete();
+                    }}
+                  >
+                    {deleting ? "Eliminando…" : "Confirmar"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    className="cursor-pointer whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium"
+                    style={{ background: "var(--report-control)", color: INK, border: `1px solid ${LINE}` }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onCancelDelete();
+                    }}
+                  >
+                    Cancelar
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={deleting}
+                  title={`Eliminar turno de ${group.chatterName}`}
+                  aria-label={`Eliminar turno de ${group.chatterName}`}
+                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors"
+                  style={{ background: "var(--report-control)", color: "var(--danger, #dc2626)", border: `1px solid ${LINE}` }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRequestDelete();
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Eliminar</span>
+                </button>
+              )
+            ) : null}
+          </div>
+        </td>
+      </tr>
+      {expanded && canExpand ? (
+        <tr className="border-b" style={{ borderColor: ROW_LINE }}>
+          <td colSpan={7} className="pb-4 pt-1">
+            <ModelBreakdownPanel models={group.models} />
+          </td>
+        </tr>
+      ) : null}
+    </Fragment>
+  );
+}
+
+function ExpandModelsButton({
+  expanded,
+  label,
+  withText = false,
+  onClick,
+}: {
+  expanded: boolean;
+  label: string;
+  withText?: boolean;
+  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-expanded={expanded}
+      aria-label={label}
+      className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
+      style={{
+        background: expanded ? INK : "var(--report-control)",
+        color: expanded ? "var(--report-canvas)" : INK,
+        border: `1px solid ${expanded ? INK : LINE}`,
+      }}
+    >
+      {withText ? <span>{expanded ? "Ocultar" : "Modelos"}</span> : null}
+      <ChevronDown
+        className="h-3.5 w-3.5 shrink-0 transition-transform duration-150"
+        style={{ transform: expanded ? "rotate(180deg)" : "rotate(0deg)" }}
+        aria-hidden="true"
+      />
+    </button>
+  );
+}
+
+function ModelBreakdownPanel({ models }: { models: ChatterModelBreakdown[] }) {
+  return (
+    <div className="rounded-xl px-4 py-2.5" style={{ background: "var(--report-control)", border: `1px solid ${LINE}` }}>
+      <table className="w-full table-fixed border-collapse text-left">
+        <thead>
+          <tr className="text-[12px] font-normal" style={{ color: MUTED }}>
+            <th className="w-[56%] pb-2 font-normal">Modelo</th>
+            <th className="w-[22%] pb-2 font-normal">Nº ventas</th>
+            <th className="w-[22%] pb-2 font-normal">Ventas</th>
+          </tr>
+        </thead>
+        <tbody>
+          {models.map((model, index) => (
+            <tr
+              key={model.id}
+              className={index < models.length - 1 ? "border-b text-[13px]" : "text-[13px]"}
+              style={{ borderColor: LINE, color: INK }}
+            >
+              <td className="truncate py-2 pr-3 font-medium">{model.accountName}</td>
+              <td className="py-2 tabular-nums">{formatCount(model.salesCount)}</td>
+              <td className="py-2 tabular-nums font-medium">{formatReportMoney(model.sales)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function formatPlural(count: number, singular: string, plural: string): string {
+  return `${formatCount(count)} ${count === 1 ? singular : plural}`;
+}
+
+function formatDuration(totalMinutes: number): string {
+  const minutes = Math.max(0, Math.round(totalMinutes));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours === 0) return `${rest} min`;
+  if (rest === 0) return `${hours} h`;
+  return `${hours} h ${rest} min`;
+}
+
+function formatZonedDate(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat("es", { timeZone, day: "numeric", month: "short", year: "numeric" }).format(date);
+}
+
+function formatZonedTime(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat("es", { timeZone, hour: "2-digit", minute: "2-digit" }).format(date);
 }

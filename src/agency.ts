@@ -1,4 +1,5 @@
 import type { EarningsBasis, FanCounts } from "./api";
+import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
 import type { ScheduleDay, Weekday } from "./types";
 import { WEEKDAYS } from "./types";
 import { supabase, usernameToEmail } from "./supabase";
@@ -59,6 +60,11 @@ export type DashboardSnapshot = {
 
 const WEEKDAY_BY_INDEX: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const PROFILE_CACHE_TTL_MS = 60_000;
+
+/** Hard start cutoffs (America/Caracas UTC-4): no dropper data <= 2026-11-25, no chatter data <= 2026-11-26. */
+export const DROPPER_MIN_CARACAS_ISO = "2026-11-26T04:00:00.000Z";
+export const CHATTER_MIN_CARACAS_ISO = "2026-11-27T04:00:00.000Z";
+const CHATTER_MIN_CARACAS_MS = Date.parse(CHATTER_MIN_CARACAS_ISO);
 
 let cachedProfile: AgencyProfile | null = null;
 let cachedProfileUserId: string | null = null;
@@ -304,7 +310,18 @@ async function replaceAssignments(userId: string, modelIds: string[]): Promise<v
   if (insertError) throw insertError;
 }
 
-export async function deactivateEmployee(id: string): Promise<void> {
+export async function setEmployeeActive(id: string, isActive: boolean): Promise<void> {
+  const { error } = await supabase.rpc("set_employee_active", {
+    p_user_id: id,
+    p_is_active: isActive,
+  });
+  if (!error) {
+    if (id === cachedProfileUserId) cachedProfileAt = 0;
+    return;
+  }
+  if (!isMissingRpcError(error.message)) {
+    throw new Error(error.message);
+  }
   const current = await listEmployees();
   const employee = current.find((item) => item.id === id);
   if (!employee) return;
@@ -313,10 +330,92 @@ export async function deactivateEmployee(id: string): Promise<void> {
     username: employee.username,
     fullName: employee.name,
     role: employee.role,
-    isActive: false,
+    isActive,
     days: employee.days,
     modelIds: employee.modelIds,
   });
+}
+
+export async function deactivateEmployee(id: string): Promise<void> {
+  await setEmployeeActive(id, false);
+}
+
+export async function deleteEmployee(id: string): Promise<void> {
+  const { error } = await supabase.rpc("delete_employee_account", {
+    p_user_id: id,
+  });
+  if (!error) {
+    if (id === cachedProfileUserId) cachedProfileAt = 0;
+    return;
+  }
+  if (!isMissingRpcError(error.message)) {
+    throw new Error(error.message);
+  }
+  const { data, error: fnErr } = await supabase.functions.invoke("manage-employees", {
+    body: { action: "delete", userId: id },
+  });
+  if (!fnErr) {
+    const payload = data as { error?: string } | null;
+    if (!payload?.error) return;
+    if (!/acción desconocida/i.test(payload.error)) {
+      throw new Error(payload.error);
+    }
+  } else {
+    const msg = await functionError(fnErr, data);
+    if (!/acción desconocida/i.test(msg)) {
+      throw new Error(msg);
+    }
+  }
+  const { error: delProfileErr } = await supabase.from("profiles").delete().eq("id", id);
+  if (delProfileErr) throw new Error(delProfileErr.message);
+}
+
+function isMissingRpcError(message: string): boolean {
+  return /could not find the function|pgrst202|404/i.test(message);
+}
+
+function isUuidString(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+}
+
+export type LocalDismissedShift = {
+  dropperUserId: string;
+  shiftKey: string;
+  windowStart: string | null;
+  windowEnd: string | null;
+};
+
+const DISMISSED_SHIFTS_STORAGE_KEY = "cf-dismissed-shifts-v1";
+
+export function readLocalDismissedShifts(): LocalDismissedShift[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(DISMISSED_SHIFTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is LocalDismissedShift =>
+        Boolean(item) &&
+        typeof (item as LocalDismissedShift).dropperUserId === "string" &&
+        typeof (item as LocalDismissedShift).shiftKey === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function rememberLocalDismissedShift(entry: LocalDismissedShift): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const current = readLocalDismissedShifts().filter(
+      (item) => !(item.dropperUserId === entry.dropperUserId && item.shiftKey === entry.shiftKey),
+    );
+    current.push(entry);
+    localStorage.setItem(DISMISSED_SHIFTS_STORAGE_KEY, JSON.stringify(current.slice(-500)));
+  } catch {
+    // Ignore storage quota errors.
+  }
 }
 
 export async function clockIn(): Promise<void> {
@@ -329,10 +428,59 @@ export async function clockOut(): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
-export async function deleteShift(id: string): Promise<void> {
-  const { data, error } = await supabase.from("shifts").delete().eq("id", id).select("id");
-  if (error) throw new Error(error.message);
-  if (!data?.length) throw new Error("No se pudo eliminar el turno");
+export async function deleteShift(
+  id: string,
+  opts?: {
+    dropperUserId?: string;
+    shiftStart?: string;
+    shiftEnd?: string | null;
+  },
+): Promise<void> {
+  const cleanId = id.trim();
+  if (!cleanId) throw new Error("Falta el turno a eliminar");
+
+  const { error: rpcError } = await supabase.rpc("owner_delete_shift", {
+    p_shift_id: cleanId,
+    p_dropper_user_id: opts?.dropperUserId ?? null,
+    p_shift_start: opts?.shiftStart ?? null,
+    p_shift_end: opts?.shiftEnd ?? null,
+  });
+
+  if (!rpcError) {
+    if (opts?.dropperUserId) {
+      rememberLocalDismissedShift({
+        dropperUserId: opts.dropperUserId,
+        shiftKey: cleanId,
+        windowStart: opts.shiftStart ?? null,
+        windowEnd: opts.shiftEnd ?? new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  if (!isMissingRpcError(rpcError.message)) {
+    throw new Error(rpcError.message);
+  }
+
+  if (isUuidString(cleanId)) {
+    await supabase.from("dropper_shift_reports").delete().eq("shift_id", cleanId);
+    const { data, error } = await supabase.from("shifts").delete().eq("id", cleanId).select("id");
+    if (error) throw new Error(error.message);
+    if (!data?.length && !opts?.dropperUserId) {
+      throw new Error("No se pudo eliminar el turno");
+    }
+  } else if (!opts?.dropperUserId) {
+    throw new Error("No se pudo eliminar el turno");
+  }
+
+  if (opts?.dropperUserId) {
+    rememberLocalDismissedShift({
+      dropperUserId: opts.dropperUserId,
+      shiftKey: cleanId,
+      windowStart: opts.shiftStart ?? null,
+      windowEnd: opts.shiftEnd ?? new Date().toISOString(),
+    });
+  }
 }
 
 export async function listActiveShifts(): Promise<ActiveShift[]> {
@@ -354,10 +502,26 @@ export async function listActiveShifts(): Promise<ActiveShift[]> {
   });
 }
 
+export function subscribeMyAssignments(onChange: () => void): () => void {
+  const channel = supabase
+    .channel(`assignments-live-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "model_assignments" },
+      () => onChange(),
+    )
+    .subscribe();
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
 export function subscribeActiveShifts(onChange: () => void): () => void {
   const channel = supabase
     .channel(`shifts-live-${Math.random().toString(36).slice(2, 8)}`)
     .on("postgres_changes", { event: "*", schema: "public", table: "shifts" }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "sales" }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "model_transactions" }, () => onChange())
     .subscribe();
   return () => {
     void supabase.removeChannel(channel);
@@ -371,6 +535,7 @@ export function subscribeDropperTables(onChange: () => void): () => void {
     .on("postgres_changes", { event: "*", schema: "public", table: "publications" }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "fan_arrivals" }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "dropper_shift_reports" }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "dismissed_dropper_shifts" }, () => onChange())
     .subscribe();
   return () => {
     void supabase.removeChannel(channel);
@@ -386,11 +551,20 @@ export type ShiftSummary = {
 
 async function listMyShiftsForProfile(profile: AgencyProfile | null, from: string, to: string): Promise<ShiftSummary[]> {
   if (!profile) return [];
+  const roleCutoff =
+    profile.role === "chatter"
+      ? CHATTER_MIN_CARACAS_ISO
+      : profile.role === "dropper"
+        ? DROPPER_MIN_CARACAS_ISO
+        : null;
+  const effectiveFrom =
+    roleCutoff && new Date(from).getTime() < new Date(roleCutoff).getTime() ? roleCutoff : from;
+  if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
   const { data: shifts, error } = await supabase
     .from("shifts")
     .select("id,clock_in,clock_out")
     .eq("user_id", profile.id)
-    .gte("clock_in", from)
+    .gte("clock_in", effectiveFrom)
     .lt("clock_in", to)
     .order("clock_in", { ascending: false });
   if (error) throw error;
@@ -403,26 +577,63 @@ async function listMyShiftsForProfile(profile: AgencyProfile | null, from: strin
   }));
 }
 
-type SaleRow = { employeeId: string; name: string; role: string | null; gross: number; net: number; at: number };
+type SaleRow = {
+  modelId: string;
+  fanId: string;
+  employeeId: string;
+  name: string;
+  role: string | null;
+  category: string;
+  gross: number;
+  net: number;
+  at: number;
+};
 
-async function listSales(from: string, to: string): Promise<SaleRow[]> {
+function round2Money(value: number): number {
+  return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
+}
+
+function getDashboardTimeZone(): string {
+  if (typeof localStorage !== "undefined") {
+    const saved = localStorage.getItem("cf-report-tz");
+    if (saved && saved.trim()) return saved.trim();
+  }
+  return DEFAULT_TIME_ZONE;
+}
+
+function normalizeFanId(raw: unknown): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^[uU]/, "");
+}
+
+async function listSales(from: string, to: string, timeZone: string): Promise<SaleRow[]> {
+  const chatterMinMs = zonedDate(2026, 11, 27, 0, 0, 0, timeZone).getTime();
+  const minIso = new Date(chatterMinMs).toISOString();
+  const effectiveFrom = new Date(from).getTime() < chatterMinMs ? minIso : from;
+  if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
   const { data, error } = await supabase
     .from("sales")
-    .select("employee_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
-    .gte("recorded_at", from)
+    .select("model_id,fan_platform_id,employee_id,category,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
+    .gte("recorded_at", effectiveFrom)
     .lt("recorded_at", to);
   if (error) throw error;
-  return (data ?? []).map((row) => {
-    const profile = firstRelation(row.profiles);
-    return {
-      employeeId: row.employee_id as string,
-      name: profile?.full_name || profile?.username || "Empleado",
-      role: typeof profile?.role === "string" ? profile.role : null,
-      gross: Number(row.amount_gross),
-      net: Number(row.amount_net),
-      at: new Date(row.recorded_at as string).getTime(),
-    };
-  });
+  return (data ?? [])
+    .map((row) => {
+      const profile = firstRelation(row.profiles);
+      return {
+        modelId: String(row.model_id ?? ""),
+        fanId: normalizeFanId(row.fan_platform_id),
+        employeeId: (row.employee_id as string | null) ?? "",
+        name: profile?.full_name || profile?.username || "Empleado",
+        role: typeof profile?.role === "string" ? profile.role : null,
+        category: typeof row.category === "string" ? row.category : "",
+        gross: Number(row.amount_gross),
+        net: Number(row.amount_net),
+        at: new Date(row.recorded_at as string).getTime(),
+      };
+    })
+    .filter((row) => Number.isFinite(row.at) && row.at >= chatterMinMs);
 }
 
 export type RevenueBar = {
@@ -443,11 +654,12 @@ function computeSalesMetrics(
   sales: SaleRow[],
   from: string,
   to: string,
+  timeZone: string,
 ): {
   revenue: PeriodRevenue;
   salesByBasis: Record<EarningsBasis, EmployeeSaleTotal[]>;
 } {
-  const days = eachLocalDay(from, to);
+  const days = eachZonedDay(from, to, timeZone);
   const buckets = new Map(days.map((day) => [day.key, { gross: 0, net: 0 }]));
   const totalsByEmployee = new Map<string, { name: string; gross: number; net: number }>();
   let gross = 0;
@@ -456,17 +668,17 @@ function computeSalesMetrics(
   for (const sale of sales) {
     const saleGross = Number.isFinite(sale.gross) ? sale.gross : 0;
     const saleNet = Number.isFinite(sale.net) ? sale.net : 0;
-    gross += saleGross;
-    net += saleNet;
-    const bucket = buckets.get(localDayKey(sale.at));
+    gross = round2Money(gross + saleGross);
+    net = round2Money(net + saleNet);
+    const bucket = buckets.get(zonedDayKey(sale.at, timeZone));
     if (bucket) {
-      bucket.gross += saleGross;
-      bucket.net += saleNet;
+      bucket.gross = round2Money(bucket.gross + saleGross);
+      bucket.net = round2Money(bucket.net + saleNet);
     }
-    if (sale.role === "chatter") {
+    if (sale.role === "chatter" && sale.employeeId) {
       const emp = totalsByEmployee.get(sale.employeeId) ?? { name: sale.name, gross: 0, net: 0 };
-      emp.gross += saleGross;
-      emp.net += saleNet;
+      emp.gross = round2Money(emp.gross + saleGross);
+      emp.net = round2Money(emp.net + saleNet);
       totalsByEmployee.set(sale.employeeId, emp);
     }
   }
@@ -486,7 +698,7 @@ function computeSalesMetrics(
       gross,
       net,
       dayCount,
-      averageDaily: gross / dayCount,
+      averageDaily: round2Money(gross / dayCount),
       bars: days.map((day) => {
         const bucket = buckets.get(day.key) ?? { gross: 0, net: 0 };
         return { label: day.label, gross: bucket.gross, net: bucket.net };
@@ -517,85 +729,241 @@ export async function getFanCounts(): Promise<FanCounts> {
   return { total, accounts };
 }
 
-async function dashboardChannelsBoth(
+type AgencyDay = { gross: number; net: number };
+
+type RealTxMatchEntry = {
+  modelId: string;
+  fanId: string;
+  type: string;
+  gross: number;
+  at: number;
+  used: boolean;
+};
+
+async function fetchRangeModelTransactions(from: string, to: string) {
+  const pageSize = 1000;
+  const all: {
+    model_id: unknown;
+    of_transaction_id: unknown;
+    of_fan_id: unknown;
+    type: unknown;
+    gross_amount: unknown;
+    net_amount: unknown;
+    created_at: unknown;
+  }[] = [];
+  for (let page = 0; page < 20; page += 1) {
+    const { data, error } = await supabase
+      .from("model_transactions")
+      .select("model_id,of_transaction_id,of_fan_id,type,gross_amount,net_amount,created_at")
+      .gte("created_at", from)
+      .lt("created_at", to)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(page * pageSize, page * pageSize + pageSize - 1);
+    if (error) throw error;
+    const batch = data ?? [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return all;
+}
+
+async function dashboardChannelsAndRevenue(
   from: string,
   to: string,
   hourly: boolean,
-): Promise<Record<EarningsBasis, DashboardChannelPoint[]>> {
-  const slots = hourly ? eachLocalHour(from) : eachLocalDay(from, to);
+  timeZone: string,
+  sales: SaleRow[],
+): Promise<{
+  channels: Record<EarningsBasis, DashboardChannelPoint[]>;
+  revenue: PeriodRevenue;
+}> {
+  const slots = hourly ? eachZonedHour(from, timeZone) : eachZonedDay(from, to, timeZone);
+  const days = eachZonedDay(from, to, timeZone);
   const netMap = new Map<string, DashboardChannelPoint>(
     slots.map((slot) => [slot.key, { label: slot.label, subs: 0, tips: 0, posts: 0, ppv: 0 }]),
   );
   const grossMap = new Map<string, DashboardChannelPoint>(
     slots.map((slot) => [slot.key, { label: slot.label, subs: 0, tips: 0, posts: 0, ppv: 0 }]),
   );
+  const daily = new Map<string, AgencyDay>(
+    days.map((day) => [day.key, { gross: 0, net: 0 }]),
+  );
 
-  const { data, error } = await supabase
-    .from("model_earnings")
-    .select("type,gross_amount,net_amount,created_at")
-    .gte("created_at", from)
-    .lt("created_at", to);
-  if (error) throw error;
+  const nowParts = zonedParts(new Date(), timeZone);
+  const todayKey = `${nowParts.year}-${String(nowParts.month).padStart(2, "0")}-${String(nowParts.day).padStart(2, "0")}`;
+  const yestParts = zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone);
+  const yesterdayKey = `${yestParts.year}-${String(yestParts.month).padStart(2, "0")}-${String(yestParts.day).padStart(2, "0")}`;
 
-  for (const row of data ?? []) {
-    const ms = new Date(row.created_at as string).getTime();
-    if (!Number.isFinite(ms)) continue;
-    const key = hourly ? localHourKey(ms) : localDayKey(ms);
-    const netBucket = netMap.get(key);
-    const grossBucket = grossMap.get(key);
-    if (!netBucket || !grossBucket) continue;
-    const g = Number(row.gross_amount);
-    const n = Number(row.net_amount);
-    const gClean = Number.isFinite(g) ? g : 0;
-    const nClean = Number.isFinite(n) ? n : 0;
-    switch (row.type) {
+  const rawTxRows = await fetchRangeModelTransactions(from, to).catch(() => null);
+
+  const realTxPool: RealTxMatchEntry[] = [];
+  const realModelTypeDays = new Set<string>();
+  const chartFallbackModelTypeDays = new Set<string>();
+
+  const applyTxToBuckets = (type: string, gClean: number, nClean: number, ms: number) => {
+    if (gClean <= 0 && nClean <= 0) return;
+    const dayKey = zonedDayKey(ms, timeZone);
+    const day = daily.get(dayKey);
+    if (day) {
+      day.gross = round2Money(day.gross + gClean);
+      day.net = round2Money(day.net + nClean);
+    }
+    const slotKey = hourly ? zonedHourKey(ms, timeZone) : dayKey;
+    const netBucket = netMap.get(slotKey);
+    const grossBucket = grossMap.get(slotKey);
+    if (!netBucket || !grossBucket) return;
+    switch (type) {
       case "sub":
-        netBucket.subs += nClean;
-        grossBucket.subs += gClean;
+        netBucket.subs = round2Money(netBucket.subs + nClean);
+        grossBucket.subs = round2Money(grossBucket.subs + gClean);
         break;
       case "tip":
-        netBucket.tips += nClean;
-        grossBucket.tips += gClean;
+        netBucket.tips = round2Money(netBucket.tips + nClean);
+        grossBucket.tips = round2Money(grossBucket.tips + gClean);
         break;
       case "post":
-        netBucket.posts += nClean;
-        grossBucket.posts += gClean;
+        netBucket.posts = round2Money(netBucket.posts + nClean);
+        grossBucket.posts = round2Money(grossBucket.posts + gClean);
         break;
       case "message":
-        netBucket.ppv += nClean;
-        grossBucket.ppv += gClean;
+        netBucket.ppv = round2Money(netBucket.ppv + nClean);
+        grossBucket.ppv = round2Money(grossBucket.ppv + gClean);
         break;
       default:
         break;
     }
+  };
+
+  if (rawTxRows) {
+    const chartCandidates: {
+      modelId: string;
+      type: string;
+      gross: number;
+      net: number;
+      ms: number;
+      dayKey: string;
+    }[] = [];
+
+    for (const row of rawTxRows) {
+      const txId = String(row.of_transaction_id ?? "");
+      const modelId = String(row.model_id ?? "");
+      const type = String(row.type ?? "");
+      const ms = new Date(row.created_at as string).getTime();
+      if (!Number.isFinite(ms)) continue;
+      const g = Number(row.gross_amount);
+      const n = Number(row.net_amount);
+      const gClean = Number.isFinite(g) ? round2Money(g) : 0;
+      const nClean = Number.isFinite(n) ? round2Money(n) : 0;
+      const dayKey = zonedDayKey(ms, timeZone);
+
+      if (txId.startsWith("chart:")) {
+        chartCandidates.push({ modelId, type, gross: gClean, net: nClean, ms, dayKey });
+        continue;
+      }
+
+      realModelTypeDays.add(`${modelId}:${type}:${dayKey}`);
+      applyTxToBuckets(type, gClean, nClean, ms);
+      if (type === "message" || type === "tip") {
+        realTxPool.push({
+          modelId,
+          fanId: normalizeFanId(row.of_fan_id),
+          type,
+          gross: gClean,
+          at: ms,
+          used: false,
+        });
+      }
+    }
+
+    // Only use 'chart:' rows on older historical days where zero real transactions exist for that model+type+day.
+    // Never use UTC-bucketed 'chart:' rows for today or yesterday, which require exact 00:00-23:59 local timestamps.
+    for (const chart of chartCandidates) {
+      if (hourly || chart.dayKey === todayKey || chart.dayKey === yesterdayKey) continue;
+      const key = `${chart.modelId}:${chart.type}:${chart.dayKey}`;
+      if (realModelTypeDays.has(key)) continue;
+      chartFallbackModelTypeDays.add(key);
+      applyTxToBuckets(chart.type, chart.gross, chart.net, chart.ms);
+    }
   }
 
+  // Fold in any recorded chatter sale not yet mirrored in model_transactions (1-to-1 per-transaction dedup).
+  for (const sale of sales) {
+    const saleType = sale.category === "tip" ? "tip" : sale.category === "ppv" ? "message" : null;
+    if (!saleType) continue;
+    const saleGross = Number.isFinite(sale.gross) ? round2Money(sale.gross) : 0;
+    const saleNet = Number.isFinite(sale.net) ? round2Money(sale.net) : 0;
+    if (saleGross <= 0) continue;
+
+    const matchedTx = realTxPool.find(
+      (tx) =>
+        !tx.used &&
+        tx.modelId === sale.modelId &&
+        tx.type === saleType &&
+        Math.abs(tx.gross - saleGross) < 0.02 &&
+        (!sale.fanId || !tx.fanId || tx.fanId === sale.fanId) &&
+        Math.abs(tx.at - sale.at) <= 30 * 60_000,
+    );
+    if (matchedTx) {
+      matchedTx.used = true;
+      continue;
+    }
+
+    const dayKey = zonedDayKey(sale.at, timeZone);
+    if (chartFallbackModelTypeDays.has(`${sale.modelId}:${saleType}:${dayKey}`)) {
+      continue;
+    }
+    applyTxToBuckets(saleType, saleGross, saleNet, sale.at);
+  }
+
+  let totalGross = 0;
+  let totalNet = 0;
+  const bars = days.map((day) => {
+    const bucket = daily.get(day.key) ?? { gross: 0, net: 0 };
+    totalGross = round2Money(totalGross + bucket.gross);
+    totalNet = round2Money(totalNet + bucket.net);
+    return { label: day.label, gross: bucket.gross, net: bucket.net };
+  });
+  const dayCount = Math.max(days.length, 1);
+
   return {
-    net: slots.map((slot) => netMap.get(slot.key)!),
-    gross: slots.map((slot) => grossMap.get(slot.key)!),
+    channels: {
+      net: slots.map((slot) => netMap.get(slot.key)!),
+      gross: slots.map((slot) => grossMap.get(slot.key)!),
+    },
+    revenue: {
+      gross: totalGross,
+      net: totalNet,
+      dayCount,
+      averageDaily: round2Money(totalGross / dayCount),
+      bars,
+    },
   };
 }
 
 /**
- * Fetches the entire Dashboard dataset in a single parallel wave (4 queries total, zero duplicates),
+ * Fetches the entire Dashboard dataset in a single parallel wave (exact 00:00–23:59 day bounds),
  * returning both Net and Gross series so toggling Neto/Bruto in the UI is instantaneous (0ms).
  */
-export async function loadDashboardSnapshot(range: DashboardRange): Promise<DashboardSnapshot> {
+export async function loadDashboardSnapshot(
+  range: DashboardRange,
+  timeZone = getDashboardTimeZone(),
+): Promise<DashboardSnapshot> {
   const profile = await loadMyProfile();
-  const { from, to } = rangeBounds(range);
+  const { from, to } = rangeBounds(range, timeZone);
   const hourly = range === "today" || range === "yesterday";
 
-  const [sales, shifts, activeShifts, channelsByBasis, fans] = await Promise.all([
-    listSales(from, to),
+  const [sales, shifts, activeShifts, fans] = await Promise.all([
+    listSales(from, to, timeZone),
     listMyShiftsForProfile(profile, from, to),
     listActiveShifts(),
-    dashboardChannelsBoth(from, to, hourly).catch(
-      (): Record<EarningsBasis, DashboardChannelPoint[]> => ({ net: [], gross: [] }),
-    ),
     getFanCounts().catch(() => null),
   ]);
 
-  const { revenue, salesByBasis } = computeSalesMetrics(sales, from, to);
+  const [{ salesByBasis }, { channels, revenue }] = await Promise.all([
+    Promise.resolve(computeSalesMetrics(sales, from, to, timeZone)),
+    dashboardChannelsAndRevenue(from, to, hourly, timeZone, sales),
+  ]);
   const onShift = Boolean(profile && activeShifts.some((item) => item.userId === profile.id));
 
   return {
@@ -604,52 +972,56 @@ export async function loadDashboardSnapshot(range: DashboardRange): Promise<Dash
     clockedIn: activeShifts,
     onShift,
     salesByBasis,
-    channelsByBasis,
+    channelsByBasis: channels,
     fans,
   };
 }
 
-function eachLocalHour(fromIso: string): { key: string; label: string }[] {
-  const start = new Date(fromIso);
-  start.setMinutes(0, 0, 0);
+function eachZonedHour(fromIso: string, timeZone: string): { key: string; label: string }[] {
+  const parts = zonedParts(new Date(fromIso), timeZone);
+  const dayKey = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
   const slots: { key: string; label: string }[] = [];
   for (let hour = 0; hour < 24; hour += 1) {
-    const cursor = new Date(start.getTime() + hour * 3_600_000);
+    const hh = String(hour).padStart(2, "0");
     slots.push({
-      key: localHourKey(cursor.getTime()),
-      label: `${String(cursor.getHours()).padStart(2, "0")}:00`,
+      key: `${dayKey}-${hh}`,
+      label: `${hh}:00`,
     });
   }
   return slots;
 }
 
-function localHourKey(ms: number): string {
-  const date = new Date(ms);
-  return `${localDayKey(ms)}-${String(date.getHours()).padStart(2, "0")}`;
+function zonedHourKey(ms: number, timeZone: string): string {
+  const parts = zonedParts(new Date(ms), timeZone);
+  const month = String(parts.month).padStart(2, "0");
+  const day = String(parts.day).padStart(2, "0");
+  const hour = String(parts.hour).padStart(2, "0");
+  return `${parts.year}-${month}-${day}-${hour}`;
 }
 
-function eachLocalDay(fromIso: string, toIso: string): { key: string; label: string }[] {
-  const end = new Date(toIso).getTime();
-  const cursor = new Date(fromIso);
-  cursor.setHours(0, 0, 0, 0);
+function eachZonedDay(fromIso: string, toIso: string, timeZone: string): { key: string; label: string }[] {
+  const endMs = new Date(toIso).getTime();
+  let cursorParts = zonedParts(new Date(fromIso), timeZone);
+  let cursorDate = zonedDate(cursorParts.year, cursorParts.month, cursorParts.day, 0, 0, 0, timeZone);
   const days: { key: string; label: string }[] = [];
-  while (cursor.getTime() < end && days.length < 4000) {
-    const key = localDayKey(cursor.getTime());
+  while (cursorDate.getTime() < endMs && days.length < 4000) {
+    const key = `${cursorParts.year}-${String(cursorParts.month).padStart(2, "0")}-${String(cursorParts.day).padStart(2, "0")}`;
     days.push({ key, label: dayLabel(key) });
-    cursor.setDate(cursor.getDate() + 1);
+    cursorDate = addZonedDays(cursorParts, 1, timeZone);
+    cursorParts = zonedParts(cursorDate, timeZone);
   }
   if (days.length === 0) {
-    const key = localDayKey(new Date(fromIso).getTime());
+    const key = zonedDayKey(new Date(fromIso).getTime(), timeZone);
     days.push({ key, label: dayLabel(key) });
   }
   return days;
 }
 
-function localDayKey(ms: number): string {
-  const date = new Date(ms);
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+function zonedDayKey(ms: number, timeZone: string): string {
+  const parts = zonedParts(new Date(ms), timeZone);
+  const month = String(parts.month).padStart(2, "0");
+  const day = String(parts.day).padStart(2, "0");
+  return `${parts.year}-${month}-${day}`;
 }
 
 function dayLabel(key: string): string {
@@ -668,6 +1040,10 @@ export async function recordSale(input: {
   recordedAt: string;
   sourceId: string;
 }): Promise<void> {
+  const recordedMs = Date.parse(input.recordedAt);
+  if (Number.isFinite(recordedMs) && recordedMs < CHATTER_MIN_CARACAS_MS) {
+    return;
+  }
   const timeZone =
     typeof localStorage !== "undefined"
       ? localStorage.getItem("cf-report-tz") || "America/Caracas"
@@ -684,7 +1060,9 @@ export async function recordSale(input: {
   });
   if (
     error &&
-    !/turno activo|fuera del horario del turno|no asignado|not allowed/i.test(error.message)
+    !/turno activo|fuera del horario del turno|no asignado|not allowed|solo los chatters|droppers no registran/i.test(
+      error.message,
+    )
   ) {
     throw new Error(error.message);
   }
@@ -788,17 +1166,31 @@ export function subscribeFanNote(
 
 export type DashboardRange = "yesterday" | "today" | "thisWeek" | "thisMonth";
 
-function rangeBounds(range: DashboardRange): { from: string; to: string } {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  if (range === "yesterday") start.setDate(start.getDate() - 1);
-  if (range === "thisWeek") start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
-  if (range === "thisMonth") start.setDate(1);
-  const end = new Date(start);
-  if (range === "yesterday") end.setDate(end.getDate() + 1);
-  else if (range === "today") end.setDate(end.getDate() + 1);
-  else end.setTime(Date.now() + 1000);
-  return { from: start.toISOString(), to: end.toISOString() };
+export function dashboardWindow(range: DashboardRange, timeZone: string): { from: string; to: string } {
+  return rangeBounds(range, timeZone);
+}
+
+function rangeBounds(range: DashboardRange, timeZone: string): { from: string; to: string } {
+  const nowParts = zonedParts(new Date(), timeZone);
+  const todayStart = zonedDate(nowParts.year, nowParts.month, nowParts.day, 0, 0, 0, timeZone);
+  const tomorrowStart = addZonedDays(nowParts, 1, timeZone);
+
+  if (range === "today") {
+    // Full current day from 00:00:00.000 through 23:59:59.999 (< tomorrow 00:00:00.000)
+    return { from: todayStart.toISOString(), to: tomorrowStart.toISOString() };
+  }
+  if (range === "yesterday") {
+    const yesterdayStart = addZonedDays(nowParts, -1, timeZone);
+    return { from: yesterdayStart.toISOString(), to: todayStart.toISOString() };
+  }
+  if (range === "thisWeek") {
+    const weekdayOffset =
+      (new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day)).getUTCDay() + 6) % 7;
+    const weekStart = addZonedDays(nowParts, -weekdayOffset, timeZone);
+    return { from: weekStart.toISOString(), to: tomorrowStart.toISOString() };
+  }
+  const monthStart = zonedDate(nowParts.year, nowParts.month, 1, 0, 0, 0, timeZone);
+  return { from: monthStart.toISOString(), to: tomorrowStart.toISOString() };
 }
 
 function firstRelation<T>(value: T | T[] | null): T | null {
