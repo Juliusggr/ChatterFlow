@@ -839,10 +839,18 @@ async function listModelEarnings(
     if (batch.length < pageSize) break;
   }
 
+  const earliestRealMsByModel = new Map<string, number>();
   const realModelTypeDays = new Set<string>();
   for (const row of rawRows) {
     if (!row.txId.startsWith("chart:")) {
       realModelTypeDays.add(`${row.modelId}:${row.type}:${row.dayKey}`);
+      const ms = new Date(row.at).getTime();
+      if (Number.isFinite(ms)) {
+        const prev = earliestRealMsByModel.get(row.modelId);
+        if (prev === undefined || ms < prev) {
+          earliestRealMsByModel.set(row.modelId, ms);
+        }
+      }
     }
   }
 
@@ -855,6 +863,11 @@ async function listModelEarnings(
     if (row.txId.startsWith("chart:")) {
       if (row.dayKey === todayKey || row.dayKey === yesterdayKey) continue;
       if (realModelTypeDays.has(`${row.modelId}:${row.type}:${row.dayKey}`)) continue;
+      const earliestRealMs = earliestRealMsByModel.get(row.modelId);
+      const rowMs = new Date(row.at).getTime();
+      if (earliestRealMs !== undefined && Number.isFinite(rowMs) && rowMs >= earliestRealMs - 24 * 3_600_000) {
+        continue;
+      }
     }
     out.push({
       modelId: row.modelId,

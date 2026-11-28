@@ -29,12 +29,13 @@ import {
 import {
   clockIn,
   clockOut,
+  dashboardWindow,
   deleteShift,
   loadDashboardSnapshot,
   subscribeActiveShifts,
   type DashboardSnapshot,
 } from "./agency";
-import { syncDropperShiftRecords } from "./reports/data";
+import { loadChatterRankings, syncDropperShiftRecords } from "./reports/data";
 import { DEFAULT_TIME_ZONE, TIME_ZONES } from "./reports/timeZone";
 import { formatCheckout, formatMoney, formatShiftDate, formatShiftTime } from "./types";
 
@@ -108,6 +109,11 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
     let alive = true;
     setLoading(true);
     loadDashboardSnapshot(range, timeZone)
+      .then(async (next) => {
+        const window = dashboardWindow(range, timeZone);
+        const rankings = await loadChatterRankings(window, timeZone).catch(() => null);
+        return rankings ? { ...next, salesByBasis: rankings } : next;
+      })
       .then((next) => {
         if (!alive) return;
         setSnapshot(next);

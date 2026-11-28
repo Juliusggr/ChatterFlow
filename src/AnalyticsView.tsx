@@ -92,7 +92,9 @@ export function AnalyticsView({ canDeleteShifts = false }: { canDeleteShifts?: b
             )}
           </div>
         </header>
-        {page === "chatters" ? <EmployeeReports range={range} basis={basis} timeZone={timeZone} /> : null}
+        {page === "chatters" ? (
+          <EmployeeReports range={range} basis={basis} timeZone={timeZone} canDeleteShifts={canDeleteShifts} />
+        ) : null}
         {page === "droppers" ? <DropperReports range={range} timeZone={timeZone} canDeleteShifts={canDeleteShifts} /> : null}
         {page === "creators" ? <CreatorReports range={range} basis={basis} timeZone={timeZone} /> : null}
       </div>

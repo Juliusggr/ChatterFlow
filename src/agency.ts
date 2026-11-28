@@ -1060,7 +1060,9 @@ export async function recordSale(input: {
   });
   if (
     error &&
-    !/turno activo|fuera del horario del turno|no asignado|not allowed/i.test(error.message)
+    !/turno activo|fuera del horario del turno|no asignado|not allowed|solo los chatters|droppers no registran/i.test(
+      error.message,
+    )
   ) {
     throw new Error(error.message);
   }
@@ -1163,6 +1165,10 @@ export function subscribeFanNote(
 }
 
 export type DashboardRange = "yesterday" | "today" | "thisWeek" | "thisMonth";
+
+export function dashboardWindow(range: DashboardRange, timeZone: string): { from: string; to: string } {
+  return rangeBounds(range, timeZone);
+}
 
 function rangeBounds(range: DashboardRange, timeZone: string): { from: string; to: string } {
   const nowParts = zonedParts(new Date(), timeZone);

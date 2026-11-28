@@ -281,10 +281,49 @@ pub async fn ingest_body(
             let sub_arrival_added = arrival_res.unwrap_or(false);
             let (stats, newly_inserted) = earnings_res?;
             let model_data_changed = stats.linked > 0;
+            if is_payout_tx && store.active_chatter_id().is_some() {
+                if let Ok(model) = store.get_model(model_id).await {
+                    let external_key = if model.partition_id.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("partition:{}", model.partition_id.trim())
+                    };
+                    if !external_key.is_empty() {
+                        let recent_cutoff = chrono::Utc::now().timestamp() - 16 * 3600;
+                        for item in &earnings {
+                            if item.of_transaction_id.starts_with("chart:") || item.gross_amount <= 0.0 {
+                                continue;
+                            }
+                            let category = match item.kind {
+                                TransactionType::Message => "ppv",
+                                TransactionType::Tip => "tip",
+                                _ => continue,
+                            };
+                            let ts = crate::supabase::unix_seconds(&item.created_at).unwrap_or(0);
+                            if ts < recent_cutoff {
+                                continue;
+                            }
+                            let source_id = format!("sale:{category}:{model_id}:{}", item.of_transaction_id);
+                            let _ = store
+                                .record_employee_sale(
+                                    &external_key,
+                                    item.fan_of_id.as_deref().unwrap_or(""),
+                                    item.gross_amount,
+                                    item.net_amount,
+                                    category,
+                                    &item.created_at,
+                                    &source_id,
+                                    "America/Caracas",
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
             let notifications = if is_payout_tx {
                 let candidates = newly_inserted
                     .into_iter()
-                    .filter(|item| !item.of_transaction_id.starts_with("chart:"))
+                    .filter(|item| !item.of_transaction_id.starts_with("chart:") && item.gross_amount > 0.0)
                     .filter_map(|item| {
                         let sale_kind = match item.kind {
                             TransactionType::Message => SaleKind::Ppv,
@@ -1897,7 +1936,7 @@ async fn chart_earnings(
 async fn store_chart_series(
     store: &SupabaseStore,
     model_id: &str,
-    url: &str,
+    _url: &str,
     kind: &str,
     series: &Value,
 ) -> Result<Vec<EarningDraft>, DbError> {
@@ -1924,16 +1963,7 @@ async fn store_chart_series(
         }
     }
     if dated.is_empty() {
-        let amount = net_total
-            .filter(|value| *value > 0.0)
-            .or_else(|| gross_total.filter(|value| *value > 0.0));
-        if let Some(amount) = amount {
-            let date = query_value(url, "endDate")
-                .unwrap_or_else(|| chrono::Local::now().date_naive().to_string());
-            if let Some(stamp) = bucket_noon(&date) {
-                dated.push((date_key(&date), stamp, amount));
-            }
-        }
+        return Ok(Vec::new());
     }
     let sum: f64 = dated.iter().map(|(_, _, amount)| *amount).sum();
     let (net_factor, gross_factor) = chart_factors(sum, net_total, gross_total);
@@ -2132,9 +2162,11 @@ fn earning_from_item(value: &Value) -> Option<EarningDraft> {
         .get("description")
         .or_else(|| object.get("descriptionText"))
         .and_then(Value::as_str);
-    if is_non_earning_transaction(type_text, desc_text) {
+    if is_withdrawal_transaction(type_text, desc_text) {
         return None;
     }
+    let status_reversed = is_reversed_status(object);
+    let type_reversal = is_reversal_transaction(type_text, desc_text);
     let amounts_object = object.get("amounts").and_then(Value::as_object);
     let amount = object
         .get("amount")
@@ -2155,10 +2187,26 @@ fn earning_from_item(value: &Value) -> Option<EarningDraft> {
             .and_then(|item| item.get("fee"))
             .and_then(number_value)
     });
-    let (gross_amount, net_amount) = amounts(amount, net, fee)?;
-    if !gross_amount.is_finite() || gross_amount <= 0.0 || net_amount < 0.0 {
-        return None;
-    }
+    let has_negative_amount = amount.is_some_and(|v| v < 0.0) || net.is_some_and(|v| v < 0.0);
+    let (gross_amount, net_amount) = if status_reversed && !has_negative_amount {
+        // The original transaction row was marked chargeback/refunded/canceled by OnlyFans.
+        // Upsert with 0.0 so any previously stored positive amount for this of_transaction_id is cleared.
+        (0.0, 0.0)
+    } else {
+        let (abs_gross, abs_net) = amounts(
+            amount.map(f64::abs),
+            net.map(f64::abs),
+            fee.map(f64::abs),
+        )?;
+        if !abs_gross.is_finite() || abs_gross <= 0.0 || abs_net < 0.0 {
+            return None;
+        }
+        if has_negative_amount || type_reversal {
+            (-abs_gross, -abs_net)
+        } else {
+            (abs_gross, abs_net)
+        }
+    };
     let kind = transaction_kind(type_text, desc_text).unwrap_or_else(|| {
         let lower_desc = desc_text.unwrap_or("").to_lowercase();
         if lower_desc.contains("/chats/") || lower_desc.contains("chat") {
@@ -2185,16 +2233,73 @@ fn earning_from_item(value: &Value) -> Option<EarningDraft> {
     })
 }
 
-fn is_non_earning_transaction(type_name: Option<&str>, description: Option<&str>) -> bool {
+fn is_withdrawal_transaction(type_name: Option<&str>, description: Option<&str>) -> bool {
+    for candidate in [type_name, description].into_iter().flatten() {
+        let lower = candidate.to_lowercase();
+        if lower.contains("withdrawal") || lower.contains("payout") || lower.contains("retiro") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reversed_status(object: &serde_json::Map<String, Value>) -> bool {
+    for key in ["status", "state", "transactionStatus", "paymentStatus"] {
+        if let Some(raw) = object.get(key).and_then(Value::as_str) {
+            let lower = raw.to_lowercase();
+            if lower.contains("chargeback")
+                || lower.contains("refund")
+                || lower.contains("revers")
+                || lower.contains("cancel")
+                || lower.contains("declin")
+                || lower.contains("fail")
+                || lower.contains("disput")
+                || lower.contains("void")
+                || lower.contains("contracargo")
+                || lower.contains("reembolso")
+                || lower.contains("devoluci")
+            {
+                return true;
+            }
+        }
+    }
+    for key in [
+        "isChargeback",
+        "is_chargeback",
+        "isRefunded",
+        "is_refunded",
+        "isReversed",
+        "is_reversed",
+        "isCanceled",
+        "is_canceled",
+        "isCancelled",
+        "is_cancelled",
+        "chargeback",
+        "refunded",
+    ] {
+        if object.get(key).and_then(bool_value) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["chargebackAt", "chargeback_at", "refundedAt", "refunded_at"] {
+        if object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reversal_transaction(type_name: Option<&str>, description: Option<&str>) -> bool {
     for candidate in [type_name, description].into_iter().flatten() {
         let lower = candidate.to_lowercase();
         if lower.contains("chargeback")
             || lower.contains("refund")
             || lower.contains("reversal")
-            || lower.contains("withdrawal")
-            || lower.contains("payout")
             || lower.contains("reembolso")
-            || lower.contains("retiro")
             || lower.contains("contracargo")
             || lower.contains("devolucion")
             || lower.contains("devolución")

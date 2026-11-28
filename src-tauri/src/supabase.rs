@@ -319,6 +319,7 @@ pub struct SupabaseStore {
     fan_labels: RwLock<HashMap<(String, String), (String, String)>>,
     muted_fans: RwLock<HashMap<String, HashSet<String>>>,
     muted_loaded: Mutex<HashSet<String>>,
+    recorded_sale_keys: Mutex<HashSet<String>>,
     last_prune_epoch: AtomicU64,
 }
 
@@ -342,6 +343,7 @@ impl SupabaseStore {
             fan_labels: RwLock::new(HashMap::new()),
             muted_fans: RwLock::new(HashMap::new()),
             muted_loaded: Mutex::new(HashSet::new()),
+            recorded_sale_keys: Mutex::new(HashSet::new()),
             last_prune_epoch: AtomicU64::new(0),
         }
     }
@@ -412,6 +414,10 @@ impl SupabaseStore {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
+        self.recorded_sale_keys
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
     }
 
     pub fn has_session(&self) -> bool {
@@ -428,6 +434,19 @@ impl SupabaseStore {
             .unwrap_or_else(|poison| poison.into_inner());
         let auth = slot.as_ref()?;
         if auth.role == "dropper" && !auth.user_id.trim().is_empty() {
+            Some(auth.user_id.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn active_chatter_id(&self) -> Option<String> {
+        let slot = self
+            .session
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let auth = slot.as_ref()?;
+        if auth.role == "chatter" && !auth.user_id.trim().is_empty() {
             Some(auth.user_id.clone())
         } else {
             None
@@ -1842,7 +1861,7 @@ impl SupabaseStore {
         source_id: &str,
         timezone: &str,
     ) -> Result<(), DbError> {
-        if self.active_dropper_id().is_some() {
+        if self.active_chatter_id().is_none() {
             return Ok(());
         }
         if external_key.trim().is_empty() || source_id.trim().is_empty() {
@@ -1850,6 +1869,15 @@ impl SupabaseStore {
         }
         if unix_seconds(recorded_at).is_some_and(|ts| ts < chatter_cutoff_unix()) {
             return Ok(());
+        }
+        {
+            let seen = self
+                .recorded_sale_keys
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if seen.contains(source_id) {
+                return Ok(());
+            }
         }
         let req = self
             .request(Method::POST, "rpc/record_sale")?
@@ -1868,7 +1896,13 @@ impl SupabaseStore {
                 },
             }));
         match self.send_json::<Value>(req).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.recorded_sale_keys
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(source_id.to_owned());
+                Ok(())
+            }
             Err(err) if sale_record_suppressed(&err) => Ok(()),
             Err(err) => Err(err),
         }
@@ -1885,6 +1919,7 @@ fn sale_record_suppressed(err: &DbError) -> bool {
                 || lower.contains("no asignado")
                 || lower.contains("not allowed")
                 || lower.contains("droppers no registran")
+                || lower.contains("solo los chatters")
         }
         DbError::NotFound(_) => false,
     }

@@ -501,7 +501,9 @@ impl NotificationBus {
             for item in &emitted {
                 let _ = app.emit("cf-notification", item);
                 self.queue_os_toast(app, item);
-                if matches!(item.kind, NotificationKind::Ppv | NotificationKind::Tip) {
+                if store.active_chatter_id().is_some()
+                    && matches!(item.kind, NotificationKind::Ppv | NotificationKind::Tip)
+                {
                     if let (Some(gross), Some(net)) = (item.amount, item.net_amount) {
                         let category = item.kind.as_str();
                         let _ = store
@@ -662,6 +664,25 @@ impl NotificationBus {
                     }
                     return None;
                 }
+                let fan_id = of_fan_id.trim().to_owned();
+                let rounded_gross = (gross_amount * 100.0).round() / 100.0;
+                let rounded_net = if net_amount.is_finite() && net_amount > 0.0 {
+                    (net_amount * 100.0).round() / 100.0
+                } else {
+                    (rounded_gross * ONLYFANS_NET_RATIO * 100.0).round() / 100.0
+                };
+                let resolved_created_at = if live_transition || created_at.trim().is_empty() {
+                    now_iso.to_owned()
+                } else {
+                    created_at.clone()
+                };
+                let deterministic_source_id = format!(
+                    "sale:{}:{}:{}",
+                    sale_kind.key(),
+                    model_id,
+                    sale_ids[0]
+                );
+
                 let mut already_seen = false;
                 let mut claimed_new = false;
                 for id in &sale_ids {
@@ -673,9 +694,24 @@ impl NotificationBus {
                     }
                 }
                 if already_seen || !claimed_new {
+                    // Another user (e.g. Owner or teammate) may have claimed the shared visual notification first.
+                    // Still allow an active chatter on shift to record the sale idempotently in public.sales!
+                    if store.active_chatter_id().is_some() && !external_key.is_empty() {
+                        let _ = store
+                            .record_employee_sale(
+                                external_key,
+                                &fan_id,
+                                rounded_gross,
+                                rounded_net,
+                                sale_kind.into_notification_kind().as_str(),
+                                &resolved_created_at,
+                                &deterministic_source_id,
+                                "America/Caracas",
+                            )
+                            .await;
+                    }
                     return None;
                 }
-                let fan_id = of_fan_id.trim().to_owned();
                 let slot_unix = if live_transition {
                     chrono::Utc::now().timestamp()
                 } else {
@@ -697,19 +733,7 @@ impl NotificationBus {
                 if self.is_duplicate_sale(model_id, sale_kind, &fan_id, gross_amount, &created_at) {
                     return None;
                 }
-                let rounded_gross = (gross_amount * 100.0).round() / 100.0;
-                let rounded_net = if net_amount.is_finite() && net_amount > 0.0 {
-                    (net_amount * 100.0).round() / 100.0
-                } else {
-                    (rounded_gross * ONLYFANS_NET_RATIO * 100.0).round() / 100.0
-                };
-                let resolved_created_at = if live_transition || created_at.trim().is_empty() {
-                    now_iso.to_owned()
-                } else {
-                    created_at
-                };
                 if !fan_id.is_empty() && store.is_fan_muted(model_id, &fan_id).await {
-                    let silent_source_id = next_notification_id();
                     let _ = store
                         .record_employee_sale(
                             external_key,
@@ -718,7 +742,7 @@ impl NotificationBus {
                             rounded_net,
                             sale_kind.into_notification_kind().as_str(),
                             &resolved_created_at,
-                            &silent_source_id,
+                            &deterministic_source_id,
                             "America/Caracas",
                         )
                         .await;
@@ -737,7 +761,7 @@ impl NotificationBus {
                     }
                 };
                 Some(AppNotification {
-                    id: next_notification_id(),
+                    id: deterministic_source_id,
                     kind: sale_kind.into_notification_kind(),
                     model_id: model_id.to_owned(),
                     model_name: model_name.to_owned(),
@@ -787,7 +811,7 @@ impl NotificationBus {
                 && (fan_norm.is_empty() || entry.of_fan_id.is_empty() || entry.of_fan_id == fan_norm)
                 && (event_unix == 0
                     || entry.event_unix == 0
-                    || (event_unix - entry.event_unix).abs() <= 8)
+                    || (event_unix - entry.event_unix).abs() <= 120)
         });
         if !duplicate {
             recent.push_back(SaleFingerprint {

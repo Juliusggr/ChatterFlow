@@ -74,6 +74,7 @@ static APP_DARK: AtomicBool = AtomicBool::new(false);
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 static HUB_VISIBLE: AtomicBool = AtomicBool::new(false);
 static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+static STARTUP_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 static HUB_GATE: Mutex<()> = Mutex::new(());
 
 struct HubRest {
@@ -519,8 +520,14 @@ pub async fn revoke_model_access(app: &AppHandle, model_id: &str) {
 }
 
 pub fn start_background_monitors(app: AppHandle) {
+    let my_gen = STARTUP_SYNC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if APP_QUITTING.load(Ordering::SeqCst)
+            || STARTUP_SYNC_GEN.load(Ordering::SeqCst) != my_gen
+        {
+            return;
+        }
         let models = {
             let Some(store) = app.try_state::<SupabaseStore>() else {
                 return;
@@ -528,17 +535,278 @@ pub fn start_background_monitors(app: AppHandle) {
             if !store.has_session() {
                 return;
             }
+            store.invalidate_model_list();
             store.list_models().await.unwrap_or_default()
         };
+        let mut auth_model_ids = Vec::new();
         for model in models {
             remember_model_id(&model.id);
             if model.of_user_id.is_none() {
                 continue;
             }
-            schedule_background_monitor(&app, model.id);
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            auth_model_ids.push(model.id);
         }
+        let total = auth_model_ids.len();
+        if total == 0 {
+            let _ = app.emit(
+                "startup-sync-status",
+                serde_json::json!({ "syncing": false, "completed": 0, "total": 0 }),
+            );
+            return;
+        }
+        let _ = app.emit(
+            "startup-sync-status",
+            serde_json::json!({ "syncing": true, "completed": 0, "total": total }),
+        );
+        for model_id in &auth_model_ids {
+            if APP_QUITTING.load(Ordering::SeqCst)
+                || STARTUP_SYNC_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                return;
+            }
+            schedule_background_monitor(&app, model_id.clone());
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        // Wait briefly for the parked OnlyFans WebViews to initialize their signed API client,
+        // then silently sync every accessible model (owner, admin, chatter, or dropper).
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        let mut completed = 0usize;
+        for model_id in auth_model_ids {
+            if APP_QUITTING.load(Ordering::SeqCst)
+                || STARTUP_SYNC_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                return;
+            }
+            let (Some(store), Some(bus)) = (
+                app.try_state::<SupabaseStore>(),
+                app.try_state::<SyncBus>(),
+            ) else {
+                return;
+            };
+            if !store.has_session() {
+                return;
+            }
+            let _ = sync_model_silently(&app, &store, &bus, &model_id).await;
+            completed += 1;
+            let _ = app.emit(
+                "startup-sync-status",
+                serde_json::json!({
+                    "syncing": completed < total,
+                    "completed": completed,
+                    "total": total,
+                }),
+            );
+            let _ = app.emit("models-changed", ());
+            let _ = app.emit("dropper-activity-changed", model_id);
+        }
+        let _ = app.emit(
+            "startup-sync-status",
+            serde_json::json!({ "syncing": false, "completed": total, "total": total }),
+        );
     });
+}
+
+async fn sync_model_silently(
+    app: &AppHandle,
+    store: &SupabaseStore,
+    bus: &SyncBus,
+    model_id: &str,
+) -> Result<(), String> {
+    if APP_QUITTING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut webview_opt = onlyfans_webview(app, model_id).ok();
+    for _ in 0..6 {
+        if webview_opt.is_some() || APP_QUITTING.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        webview_opt = onlyfans_webview(app, model_id).ok();
+    }
+    let Some(webview) = webview_opt else {
+        return Err("WebView de fondo no disponible".to_owned());
+    };
+    let capture_label = if app.get_webview(&messages_of_label(model_id)).is_some() {
+        messages_of_label(model_id)
+    } else {
+        window_label(model_id)
+    };
+    let _ = webview.eval("window.__CF_FORCE_LINK && window.__CF_FORCE_LINK(true)");
+    for attempt in 0..4 {
+        if APP_QUITTING.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match pull_model_api_startup(app, store, bus, model_id, &capture_label).await {
+            Ok(()) => {
+                let _ = store.refresh_fan_spend_peaks(model_id).await;
+                return Ok(());
+            }
+            Err(err) if retryable_sync_error(&err) && attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+                let _ = webview.eval("window.__CF_FORCE_LINK && window.__CF_FORCE_LINK(true)");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+async fn pull_model_api_startup(
+    app: &AppHandle,
+    store: &SupabaseStore,
+    bus: &SyncBus,
+    model_id: &str,
+    capture_label: &str,
+) -> Result<(), String> {
+    let me = crate::of_api::get_me(app, model_id).await?;
+    let me_body = serde_json::to_string(&me).map_err(|err| err.to_string())?;
+    record_capture(
+        app,
+        store,
+        bus,
+        capture_label,
+        model_id,
+        "https://onlyfans.com/api2/v2/users/me",
+        200,
+        &me_body,
+    )
+    .await?;
+
+    if let Ok(balances) = crate::of_api::get_balances(app, model_id).await {
+        if let Ok(balances_body) = serde_json::to_string(&balances) {
+            let _ = record_capture(
+                app,
+                store,
+                bus,
+                capture_label,
+                model_id,
+                "https://onlyfans.com/api2/v2/payouts/balances",
+                200,
+                &balances_body,
+            )
+            .await;
+        }
+    }
+
+    // Pull up to 6 pages (300 transactions) covering at least the last 14 days so Dashboard & reports are 100% up-to-date.
+    let cutoff_unix = chrono::Utc::now().timestamp() - 14 * 86_400;
+    let mut marker: Option<String> = None;
+    for _ in 0..6 {
+        let Ok(page) = crate::of_api::list_transactions(app, model_id, 50, marker.as_deref()).await else {
+            break;
+        };
+        let list = crate::of_api::page_list(&page);
+        let empty = list.map(|items| items.is_empty()).unwrap_or(true);
+        let reached_cutoff = list
+            .and_then(|items| items.last())
+            .and_then(|entry| {
+                entry
+                    .get("createdAt")
+                    .or_else(|| entry.get("created_at"))
+                    .and_then(|v| v.as_str())
+            })
+            .and_then(crate::supabase::unix_seconds)
+            .is_some_and(|ts| ts < cutoff_unix);
+        if let Ok(body) = serde_json::to_string(&page) {
+            let _ = record_capture(
+                app,
+                store,
+                bus,
+                capture_label,
+                model_id,
+                "https://onlyfans.com/api2/v2/payouts/transactions",
+                200,
+                &body,
+            )
+            .await;
+        }
+        if empty || reached_cutoff {
+            break;
+        }
+        match crate::of_api::next_marker(&page) {
+            Some(next) => marker = Some(next),
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // Recent active subscribers (up to 100) for dropper & fan metrics.
+    for page_idx in 0..2_u32 {
+        let Ok(page) = crate::of_api::list_subscribers(app, model_id, "active", 50, page_idx * 50).await else {
+            break;
+        };
+        let count = crate::of_api::page_list(&page).map(|list| list.len()).unwrap_or(0);
+        if let Ok(body) = serde_json::to_string(&page) {
+            let _ = record_capture(
+                app,
+                store,
+                bus,
+                capture_label,
+                model_id,
+                "https://onlyfans.com/api2/v2/subscriptions/subscribers?type=active",
+                200,
+                &body,
+            )
+            .await;
+        }
+        if count < 50 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Recent subscription notifications (up to 3 pages) for Dropper reports.
+    let mut from_id: Option<String> = None;
+    for _ in 0..3 {
+        let Ok(page) = crate::of_api::list_subscription_notifications(
+            app,
+            model_id,
+            50,
+            from_id.as_deref(),
+        )
+        .await
+        else {
+            break;
+        };
+        let list = crate::of_api::page_list(&page);
+        let count = list.map(|items| items.len()).unwrap_or(0);
+        let last_id = list.and_then(|items| {
+            items.last().and_then(|entry| {
+                entry.get("id").and_then(|val| match val {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+            })
+        });
+        if let Ok(body) = serde_json::to_string(&page) {
+            let _ = record_capture(
+                app,
+                store,
+                bus,
+                capture_label,
+                model_id,
+                "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed",
+                200,
+                &body,
+            )
+            .await;
+        }
+        if count < 50 {
+            break;
+        }
+        let Some(next) = last_id else {
+            break;
+        };
+        if from_id.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        from_id = Some(next);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    Ok(())
 }
 
 pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {

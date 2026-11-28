@@ -6,6 +6,7 @@ import {
   PanelLeft,
   PanelTop,
   Plus,
+  RefreshCw,
   Sun,
   UserRound,
   Users,
@@ -139,6 +140,7 @@ function AppShell({
   const [barPlacement, setBarPlacement] = useState<MessageBarPlacement>("top");
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [loginBanners, setLoginBanners] = useState<ToastBanner[]>([]);
+  const [startupSync, setStartupSync] = useState<{ syncing: boolean; completed: number; total: number } | null>(null);
   const modelsRef = useRef(models);
   modelsRef.current = models;
 
@@ -173,7 +175,26 @@ function AppShell({
   }, [canManage, canOpenMessages, section]);
 
   useEffect(() => {
+    let alive = true;
+    let stop = () => {};
+    void listen<{ syncing: boolean; completed: number; total: number }>("startup-sync-status", (event) => {
+      if (!alive || !event.payload) return;
+      setStartupSync(event.payload.syncing ? event.payload : null);
+    })
+      .then((unlisten) => {
+        if (alive) stop = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, []);
+
+  useEffect(() => {
     if (profile.role !== "dropper" && !canManage) return;
+    void syncDropperShiftRecords();
     let alive = true;
     let stop = () => {};
     void listen("dropper-activity-changed", () => {
@@ -351,7 +372,7 @@ function AppShell({
 
   return (
     <div
-      className="flex h-screen min-h-0"
+      className="flex h-screen w-full min-h-0 overflow-hidden"
       style={{ background: "var(--bg)", color: "var(--text-primary)" }}
     >
       <NotificationToastStack
@@ -380,7 +401,7 @@ function AppShell({
 
       {/* Sidebar nav */}
       <aside
-        className={`flex shrink-0 flex-col transition-[width] duration-200 ease-out ${navOpen ? "w-60" : "w-[4.5rem]"}`}
+        className={`flex h-full min-h-0 shrink-0 flex-col transition-[width] duration-200 ease-out ${navOpen ? "w-60" : "w-[4.5rem]"}`}
         style={{
           background: "var(--nav-bg)",
           borderRight: "1px solid var(--nav-border)",
@@ -422,7 +443,7 @@ function AppShell({
         </div>
 
         {/* Nav items */}
-        <nav id="app-nav" aria-label="Secciones" className="flex flex-col gap-0.5 p-2 flex-1">
+        <nav id="app-nav" aria-label="Secciones" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2">
           {NAV.filter((item) => (canManage || item.id !== "teams") && (canOpenMessages || item.id !== "messages")).map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
@@ -465,6 +486,20 @@ function AppShell({
           className={`flex flex-col gap-1.5 p-2 pb-4 ${navOpen ? "px-3" : "items-center"}`}
           style={{ borderTop: "1px solid var(--nav-border)" }}
         >
+          {startupSync?.syncing ? (
+            <div
+              className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs ${navOpen ? "" : "justify-center px-0"}`}
+              style={{ color: "var(--nav-muted)" }}
+              title={`Sincronizando cuentas (${startupSync.completed}/${startupSync.total})`}
+            >
+              <RefreshCw size={13} className="shrink-0 animate-spin" />
+              {navOpen ? (
+                <span className="truncate">
+                  Sincronizando ({startupSync.completed}/{startupSync.total})…
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <button
             type="button"
             className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${navOpen ? "" : "justify-center px-0"}`}
@@ -505,7 +540,7 @@ function AppShell({
 
       {/* Main content */}
       <main
-        className="min-w-0 flex-1 overflow-auto"
+        className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
         style={section === "analytics" ? { background: "var(--report-canvas)" } : undefined}
       >
         {loaded && section === "analytics" ? (
@@ -718,7 +753,7 @@ function ModelRail({
 }) {
   return (
     <aside
-      className="flex w-[3.75rem] shrink-0 flex-col items-center px-2 py-3 gap-1"
+      className="flex h-full min-h-0 w-[3.75rem] shrink-0 flex-col items-center gap-1 px-2 py-3"
       style={{
         background: "var(--nav-bg)",
         borderRight: "1px solid var(--nav-border)",

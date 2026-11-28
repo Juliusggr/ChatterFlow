@@ -22,7 +22,7 @@ pub fn set_supabase_session(
     if user_changed {
         notifications.reset_caches();
     }
-    if has_next && !had_session {
+    if has_next && (!had_session || user_changed) {
         sessions::start_background_monitors(app);
     }
 }
