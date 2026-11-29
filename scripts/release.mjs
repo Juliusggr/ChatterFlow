@@ -228,21 +228,38 @@ function resolveGitHubToken() {
 }
 
 async function githubRequest(url, token, init = {}) {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      ...(init.headers || {}),
-    },
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`GitHub API (${response.status}): ${detail || response.statusText}`);
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "User-Agent": `${REPO_NAME}-Release-Script`,
+          "X-GitHub-Api-Version": "2022-11-28",
+          ...(init.headers || {}),
+        },
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new Error(`GitHub API (${response.status}): ${detail || response.statusText}`);
+      }
+      if (response.status === 204) return null;
+      return response.json();
+    } catch (err) {
+      lastError = err;
+      const isHttpError = err instanceof Error && err.message.startsWith("GitHub API (");
+      if (isHttpError || attempt === 3) {
+        if (err instanceof Error && err.cause) {
+          throw new Error(`${err.message} (${String(err.cause)})`);
+        }
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+    }
   }
-  if (response.status === 204) return null;
-  return response.json();
+  throw lastError;
 }
 
 function findNsisArtifacts(version) {
