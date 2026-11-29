@@ -4,5 +4,3 @@ src-tauri/target/
 src-tauri/gen/schemas
 installer/
 *.log
-schema_completo.sql
-/migrations/

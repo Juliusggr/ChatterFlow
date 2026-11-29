@@ -1,0 +1,49 @@
+create or replace function public.save_model_cookies(
+  p_model_id uuid,
+  p_cookies jsonb,
+  p_fingerprint text
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if p_model_id is null or p_fingerprint is null or length(p_fingerprint) > 128 then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+  if p_cookies is null or jsonb_typeof(p_cookies) <> 'array' or jsonb_array_length(p_cookies) > 60 then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+  if not private.can_access_model(p_model_id) then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+
+  update public.models
+     set session_data = coalesce(session_data, '{}'::jsonb) || jsonb_build_object(
+           'cookies', p_cookies,
+           'cookies_fp', p_fingerprint,
+           'cookies_saved_at', to_jsonb(now())
+         )
+   where id = p_model_id;
+end;
+$$;
+
+revoke all on function public.save_model_cookies(uuid, jsonb, text) from public, anon;
+grant execute on function public.save_model_cookies(uuid, jsonb, text) to authenticated;
+
+alter table public.model_assignments replica identity full;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'model_assignments'
+  ) then
+    alter publication supabase_realtime add table public.model_assignments;
+  end if;
+end;
+$$;;
