@@ -1,0 +1,144 @@
+name: Release CreatorFloww Update
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Nueva versión (ej. 0.5.0 o patch / minor / major)"
+        required: true
+        type: string
+      mandatory:
+        description: "Marcar como actualización obligatoria ([OBLIGATORIO])"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Notas de la actualización visibles para el equipo"
+        required: false
+        default: "Mejoras de estabilidad y rendimiento"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-update:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Prepare release metadata & check existing release
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_MANDATORY: ${{ inputs.mandatory }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
+          SIGNING_KEY_CHECK: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ($env:EVENT_NAME -eq "push") {
+            $tag = $env:REF_NAME
+            # Si el release ya fue compilado y publicado desde local (npm run release), no recompilar.
+            $existingJson = $null
+            try {
+              $existingJson = gh api "repos/${{ github.repository }}/releases/tags/$tag" 2>$null | ConvertFrom-Json
+            } catch {
+              $existingJson = $null
+            }
+            if ($existingJson -and (-not $existingJson.draft)) {
+              $hasManifest = $existingJson.assets | Where-Object { $_.name -eq "latest.json" }
+              if ($hasManifest) {
+                Write-Host "El Release $tag ya está publicado con latest.json. Omitiendo compilación en la nube."
+                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                exit 0
+              }
+            }
+
+            $tagNotes = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
+            if ([string]::IsNullOrWhiteSpace($tagNotes)) {
+              $tagNotes = "Actualización CreatorFloww $tag"
+            }
+
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            $delim = "EOF_" + [guid]::NewGuid().ToString("N")
+            "notes<<$delim`n$tagNotes`n$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            $nextVer = (node scripts/release.mjs $env:INPUT_VERSION --bump-only).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($nextVer)) {
+              throw "No se pudo calcular la nueva versión a partir de '$($env:INPUT_VERSION)'."
+            }
+            $tag = "v$nextVer"
+            $cleanNotes = ($env:INPUT_NOTES -replace '^\s*\[(?:OBLIGATORIO|MANDATORY)\]\s*', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($cleanNotes)) {
+              $cleanNotes = "Actualización CreatorFloww $tag"
+            }
+            $finalNotes = if ($env:INPUT_MANDATORY -eq "true") { "[OBLIGATORIO] $cleanNotes" } else { $cleanNotes }
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            $dirty = git status --porcelain
+            if ($dirty) {
+              git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+              git commit -m "chore(release): $tag"
+              git push origin HEAD:main
+            }
+
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            $delim = "EOF_" + [guid]::NewGuid().ToString("N")
+            "notes<<$delim`n$finalNotes`n$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY_CHECK)) {
+            throw "Falta configurar el secret TAURI_SIGNING_PRIVATE_KEY en GitHub -> Settings -> Secrets and variables -> Actions."
+          }
+
+      - name: Install frontend dependencies
+        if: steps.meta.outputs.skip != 'true'
+        run: npm ci
+
+      - name: Install Rust stable
+        if: steps.meta.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cargo cache
+        if: steps.meta.outputs.skip != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Build, sign and publish Tauri update
+        if: steps.meta.outputs.skip != 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "CreatorFloww ${{ steps.meta.outputs.tag }}"
+          releaseBody: ${{ steps.meta.outputs.notes }}
+          releaseDraft: false
+          prerelease: false

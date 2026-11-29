@@ -1,7 +1,7 @@
 {
   "name": "creatorfloww",
   "private": true,
-  "version": "0.4.0-alpha",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,12 +11,15 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "installer": "tauri build",
-    "icon": "tauri icon src-tauri/icons/app-icon-source.png"
+    "icon": "tauri icon src-tauri/icons/app-icon-source.png",
+    "release": "node scripts/release.mjs",
+    "release:cloud": "node scripts/release.mjs --cloud"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.86.0",
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-notification": "^2.8.1",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^1.70.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

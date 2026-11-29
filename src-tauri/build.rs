@@ -25,6 +25,7 @@ fn main() {
                 "of_api_bridge_reply",
                 "list_vault_media",
                 "download_vault_media",
+                "prepare_for_update",
             ]),
         ),
     )

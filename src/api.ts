@@ -178,3 +178,7 @@ export function downloadVaultMedia(
 ): Promise<VaultDownloadReport> {
   return invoke("download_vault_media", { modelId, files });
 }
+
+export function prepareForUpdate(): Promise<void> {
+  return invoke("prepare_for_update");
+}

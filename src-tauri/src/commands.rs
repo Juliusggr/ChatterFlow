@@ -235,3 +235,8 @@ pub async fn ingest_of_response(
     )
     .await
 }
+
+#[tauri::command]
+pub fn prepare_for_update(app: AppHandle) {
+    sessions::shutdown_secondary_windows(&app);
+}

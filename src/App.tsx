@@ -41,6 +41,12 @@ import {
   type ToastBanner,
 } from "./Notifications";
 import { TeamsView } from "./TeamsView";
+import {
+  AppUpdaterProvider,
+  MandatoryUpdateModal,
+  SidebarUpdateControl,
+  UpdateBanner,
+} from "./Updater";
 import { syncDropperShiftRecords } from "./reports/data";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 
@@ -95,7 +101,8 @@ function useDarkMode(): [boolean, () => void] {
 /* ── Entry point ──────────────────────────────────────────────────── */
 export function App() {
   const [dark, toggleDark] = useDarkMode();
-  return (
+  const isChildView = Boolean(window.__CF_VIEW__);
+  const content = (
     <AuthGate>
       {(profile) => {
         if (window.__CF_VIEW__ === "messages-tabs") {
@@ -108,6 +115,17 @@ export function App() {
         return <AppShell profile={profile} dark={dark} toggleDark={toggleDark} />;
       }}
     </AuthGate>
+  );
+
+  if (isChildView) {
+    return content;
+  }
+
+  return (
+    <AppUpdaterProvider>
+      <MandatoryUpdateModal />
+      {content}
+    </AppUpdaterProvider>
   );
 }
 
@@ -500,6 +518,7 @@ function AppShell({
               ) : null}
             </div>
           ) : null}
+          <SidebarUpdateControl navOpen={navOpen} />
           <button
             type="button"
             className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${navOpen ? "" : "justify-center px-0"}`}
@@ -543,6 +562,7 @@ function AppShell({
         className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
         style={section === "analytics" ? { background: "var(--report-canvas)" } : undefined}
       >
+        <UpdateBanner />
         {loaded && section === "analytics" ? (
           <AnalyticsView canDeleteShifts={profile.role === "owner"} />
         ) : (

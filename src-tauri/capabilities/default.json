@@ -27,6 +27,8 @@
     "allow-delete-model",
     "allow-sync-model-data",
     "allow-list-vault-media",
-    "allow-download-vault-media"
+    "allow-download-vault-media",
+    "allow-prepare-for-update",
+    "updater:default"
   ]
 }

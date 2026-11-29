@@ -17,10 +17,11 @@
 4. [Arquitectura](#arquitectura)
 5. [Requisitos e instalación](#requisitos-e-instalación)
 6. [Scripts disponibles](#scripts-disponibles)
-7. [Estructura del proyecto](#estructura-del-proyecto)
-8. [Descripción de cada carpeta y archivo](#descripción-de-cada-carpeta-y-archivo)
-9. [Base de datos y Supabase](#base-de-datos-y-supabase)
-10. [Reglas del proyecto](#reglas-del-proyecto)
+7. [Cómo publicar una actualización](#cómo-publicar-una-actualización)
+8. [Estructura del proyecto](#estructura-del-proyecto)
+9. [Descripción de cada carpeta y archivo](#descripción-de-cada-carpeta-y-archivo)
+10. [Base de datos y Supabase](#base-de-datos-y-supabase)
+11. [Reglas del proyecto](#reglas-del-proyecto)
 
 ---
 
@@ -166,6 +167,39 @@ Definidos en [`package.json`](package.json):
 | `npm run tauri:build` | Compila en *release* y genera el instalador NSIS. |
 | `npm run installer` | Alias de `tauri build`. |
 | `npm run icon` | Regenera todos los iconos a partir de `src-tauri/icons/app-icon-source.png`. |
+| `npm run release -- <ver> "Notas"` | Compila localmente el instalador firmado y publica la actualización en GitHub Releases. |
+| `npm run release:cloud -- <ver> "Notas"` | Sube la versión y el tag para que GitHub Actions compile y publique la actualización en la nube. |
+
+---
+
+## Cómo publicar una actualización
+
+Todas las computadoras con **CreatorFloww** instalado consultan automáticamente `GitHub Releases` (`latest.json`) al iniciar, cada 15 minutos en segundo plano y al pulsar **"Buscar updates"** en la barra lateral. Cuando detectan una versión superior:
+
+- **Actualización normal**: Muestra un banner superior con **"Actualizar ahora"** y **"Más tarde"**, más un botón destacado en el menú lateral.
+- **Actualización obligatoria**: Si incluyes `--mandatory` (o `[OBLIGATORIO]` en las notas), muestra un modal bloqueante que exige actualizar antes de seguir usando la app.
+
+### Opción A — Compilar en tu PC y subir directo (más rápido)
+
+Requiere tener tu clave privada en `C:\Users\<usuario>\.tauri\creatorfloww.key` (o en la variable `TAURI_SIGNING_PRIVATE_KEY`):
+
+```powershell
+# Actualización opcional (versión explícita o patch / minor / major)
+npm run release -- 0.5.0 "Mejoras en reportes y sincronización"
+
+# Actualización obligatoria
+npm run release -- patch --mandatory "Cambio crítico obligatorio"
+```
+
+### Opción B — Compilar en la nube con GitHub Actions
+
+1. Configura una sola vez en GitHub (**Settings → Secrets and variables → Actions**) el secret `TAURI_SIGNING_PRIVATE_KEY` con el contenido de tu archivo `.tauri\creatorfloww.key`.
+2. Lanza la actualización desde terminal sin compilar en tu PC:
+   ```powershell
+   npm run release:cloud -- 0.5.0 "Nuevas funciones para el equipo"
+   npm run release:cloud -- patch --mandatory "Actualización obligatoria"
+   ```
+   O entra en **GitHub → Actions → Release CreatorFloww Update → Run workflow**, escribe la versión, marca si es obligatoria y pulsa **Run workflow**.
 
 ---
 

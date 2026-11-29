@@ -12,6 +12,7 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             app.manage(supabase::SupabaseStore::new());
             app.manage(sessions::SyncBus::new());
@@ -50,6 +51,7 @@ pub fn run() {
             of_api::of_api_bridge_reply,
             commands::list_vault_media,
             commands::download_vault_media,
+            commands::prepare_for_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CreatorFloww");
