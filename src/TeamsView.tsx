@@ -1,7 +1,8 @@
-import { Trash2, UserPlus } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { KeyRound, Trash2, UserPlus } from "lucide-react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { errorMessage } from "./api";
 import {
+  changeEmployeePassword,
   deactivateEmployee,
   deleteEmployee,
   listEmployees,
@@ -54,8 +55,12 @@ export function TeamsView({
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<{ id: string; kind: "deactivate" | "delete" } | null>(null);
+  const [passwordTargetId, setPasswordTargetId] = useState<string | null>(null);
+  const [inlinePassword, setInlinePassword] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [formNotice, setFormNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const isOwner = currentUserRole === "owner";
 
   async function reload() {
     const all = await listEmployees();
@@ -89,7 +94,10 @@ export function TeamsView({
   function beginEdit(employee: AgencyEmployee) {
     setEditingId(employee.id);
     setPendingAction(null);
+    setPasswordTargetId(null);
+    setInlinePassword("");
     setFormError(null);
+    setFormNotice(null);
     setDraft({
       username: employee.username,
       password: "",
@@ -116,11 +124,14 @@ export function TeamsView({
     }
     setBusy(editingId == null ? "save" : `save:${editingId}`);
     setFormError(null);
+    setFormNotice(null);
     try {
+      const changedPw = editingId != null && isOwner && draft.password.trim().length > 0;
+      const savedName = draft.name;
       await saveEmployee({
         id: editingId ?? undefined,
         username: draft.username,
-        password: draft.password,
+        password: editingId == null || isOwner ? draft.password : "",
         fullName: draft.name,
         role: draft.role,
         isActive: editingId == null ? true : draft.isActive,
@@ -129,7 +140,31 @@ export function TeamsView({
       });
       setDraft(emptyDraft());
       setEditingId(null);
+      if (changedPw) {
+        setFormNotice(`Cambios y nueva contraseña guardados para ${savedName}.`);
+      }
       await reload();
+    } catch (caught) {
+      setFormError(errorMessage(caught));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveInlinePassword(employee: AgencyEmployee) {
+    const nextPassword = inlinePassword.trim();
+    if (nextPassword.length < 6) {
+      setFormError("La contraseña debe tener al menos 6 caracteres.");
+      return;
+    }
+    setBusy(`password:${employee.id}`);
+    setFormError(null);
+    setFormNotice(null);
+    try {
+      await changeEmployeePassword(employee.id, nextPassword);
+      setPasswordTargetId(null);
+      setInlinePassword("");
+      setFormNotice(`Contraseña actualizada para ${employee.name}.`);
     } catch (caught) {
       setFormError(errorMessage(caught));
     } finally {
@@ -219,13 +254,16 @@ export function TeamsView({
               onChange={(event) => setDraft((current) => ({ ...current, username: event.target.value }))}
             />
           </label>
-          {editingId == null ? (
+          {editingId == null || isOwner ? (
             <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>Contraseña</span>
+              <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                {editingId == null ? "Contraseña" : "Nueva contraseña (opcional)"}
+              </span>
               <input
                 value={draft.password}
-                required
+                required={editingId == null}
                 type="password"
+                placeholder={editingId == null ? undefined : "Dejar en blanco para no cambiar"}
                 autoComplete="new-password"
                 className="cf-input"
                 onChange={(event) => setDraft((current) => ({ ...current, password: event.target.value }))}
@@ -386,6 +424,11 @@ export function TeamsView({
             {formError}
           </p>
         ) : null}
+        {formNotice ? (
+          <p role="status" className="mt-4 text-sm" style={{ color: "var(--live)" }}>
+            {formNotice}
+          </p>
+        ) : null}
         <div className="mt-5 flex flex-wrap gap-2">
           <button type="submit" disabled={saving} className="cf-btn-primary">
             {editingId == null ? "Agregar empleado" : "Guardar cambios"}
@@ -462,154 +505,235 @@ export function TeamsView({
               ) : (
                 visibleEmployees.map((employee) => {
                   const isSelf = currentUserId != null && employee.id === currentUserId;
-                  const protectedOwner = employee.role === "owner" && currentUserRole !== "owner";
+                  const protectedOwner = employee.role === "owner" && !isOwner;
                   const rowBusy =
                     busy === `deactivate:${employee.id}` ||
                     busy === `reactivate:${employee.id}` ||
-                    busy === `delete:${employee.id}`;
+                    busy === `delete:${employee.id}` ||
+                    busy === `password:${employee.id}`;
                   const confirmingDeactivate =
                     pendingAction?.id === employee.id && pendingAction.kind === "deactivate";
                   const confirmingDelete =
                     pendingAction?.id === employee.id && pendingAction.kind === "delete";
+                  const changingPassword = passwordTargetId === employee.id;
                   return (
-                    <tr
-                      key={employee.id}
-                      style={{
-                        borderBottom: "1px solid var(--border-muted)",
-                        opacity: employee.is_active ? 1 : 0.72,
-                      }}
-                    >
-                      <th scope="row" className="px-5 py-4 text-left font-semibold" style={{ color: "var(--text-primary)" }}>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span>{employee.name}</span>
-                          {!employee.is_active ? (
-                            <span
-                              className="rounded-md px-2 py-0.5 text-[11px] font-medium"
-                              style={{
-                                background: "var(--danger-bg)",
-                                color: "var(--danger)",
-                                border: "1px solid var(--danger-border)",
-                              }}
-                            >
-                              Desactivado
-                            </span>
-                          ) : null}
-                        </div>
-                      </th>
-                      <td className="px-5 py-4" style={{ color: "var(--text-secondary)" }}>{employee.username}</td>
-                      <td className="px-5 py-4">
-                        <span className="cf-badge cf-badge-brand">{roleLabel(employee.role)}</span>
-                      </td>
-                      <td className="px-5 py-4 text-xs" style={{ color: "var(--text-secondary)" }}>
-                        {summarizeSchedule(employee.days)}
-                      </td>
-                      <td
-                        className="px-5 py-4 text-sm"
+                    <Fragment key={employee.id}>
+                      <tr
                         style={{
-                          color: !employee.is_active
-                            ? "var(--text-disabled)"
-                            : employee.is_clocked_in
-                              ? "var(--live)"
-                              : "var(--text-disabled)",
+                          borderBottom: changingPassword ? "none" : "1px solid var(--border-muted)",
+                          opacity: employee.is_active ? 1 : 0.72,
                         }}
                       >
-                        {!employee.is_active ? "Inactivo" : employee.is_clocked_in ? "En turno" : "Fuera"}
-                      </td>
-                      <td className="px-5 py-4">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={rowBusy || protectedOwner}
-                            className="cf-btn-secondary"
-                            style={{ padding: "0.375rem 0.75rem" }}
-                            onClick={() => beginEdit(employee)}
-                          >
-                            Editar
-                          </button>
-                          {employee.is_active ? (
-                            confirmingDeactivate ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  className="cf-btn-danger"
-                                  style={{ padding: "0.375rem 0.75rem" }}
-                                  onClick={() => void deactivate(employee.id)}
-                                >
-                                  Confirmar baja
-                                </button>
+                        <th scope="row" className="px-5 py-4 text-left font-semibold" style={{ color: "var(--text-primary)" }}>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>{employee.name}</span>
+                            {!employee.is_active ? (
+                              <span
+                                className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+                                style={{
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger)",
+                                  border: "1px solid var(--danger-border)",
+                                }}
+                              >
+                                Desactivado
+                              </span>
+                            ) : null}
+                          </div>
+                        </th>
+                        <td className="px-5 py-4" style={{ color: "var(--text-secondary)" }}>{employee.username}</td>
+                        <td className="px-5 py-4">
+                          <span className="cf-badge cf-badge-brand">{roleLabel(employee.role)}</span>
+                        </td>
+                        <td className="px-5 py-4 text-xs" style={{ color: "var(--text-secondary)" }}>
+                          {summarizeSchedule(employee.days)}
+                        </td>
+                        <td
+                          className="px-5 py-4 text-sm"
+                          style={{
+                            color: !employee.is_active
+                              ? "var(--text-disabled)"
+                              : employee.is_clocked_in
+                                ? "var(--live)"
+                                : "var(--text-disabled)",
+                          }}
+                        >
+                          {!employee.is_active ? "Inactivo" : employee.is_clocked_in ? "En turno" : "Fuera"}
+                        </td>
+                        <td className="px-5 py-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={rowBusy || protectedOwner}
+                              className="cf-btn-secondary"
+                              style={{ padding: "0.375rem 0.75rem" }}
+                              onClick={() => beginEdit(employee)}
+                            >
+                              Editar
+                            </button>
+
+                            {isOwner ? (
+                              <button
+                                type="button"
+                                disabled={rowBusy}
+                                className="cf-btn-secondary inline-flex items-center gap-1"
+                                style={{ padding: "0.375rem 0.75rem" }}
+                                title={`Cambiar contraseña de ${employee.name}`}
+                                onClick={() => {
+                                  setPendingAction(null);
+                                  setFormError(null);
+                                  setFormNotice(null);
+                                  if (changingPassword) {
+                                    setPasswordTargetId(null);
+                                    setInlinePassword("");
+                                  } else {
+                                    setPasswordTargetId(employee.id);
+                                    setInlinePassword("");
+                                  }
+                                }}
+                              >
+                                <KeyRound size={14} strokeWidth={1.9} />
+                                Contraseña
+                              </button>
+                            ) : null}
+
+                            {employee.is_active ? (
+                              confirmingDeactivate ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={rowBusy}
+                                    className="cf-btn-danger"
+                                    style={{ padding: "0.375rem 0.75rem" }}
+                                    onClick={() => void deactivate(employee.id)}
+                                  >
+                                    Confirmar baja
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={rowBusy}
+                                    className="cf-btn-secondary"
+                                    style={{ padding: "0.375rem 0.75rem" }}
+                                    onClick={() => setPendingAction(null)}
+                                  >
+                                    Cancelar
+                                  </button>
+                                </>
+                              ) : !isSelf && !protectedOwner ? (
                                 <button
                                   type="button"
                                   disabled={rowBusy}
                                   className="cf-btn-secondary"
                                   style={{ padding: "0.375rem 0.75rem" }}
-                                  onClick={() => setPendingAction(null)}
+                                  onClick={() => {
+                                    setPasswordTargetId(null);
+                                    setPendingAction({ id: employee.id, kind: "deactivate" });
+                                  }}
                                 >
-                                  Cancelar
+                                  Desactivar
                                 </button>
-                              </>
-                            ) : !isSelf && !protectedOwner ? (
+                              ) : null
+                            ) : !protectedOwner ? (
+                              <button
+                                type="button"
+                                disabled={rowBusy}
+                                className="cf-btn-primary"
+                                style={{ padding: "0.375rem 0.75rem" }}
+                                onClick={() => void reactivate(employee.id)}
+                              >
+                                Reactivar
+                              </button>
+                            ) : null}
+
+                            {isOwner && !isSelf ? (
+                              confirmingDelete ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={rowBusy}
+                                    className="cf-btn-danger"
+                                    style={{ padding: "0.375rem 0.75rem" }}
+                                    onClick={() => void permanentlyDelete(employee.id)}
+                                  >
+                                    Confirmar eliminar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={rowBusy}
+                                    className="cf-btn-secondary"
+                                    style={{ padding: "0.375rem 0.75rem" }}
+                                    onClick={() => setPendingAction(null)}
+                                  >
+                                    Cancelar
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  className="cf-btn-danger inline-flex items-center gap-1"
+                                  style={{ padding: "0.375rem 0.75rem" }}
+                                  title={`Eliminar cuenta de ${employee.name}`}
+                                  onClick={() => {
+                                    setPasswordTargetId(null);
+                                    setPendingAction({ id: employee.id, kind: "delete" });
+                                  }}
+                                >
+                                  <Trash2 size={14} strokeWidth={1.9} />
+                                  Eliminar
+                                </button>
+                              )
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                      {isOwner && changingPassword ? (
+                        <tr style={{ borderBottom: "1px solid var(--border-muted)", background: "var(--bg-subtle)" }}>
+                          <td colSpan={6} className="px-5 py-3">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                                Nueva contraseña para <strong>{employee.name}</strong> ({employee.username}):
+                              </span>
+                              <input
+                                type="password"
+                                value={inlinePassword}
+                                placeholder="Mínimo 6 caracteres"
+                                autoComplete="new-password"
+                                className="cf-input max-w-xs"
+                                onChange={(event) => setInlinePassword(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault();
+                                    void saveInlinePassword(employee);
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={rowBusy}
+                                className="cf-btn-primary"
+                                style={{ padding: "0.375rem 0.75rem" }}
+                                onClick={() => void saveInlinePassword(employee)}
+                              >
+                                {busy === `password:${employee.id}` ? "Guardando…" : "Guardar contraseña"}
+                              </button>
                               <button
                                 type="button"
                                 disabled={rowBusy}
                                 className="cf-btn-secondary"
                                 style={{ padding: "0.375rem 0.75rem" }}
-                                onClick={() => setPendingAction({ id: employee.id, kind: "deactivate" })}
+                                onClick={() => {
+                                  setPasswordTargetId(null);
+                                  setInlinePassword("");
+                                }}
                               >
-                                Desactivar
+                                Cancelar
                               </button>
-                            ) : null
-                          ) : !protectedOwner ? (
-                            <button
-                              type="button"
-                              disabled={rowBusy}
-                              className="cf-btn-primary"
-                              style={{ padding: "0.375rem 0.75rem" }}
-                              onClick={() => void reactivate(employee.id)}
-                            >
-                              Reactivar
-                            </button>
-                          ) : null}
-
-                          {!isSelf && !protectedOwner ? (
-                            confirmingDelete ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  className="cf-btn-danger"
-                                  style={{ padding: "0.375rem 0.75rem" }}
-                                  onClick={() => void permanentlyDelete(employee.id)}
-                                >
-                                  Confirmar eliminar
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  className="cf-btn-secondary"
-                                  style={{ padding: "0.375rem 0.75rem" }}
-                                  onClick={() => setPendingAction(null)}
-                                >
-                                  Cancelar
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                className="cf-btn-danger inline-flex items-center gap-1"
-                                style={{ padding: "0.375rem 0.75rem" }}
-                                title={`Eliminar cuenta de ${employee.name}`}
-                                onClick={() => setPendingAction({ id: employee.id, kind: "delete" })}
-                              >
-                                <Trash2 size={14} strokeWidth={1.9} />
-                                Eliminar
-                              </button>
-                            )
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
                   );
                 })
               )}
@@ -626,6 +750,9 @@ function validateDraft(draft: Draft, editing: boolean): string | null {
     return "El usuario debe tener 3-32 letras, números o _.";
   }
   if (!editing && draft.password.length < 6) return "La contraseña debe tener al menos 6 caracteres.";
+  if (editing && draft.password.trim().length > 0 && draft.password.trim().length < 6) {
+    return "La nueva contraseña debe tener al menos 6 caracteres.";
+  }
   if (draft.name.trim() === "") return "El nombre es obligatorio.";
   if (!draft.role) return "Selecciona un rol.";
   const shifts = shiftsForRole(draft.role);

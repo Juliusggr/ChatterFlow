@@ -258,28 +258,9 @@ pub async fn ingest_body(
                 Some(rows) => rows,
                 None => earnings_from_payload(&value),
             };
-            let mut sub_arrivals = Vec::new();
-            if is_payout_tx {
-                for item in &earnings {
-                    if item.kind == TransactionType::Sub
-                        && !item.of_transaction_id.starts_with("chart:")
-                    {
-                        if let Some(fan_id) =
-                            item.fan_of_id.as_deref().filter(|id| !id.is_empty())
-                        {
-                            let arrived = normalize_timestamp_rfc3339(&item.created_at)
-                                .unwrap_or_else(|| item.created_at.clone());
-                            sub_arrivals.push((fan_id.to_owned(), arrived));
-                        }
-                    }
-                }
-            }
-            let (arrival_res, earnings_res) = tokio::join!(
-                store.record_fan_arrivals_batch(model_id, &sub_arrivals),
-                store.upsert_earnings_with_new(model_id, &earnings)
-            );
-            let sub_arrival_added = arrival_res.unwrap_or(false);
-            let (stats, newly_inserted) = earnings_res?;
+            let (stats, newly_inserted) =
+                store.upsert_earnings_with_new(model_id, &earnings).await?;
+            let sub_arrival_added = false;
             let model_data_changed = stats.linked > 0;
             if is_payout_tx && store.active_chatter_id().is_some() {
                 if let Ok(model) = store.get_model(model_id).await {
@@ -1259,13 +1240,19 @@ fn timestamp_from_value(value: &Value) -> Option<String> {
 }
 
 fn fan_arrived_at(object: &serde_json::Map<String, Value>) -> Option<String> {
+    // Only count incoming subscriptions to the creator, never expired/non-subscribers
+    // or outgoing subscriptions (`subscribedOnData` / `subscribedOn`).
+    if object.get("subscribedBy").and_then(bool_value) == Some(false)
+        || object.get("subscribedByExpire").and_then(bool_value) == Some(true)
+    {
+        return None;
+    }
+
     const KEYS: &[&str] = &[
         "subscribeAt",
         "subscribedAt",
         "subscribeDate",
         "startDate",
-        "subscribedOnDate",
-        "renewedAt",
     ];
     let stamp = |source: &serde_json::Map<String, Value>| {
         KEYS.iter()
@@ -1277,32 +1264,34 @@ fn fan_arrived_at(object: &serde_json::Map<String, Value>) -> Option<String> {
             .or_else(|| source.get("createdAt").and_then(timestamp_from_value))
             .or_else(|| source.get("created_at").and_then(timestamp_from_value))
     };
-    for blob_key in ["subscribedByData", "subscribedOnData", "subscribedOn"] {
-        if let Some(blob) = object.get(blob_key).and_then(Value::as_object) {
-            if let Some(found) = stamp(blob) {
-                return Some(found);
-            }
-            if let Some(subs) = blob.get("subscribes").and_then(Value::as_array) {
-                if let Some(current) = subs.iter().filter_map(Value::as_object).find_map(|entry| {
-                    if entry.get("isCurrent").and_then(bool_value) == Some(true) {
-                        entry_stamp(entry)
-                    } else {
-                        None
-                    }
-                }) {
-                    return Some(current);
-                }
-                for entry in subs {
-                    if let Some(entry_obj) = entry.as_object() {
-                        if let Some(found) = entry_stamp(entry_obj) {
-                            return Some(found);
+
+    if let Some(blob) = object.get("subscribedByData").and_then(Value::as_object) {
+        if let Some(found) = stamp(blob) {
+            return Some(found);
+        }
+        if let Some(subs) = blob.get("subscribes").and_then(Value::as_array) {
+            let mut earliest: Option<(i64, String)> = None;
+            for entry in subs.iter().filter_map(Value::as_object) {
+                if let Some(found) = entry_stamp(entry) {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&found) {
+                        let ts = dt.timestamp();
+                        if earliest.as_ref().is_none_or(|(best, _)| ts < *best) {
+                            earliest = Some((ts, found));
                         }
                     }
                 }
             }
+            if let Some((_, found)) = earliest {
+                return Some(found);
+            }
         }
+        return None;
     }
-    stamp(object)
+
+    if object.get("subscribedBy").and_then(bool_value) == Some(true) {
+        return stamp(object);
+    }
+    None
 }
 
 fn is_subscription_notification(
@@ -1330,11 +1319,15 @@ fn is_subscription_notification(
     let is_negative = kind_str.contains("unsubscrib")
         || kind_str.contains("expir")
         || kind_str.contains("cancel")
-        || kind_str.contains("renew_off")
+        || kind_str.contains("renew")
+        || kind_str.contains("recur")
+        || kind_str.contains("rebill")
         || text_str.contains("unsubscribed")
         || text_str.contains("expired")
         || text_str.contains("expirad")
-        || text_str.contains("cancel");
+        || text_str.contains("cancel")
+        || text_str.contains("renew")
+        || text_str.contains("renov");
     if is_negative {
         return false;
     }
@@ -1353,16 +1346,8 @@ fn is_subscription_notification(
     {
         return true;
     }
-    if subscribed_tab {
-        let clearly_other = kind_str.contains("like")
-            || kind_str.contains("comment")
-            || kind_str.contains("mention")
-            || kind_str.contains("favorite")
-            || kind_str.contains("tip")
-            || kind_str.contains("message")
-            || kind_str.contains("purchase")
-            || kind_str.contains("stream");
-        return !clearly_other;
+    if subscribed_tab && kind_str.is_empty() {
+        return true;
     }
     false
 }
@@ -2531,14 +2516,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_fan_arrival_from_subscribes_date_field() {
+    fn extracts_fan_arrival_from_subscribes_date_field_and_ignores_subscribed_on_data() {
         let fan = json!({
             "id": 404982216,
             "username": "u404982216",
-            "subscribedOnData": {
+            "subscribedBy": true,
+            "subscribedByData": {
                 "subscribes": [
                     {
                         "date": "2026-11-27T04:30:00+00:00",
+                        "isCurrent": false
+                    },
+                    {
+                        "date": "2026-11-28T23:00:00+00:00",
                         "isCurrent": true
                     }
                 ]
@@ -2548,6 +2538,16 @@ mod tests {
             fan_arrived_at(fan.as_object().unwrap()).as_deref(),
             Some("2026-11-27T04:30:00+00:00")
         );
+
+        let outgoing_only = json!({
+            "id": 999001,
+            "username": "othercreator",
+            "subscribedBy": false,
+            "subscribedOnData": {
+                "subscribeAt": "2026-11-28T23:00:00+00:00"
+            }
+        });
+        assert_eq!(fan_arrived_at(outgoing_only.as_object().unwrap()), None);
     }
 
     #[test]

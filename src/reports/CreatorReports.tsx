@@ -10,7 +10,6 @@ import {
   KpiCard,
   MUTED,
   MoneyTooltip,
-  PendingCell,
   PersonAvatar,
   ROW_LINE,
   ReportError,
@@ -158,13 +157,12 @@ export function CreatorReportView({ report }: { report: CreatorReport }) {
           <EmptyNote>No hay creadores sincronizados.</EmptyNote>
         ) : (
           <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[720px] table-fixed border-collapse text-left">
+            <table className="w-full min-w-[560px] table-fixed border-collapse text-left">
               <thead>
                 <tr className="text-[13px] font-normal" style={{ color: MUTED }}>
-                  <th className="w-[30%] pb-3 font-normal">Pages</th>
-                  <th className="w-[24%] pb-3 font-normal">Message earnings</th>
-                  <th className="w-[24%] pb-3 font-normal">Total earnings</th>
-                  <th className="pb-3 font-normal">Engagement ratio</th>
+                  <th className="w-[46%] pb-3 font-normal">Pages</th>
+                  <th className="w-[27%] pb-3 font-normal">Message earnings</th>
+                  <th className="w-[27%] pb-3 font-normal">Total earnings</th>
                 </tr>
               </thead>
               <tbody>
@@ -178,7 +176,6 @@ export function CreatorReportView({ report }: { report: CreatorReport }) {
                     </td>
                     <td className="py-3 tabular-nums">{formatReportMoney(page.messageEarnings)}</td>
                     <td className="py-3 tabular-nums">{formatReportMoney(page.totalEarnings)}</td>
-                    <td className="py-3 tabular-nums"><PendingCell /></td>
                   </tr>
                 ))}
               </tbody>

@@ -1055,7 +1055,9 @@ impl SupabaseStore {
                     continue;
                 }
                 if !seen.contains(&(model_id.to_owned(), clean_id.to_owned())) {
-                    let norm = normalize_timestamp_rfc3339(arrived_at).unwrap_or_else(utc_now);
+                    let Some(norm) = normalize_timestamp_rfc3339(arrived_at) else {
+                        continue;
+                    };
                     if unix_seconds(&norm).is_some_and(|ts| ts < min_unix) {
                         seen.insert((model_id.to_owned(), clean_id.to_owned()));
                         continue;

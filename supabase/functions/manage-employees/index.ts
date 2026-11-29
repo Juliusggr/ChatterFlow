@@ -9,7 +9,7 @@ const cors = {
 const ROLES = new Set(["owner", "admin", "chatter", "dropper"]);
 
 type Body = {
-  action?: "create" | "update" | "delete";
+  action?: "create" | "update" | "delete" | "change_password";
   userId?: string;
   username?: string;
   password?: string;
@@ -87,12 +87,22 @@ Deno.serve(async (req) => {
       if (!ROLES.has(role)) {
         return json({ error: "Rol inválido" }, 400);
       }
+      const nextPassword = (body.password ?? "").trim();
+      if (nextPassword.length > 0) {
+        if (manager.role !== "owner") {
+          return json({ error: "Solo el owner puede cambiar contraseñas" }, 403);
+        }
+        if (nextPassword.length < 6) {
+          return json({ error: "La contraseña debe tener al menos 6 caracteres" }, 400);
+        }
+      }
       const { data: existing, error: readError } = await admin.auth.admin.getUserById(body.userId);
       if (readError || !existing.user) {
         return json({ error: "Empleado no encontrado" }, 404);
       }
       const fullName = (body.fullName ?? String(existing.user.app_metadata?.full_name ?? "")).trim();
       const { error } = await admin.auth.admin.updateUserById(body.userId, {
+        ...(nextPassword.length > 0 ? { password: nextPassword } : {}),
         app_metadata: {
           ...existing.user.app_metadata,
           role,
@@ -124,20 +134,35 @@ Deno.serve(async (req) => {
       return json({ id: body.userId }, 200);
     }
 
+    if (body.action === "change_password") {
+      if (manager.role !== "owner") {
+        return json({ error: "Solo el owner puede cambiar contraseñas" }, 403);
+      }
+      if (!body.userId) {
+        return json({ error: "Falta el empleado" }, 400);
+      }
+      const nextPassword = (body.password ?? "").trim();
+      if (nextPassword.length < 6) {
+        return json({ error: "La contraseña debe tener al menos 6 caracteres" }, 400);
+      }
+      const { error } = await admin.auth.admin.updateUserById(body.userId, {
+        password: nextPassword,
+      });
+      if (error) {
+        return json({ error: error.message }, 400);
+      }
+      return json({ id: body.userId }, 200);
+    }
+
     if (body.action === "delete") {
+      if (manager.role !== "owner") {
+        return json({ error: "Solo el owner puede eliminar cuentas" }, 403);
+      }
       if (!body.userId) {
         return json({ error: "Falta el empleado" }, 400);
       }
       if (body.userId === userData.user.id) {
         return json({ error: "No puedes eliminar tu propia cuenta activa" }, 400);
-      }
-      const { data: targetProfile } = await admin
-        .from("profiles")
-        .select("role,is_active")
-        .eq("id", body.userId)
-        .maybeSingle();
-      if (targetProfile?.role === "owner" && manager.role !== "owner") {
-        return json({ error: "Solo un owner puede eliminar a otro owner" }, 403);
       }
       const { error: deleteProfileError } = await admin
         .from("profiles")

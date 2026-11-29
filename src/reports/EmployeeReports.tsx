@@ -210,26 +210,43 @@ export function EmployeeReportView({
             </div>
           )}
         </Surface>
-        <ol className="flex h-full flex-col justify-evenly gap-3 py-2 lg:col-span-5" aria-label="Top employees">
-          {report.ranking.map((person, index) => {
-            const rank = RANKS[index] ?? RANKS[2];
-            return (
-              <li key={person.id} className="flex items-center gap-3">
-                <PersonAvatar name={person.name} size={36} />
-                <span className="min-w-0 truncate text-[15px] font-medium" style={{ color: INK }}>{person.name}</span>
-                <span className="ml-auto text-[15px] font-semibold tabular-nums" style={{ color: INK }}>
-                  {formatReportMoney(person.amount)}
-                </span>
-                <span
-                  className="flex h-[34px] w-7 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
-                  style={{ background: rank.background, color: rank.color }}
-                >
-                  {index + 1}
-                </span>
-              </li>
-            );
-          })}
-        </ol>
+        <div className="flex h-full flex-col justify-center lg:col-span-5">
+          {report.ranking.length === 0 ? (
+            <EmptyNote>No hay ventas de chatters en este rango.</EmptyNote>
+          ) : (
+            <ol
+              className={`flex max-h-[310px] flex-col gap-3 overflow-y-auto py-2 pr-1 ${report.ranking.length <= 3 ? "h-full justify-evenly" : "justify-start"}`}
+              aria-label="Top employees"
+            >
+              {report.ranking.map((person, index) => {
+                const rank = RANKS[index] ?? { background: PILL, color: MUTED };
+                return (
+                  <li key={person.id} className="flex items-center gap-3">
+                    <PersonAvatar name={person.name} size={36} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[15px] font-medium" style={{ color: INK }}>
+                        {person.name}
+                      </p>
+                      <p className="text-xs tabular-nums" style={{ color: MUTED }}>
+                        {formatPlural(person.salesCount, "venta", "ventas")} (PPV + propinas)
+                        {person.shifts > 0 ? ` · ${formatPlural(person.shifts, "turno", "turnos")}` : ""}
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-[15px] font-semibold tabular-nums" style={{ color: INK }}>
+                      {formatReportMoney(person.amount)}
+                    </span>
+                    <span
+                      className="flex h-[34px] w-7 shrink-0 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
+                      style={{ background: rank.background, color: rank.color }}
+                    >
+                      {index + 1}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -250,12 +267,12 @@ export function EmployeeReportView({
             <table className="w-full min-w-[760px] table-fixed border-collapse text-left">
               <thead>
                 <tr className="text-[13px] font-normal" style={{ color: MUTED }}>
-                  <th className="w-[20%] pb-3 font-normal">Chatter</th>
-                  <th className="w-[14%] pb-3 font-normal">Modelos asignadas</th>
-                  <th className="w-[20%] pb-3 font-normal">Horario</th>
+                  <th className="w-[18%] pb-3 font-normal">Chatter</th>
+                  <th className="w-[20%] pb-3 font-normal">Modelos</th>
+                  <th className="w-[18%] pb-3 font-normal">Horario</th>
                   <th className="w-[12%] pb-3 font-normal">Ventas</th>
-                  <th className="w-[13%] pb-3 font-normal">Horas trabajadas</th>
-                  <th className="w-[9%] pb-3 font-normal">Turnos</th>
+                  <th className="w-[14%] pb-3 font-normal">Horas trabajadas</th>
+                  <th className="w-[10%] pb-3 font-normal">Turnos</th>
                   <th className="w-[8%] pb-3 text-right font-normal">
                     <span className="sr-only">Detalles</span>
                   </th>
@@ -344,6 +361,7 @@ function ChatterSummaryTableRow({
   onToggle: () => void;
 }) {
   const canExpand = row.models.length > 0;
+  const soldModels = row.models.filter((model) => model.sales > 0);
   return (
     <Fragment>
       <tr
@@ -358,12 +376,23 @@ function ChatterSummaryTableRow({
           </span>
         </td>
         <td className="py-3 pr-2">
-          <span
-            className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
-            style={{ background: PILL, color: row.modelsCount > 0 ? INK : MUTED }}
-          >
-            {row.modelsCount > 0 ? formatPlural(row.modelsCount, "modelo", "modelos") : "Sin modelos"}
-          </span>
+          <div className="flex flex-col items-start gap-0.5">
+            <span
+              className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
+              style={{ background: PILL, color: row.modelsCount > 0 ? INK : MUTED }}
+            >
+              {soldModels.length > 0
+                ? formatPlural(soldModels.length, "modelo con venta", "modelos con ventas")
+                : row.modelsCount > 0
+                  ? formatPlural(row.modelsCount, "modelo", "modelos")
+                  : "Sin modelos"}
+            </span>
+            {soldModels.length > 0 ? (
+              <span className="max-w-full truncate text-[11px]" style={{ color: MUTED }} title={soldModels.map((m) => m.accountName).join(", ")}>
+                {soldModels.map((m) => m.accountName).join(", ")}
+              </span>
+            ) : null}
+          </div>
         </td>
         <td className="py-3 pr-2 text-xs" style={{ color: MUTED }}>
           {row.schedule}
@@ -423,6 +452,7 @@ function ShiftGroupRow({
   const endLabel = group.shiftEnd ? formatZonedTime(group.shiftEnd, timeZone) : "En curso";
   const active = group.status === "active";
   const canExpand = group.models.length > 0;
+  const soldModels = group.models.filter((model) => model.sales > 0);
 
   return (
     <Fragment>
@@ -438,12 +468,19 @@ function ShiftGroupRow({
           </span>
         </td>
         <td className="py-3 pr-2">
-          <span
-            className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
-            style={{ background: PILL, color: group.accountsCount > 0 ? INK : MUTED }}
-          >
-            {group.accountsCount > 0 ? formatPlural(group.accountsCount, "cuenta", "cuentas") : "Sin cuentas"}
-          </span>
+          <div className="flex flex-col items-start gap-0.5">
+            <span
+              className="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium tabular-nums"
+              style={{ background: PILL, color: group.accountsCount > 0 ? INK : MUTED }}
+            >
+              {group.accountsCount > 0 ? formatPlural(group.accountsCount, "cuenta", "cuentas") : "Sin cuentas"}
+            </span>
+            {soldModels.length > 0 ? (
+              <span className="max-w-full truncate text-[11px]" style={{ color: MUTED }} title={soldModels.map((m) => m.accountName).join(", ")}>
+                {soldModels.map((m) => m.accountName).join(", ")}
+              </span>
+            ) : null}
+          </div>
         </td>
         <td className="py-3 pr-2 text-xs tabular-nums" style={{ color: MUTED }}>
           {dateLabel}

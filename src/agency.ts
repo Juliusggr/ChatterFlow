@@ -230,6 +230,7 @@ export async function saveEmployee(input: {
   days: ScheduleDay[];
   modelIds: string[];
 }): Promise<void> {
+  const trimmedPassword = (input.password ?? "").trim();
   const body = input.id
     ? {
         action: "update",
@@ -241,7 +242,7 @@ export async function saveEmployee(input: {
     : {
         action: "create",
         username: input.username,
-        password: input.password ?? "",
+        password: trimmedPassword,
         fullName: input.fullName,
         role: input.role,
       };
@@ -259,9 +260,60 @@ export async function saveEmployee(input: {
       ? replaceAssignments(userId, input.modelIds)
       : Promise.resolve(),
   ]);
+  if (input.id && trimmedPassword.length > 0) {
+    await changeEmployeePassword(userId, trimmedPassword);
+  }
   if (userId === cachedProfileUserId) {
     cachedProfileAt = 0;
   }
+}
+
+export async function changeEmployeePassword(userId: string, newPassword: string): Promise<void> {
+  const password = newPassword.trim();
+  if (!userId) throw new Error("Falta el empleado");
+  if (password.length < 6) {
+    throw new Error("La contraseña debe tener al menos 6 caracteres");
+  }
+
+  const me = await loadMyProfile();
+  if (me && me.role !== "owner") {
+    throw new Error("Solo el owner puede cambiar contraseñas");
+  }
+
+  if (me && me.id === userId) {
+    const { error: selfErr } = await supabase.auth.updateUser({ password });
+    if (selfErr) throw new Error(selfErr.message);
+    return;
+  }
+
+  const { error } = await supabase.rpc("owner_change_employee_password", {
+    p_user_id: userId,
+    p_new_password: password,
+  });
+  if (!error) return;
+  if (!isMissingRpcError(error.message)) {
+    throw new Error(error.message);
+  }
+
+  const { data, error: fnErr } = await supabase.functions.invoke("manage-employees", {
+    body: { action: "change_password", userId, password },
+  });
+  if (!fnErr) {
+    const payload = data as { error?: string } | null;
+    if (!payload?.error) return;
+    if (!/acción desconocida/i.test(payload.error)) {
+      throw new Error(payload.error);
+    }
+  } else {
+    const msg = await functionError(fnErr, data);
+    if (!/acción desconocida/i.test(msg)) {
+      throw new Error(msg);
+    }
+  }
+
+  throw new Error(
+    "Falta la función SQL owner_change_employee_password en Supabase. Ejecuta la migración 20261128200000_owner_change_password_and_view_fix.sql en el SQL Editor.",
+  );
 }
 
 async function functionError(error: { message: string; context?: Response }, data: unknown): Promise<string> {
@@ -584,6 +636,7 @@ type SaleRow = {
   name: string;
   role: string | null;
   category: string;
+  sourceId?: string;
   gross: number;
   net: number;
   at: number;
@@ -614,26 +667,60 @@ async function listSales(from: string, to: string, timeZone: string): Promise<Sa
   if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
   const { data, error } = await supabase
     .from("sales")
-    .select("model_id,fan_platform_id,employee_id,category,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
+    .select("model_id,fan_platform_id,employee_id,category,source_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
+    .in("category", ["ppv", "message", "tip"])
     .gte("recorded_at", effectiveFrom)
-    .lt("recorded_at", to);
+    .lt("recorded_at", to)
+    .order("recorded_at", { ascending: true });
   if (error) throw error;
-  return (data ?? [])
+  const raw = (data ?? [])
     .map((row) => {
       const profile = firstRelation(row.profiles);
+      const rawCat = typeof row.category === "string" ? row.category.toLowerCase() : "";
+      const category = rawCat === "message" ? "ppv" : rawCat;
       return {
         modelId: String(row.model_id ?? ""),
         fanId: normalizeFanId(row.fan_platform_id),
         employeeId: (row.employee_id as string | null) ?? "",
         name: profile?.full_name || profile?.username || "Empleado",
         role: typeof profile?.role === "string" ? profile.role : null,
-        category: typeof row.category === "string" ? row.category : "",
+        category,
+        sourceId: typeof row.source_id === "string" ? row.source_id.trim() : "",
         gross: Number(row.amount_gross),
         net: Number(row.amount_net),
         at: new Date(row.recorded_at as string).getTime(),
       };
     })
-    .filter((row) => Number.isFinite(row.at) && row.at >= chatterMinMs);
+    .filter(
+      (row) =>
+        Number.isFinite(row.at) &&
+        row.at >= chatterMinMs &&
+        Number.isFinite(row.gross) &&
+        row.gross > 0 &&
+        (row.category === "ppv" || row.category === "tip"),
+    );
+
+  const seenSources = new Set<string>();
+  const deduped: SaleRow[] = [];
+  for (const row of raw) {
+    if (row.sourceId && seenSources.has(row.sourceId)) continue;
+    const windowMs = row.category === "ppv" ? 5 * 60_000 : 2 * 60_000;
+    const dup = deduped.some(
+      (prev) =>
+        prev.modelId === row.modelId &&
+        prev.category === row.category &&
+        Math.abs(prev.gross - row.gross) <= 0.01 &&
+        (!row.fanId || !prev.fanId || row.fanId === prev.fanId) &&
+        Math.abs(row.at - prev.at) < windowMs,
+    );
+    if (dup) {
+      if (row.sourceId) seenSources.add(row.sourceId);
+      continue;
+    }
+    if (row.sourceId) seenSources.add(row.sourceId);
+    deduped.push(row);
+  }
+  return deduped;
 }
 
 export type RevenueBar = {
