@@ -7,7 +7,7 @@
 -- existing manager/self policies.
 --
 -- models_select_members opens every model row to every active member. The
--- follow-up migration 20261130130000_models_session_column_lockdown keeps
+-- follow-up migration 20261201035954_models_session_column_lockdown keeps
 -- models.session_data (OnlyFans cookies) out of direct PostgREST reads.
 
 drop policy if exists sales_select_members on public.sales;
