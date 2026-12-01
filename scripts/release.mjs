@@ -392,9 +392,12 @@ async function main() {
   fs.writeFileSync(latestJsonPath, `${JSON.stringify(latestManifest, null, 2)}\n`, "utf8");
 
   console.log("→ Confirmando versión y subiendo main a GitHub…");
-  git(["add", "package.json", "package-lock.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock"]);
-  gitWithIdentity(["commit", "-m", `chore(release): ${tag}`]);
-  git(["push", "origin", "main"]);
+  const versionFiles = ["package.json", "package-lock.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock"];
+  git(["add", ...versionFiles]);
+  if (git(["status", "--porcelain", "--", ...versionFiles])) {
+    gitWithIdentity(["commit", "-m", `chore(release): ${tag}`]);
+    git(["push", "origin", "main"]);
+  }
   const headSha = git(["rev-parse", "HEAD"]);
 
   console.log(`→ Creando Release borrador ${tag} en GitHub…`);
