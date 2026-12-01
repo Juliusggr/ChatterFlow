@@ -65,7 +65,7 @@ export function AuthGate({ children }: { children: (profile: AgencyProfile) => R
   }, []);
 
   if (!ready) {
-    return <main className="min-h-screen" style={{ background: "var(--bg)" }} />;
+    return <main className="h-full" style={{ background: "var(--bg)" }} />;
   }
   if (!profile) {
     return <LoginScreen onSignedIn={(next) => void handleSignedIn(next)} />;

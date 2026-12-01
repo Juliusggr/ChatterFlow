@@ -24,7 +24,7 @@ export function LoginScreen({ onSignedIn }: { onSignedIn: (profile: AgencyProfil
   }
 
   return (
-    <div className="flex min-h-screen flex-col" style={{ background: "var(--bg)" }}>
+    <div className="flex h-full flex-col overflow-y-auto" style={{ background: "var(--bg)" }}>
       <UpdateBanner />
       <main className="flex flex-1 items-center justify-center px-6">
         <form onSubmit={(event) => void submit(event)} className="cf-card w-full max-w-sm" style={{ padding: "1.75rem" }}>

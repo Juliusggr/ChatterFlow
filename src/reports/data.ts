@@ -174,6 +174,8 @@ type EmployeeReportInputs = {
   accountsByChatter: Map<string, AssignedAccount[]>;
   modelNamesById: Map<string, string>;
   shifts: DropperShiftRow[];
+  shiftLogUserId: string | null;
+  visibleModelIds: ReadonlySet<string> | null;
 };
 
 let creatorCache: {
@@ -193,15 +195,14 @@ export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBa
   }
 
   const manager = isManager(profile.role);
-  const chatters = manager
-    ? await listActiveChatters()
-    : profile.role === "chatter"
-      ? [{ id: profile.id, name: displayName(profile.full_name, profile.username) }]
-      : [];
+  // Chatters see every peer in the ranking/summary; only the shift log stays private.
+  const seesAllChatters = manager || profile.role === "chatter";
+  const chatters = seesAllChatters ? await listActiveChatters() : [];
   const chatterIds = chatters.map((chatter) => chatter.id);
+  const shiftLogUserId = manager ? null : profile.id;
 
   const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
-    listChatterSales(range, timeZone, manager ? null : profile.id),
+    listChatterSales(range, timeZone, seesAllChatters ? null : profile.id),
     listScheduleSlots(chatterIds),
     listAssignedAccounts(chatterIds),
     listChatterShifts(chatterIds, range, timeZone),
@@ -227,6 +228,8 @@ export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBa
     accountsByChatter,
     modelNamesById,
     shifts: chatterShifts,
+    shiftLogUserId,
+    visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
   };
   employeeCache = { key: cacheKey, at: Date.now(), inputs };
   return buildEmployeeReport({ range, basis, timeZone, ...inputs });
@@ -253,14 +256,11 @@ export async function loadChatterRankings(
   const profile = await loadMyProfile();
   if (!profile) return { net: [], gross: [] };
   const manager = isManager(profile.role);
-  const chatters = manager
-    ? await listActiveChatters()
-    : profile.role === "chatter"
-      ? [{ id: profile.id, name: displayName(profile.full_name, profile.username) }]
-      : [];
+  const seesAllChatters = manager || profile.role === "chatter";
+  const chatters = seesAllChatters ? await listActiveChatters() : [];
   const chatterIds = chatters.map((chatter) => chatter.id);
   const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx] = await Promise.all([
-    listChatterSales(window, timeZone, manager ? null : profile.id),
+    listChatterSales(window, timeZone, seesAllChatters ? null : profile.id),
     listScheduleSlots(chatterIds),
     listAssignedAccounts(chatterIds),
     listChatterShifts(chatterIds, window, timeZone),
@@ -301,6 +301,8 @@ export function buildEmployeeReport(input: {
   accountsByChatter?: Map<string, AssignedAccount[]>;
   modelNamesById?: Map<string, string>;
   shifts?: DropperShiftRow[];
+  shiftLogUserId?: string | null;
+  visibleModelIds?: ReadonlySet<string> | null;
   now?: Date;
 }): EmployeeReport {
   const now = input.now ?? new Date();
@@ -460,6 +462,7 @@ export function buildEmployeeReport(input: {
   ): ChatterModelBreakdown[] => {
     const ids = new Set<string>([...assigned.map((account) => account.modelId), ...map.keys()]);
     return [...ids]
+      .filter((modelId) => !input.visibleModelIds || input.visibleModelIds.has(modelId))
       .map((modelId) => {
         const totals = map.get(modelId) ?? { sales: 0, count: 0 };
         return {
@@ -529,6 +532,11 @@ export function buildEmployeeReport(input: {
     })
     .sort((a, b) => new Date(b.shiftStart).getTime() - new Date(a.shiftStart).getTime());
 
+  // Shift log privacy: non-managers only see their own individual shift entries.
+  const visibleShiftGroups = input.shiftLogUserId
+    ? shiftGroups.filter((group) => group.chatterUserId === input.shiftLogUserId)
+    : shiftGroups;
+
   return {
     labels: buckets.map((bucket) => bucket.label),
     series,
@@ -543,7 +551,7 @@ export function buildEmployeeReport(input: {
     totalWorkedMinutes: rows.reduce((sum, row) => sum + row.workedMinutes, 0),
     totalShifts: shiftGroups.length,
     rows,
-    shiftGroups,
+    shiftGroups: visibleShiftGroups,
   };
 }
 
@@ -578,6 +586,7 @@ export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBas
   ]);
   if (modelsRes.error) throw modelsRes.error;
   const modelsList = modelsRes.data ?? [];
+  const visibleModelIds = new Set(modelsList.map((model) => String(model.id)));
 
   const curStart = currentWin.from ? new Date(currentWin.from).getTime() : null;
   const curEnd = new Date(currentWin.to).getTime();
@@ -587,6 +596,7 @@ export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBas
   const currentRows: ModelEarningRow[] = [];
   const prevRows: ModelEarningRow[] = [];
   for (const row of allRows) {
+    if (!visibleModelIds.has(row.modelId)) continue;
     const ms = new Date(row.at).getTime();
     if (!Number.isFinite(ms)) continue;
     if ((curStart === null || ms >= curStart) && ms < curEnd) {
@@ -906,12 +916,11 @@ type ActivityEvent = {
 export async function loadDropperReport(range: ReportRangeId, timeZone: string): Promise<DropperReport> {
   const profile = await loadMyProfile();
   if (!profile) throw new Error("No hay una sesión activa");
-  const people = isManager(profile.role)
-    ? await listActiveByRole("dropper")
-    : profile.role === "dropper"
-      ? [{ id: profile.id, name: displayName(profile.full_name, profile.username) }]
-      : [];
+  const manager = isManager(profile.role);
+  // Droppers see every peer in the ranking/summary; only the shift log stays private.
+  const people = manager || profile.role === "dropper" ? await listActiveByRole("dropper") : [];
   const ids = people.map((person) => person.id);
+  const shiftLogUserId = manager ? null : profile.id;
   if (ids.length === 0) {
     return buildDropperReport({
       range,
@@ -922,12 +931,13 @@ export async function loadDropperReport(range: ReportRangeId, timeZone: string):
       shifts: [],
       storedRecords: [],
       activity: [],
+      shiftLogUserId,
     });
   }
 
   const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
     listScheduleSlots(ids),
-    listAssignedAccounts(ids),
+    listDropperReportAccounts(ids),
     listDropperShifts(ids, range, timeZone),
     listDropperActivity(range, timeZone),
     listRemoteDropperShiftRecords(ids, range, timeZone),
@@ -943,8 +953,16 @@ export async function loadDropperReport(range: ReportRangeId, timeZone: string):
     storedRecords: storedRemote,
     dismissedShifts,
     activity,
+    shiftLogUserId,
+    visibleModelIds: manager ? null : new Set(
+      [...accountsByPerson.values()].flatMap((accounts) => accounts.map((account) => account.modelId)),
+    ),
   });
-  void persistDropperShiftEntriesIfChanged(report.shiftRecords, storedRemote);
+  const ownModelIds = new Set((accountsByPerson.get(profile.id) ?? []).map((account) => account.modelId));
+  const persistableRecords = manager
+    ? report.shiftRecords
+    : report.shiftRecords.filter((entry) => entry.dropperUserId === profile.id && ownModelIds.has(entry.modelId));
+  void persistDropperShiftEntriesIfChanged(persistableRecords, storedRemote);
   return report;
 }
 
@@ -982,6 +1000,8 @@ export function buildDropperReport(input: {
   storedRecords?: DropperShiftRecord[];
   dismissedShifts?: LocalDismissedShift[];
   activity: ActivityEvent[];
+  shiftLogUserId?: string | null;
+  visibleModelIds?: ReadonlySet<string> | null;
   now?: Date;
 }): DropperReport {
   const now = input.now ?? new Date();
@@ -1426,7 +1446,7 @@ export function buildDropperReport(input: {
   }
 
   const sortModelBreakdowns = (models: DropperModelBreakdown[]) =>
-    models.sort(
+    models.filter((model) => !input.visibleModelIds || input.visibleModelIds.has(model.modelId)).sort(
       (a, b) =>
         b.subscriptionsCount - a.subscriptionsCount ||
         b.publicationsCount - a.publicationsCount ||
@@ -1516,6 +1536,11 @@ export function buildDropperReport(input: {
       };
     });
 
+  // Shift log privacy: non-managers only see their own individual shift entries.
+  const visibleShiftGroups = input.shiftLogUserId
+    ? shiftGroups.filter((group) => group.dropperUserId === input.shiftLogUserId)
+    : shiftGroups;
+
   return {
     labels: buckets.map((bucket) => bucket.label),
     series,
@@ -1524,19 +1549,21 @@ export function buildDropperReport(input: {
     totalFans: rows.reduce((sum, row) => sum + row.fans, 0),
     totalShifts: shiftGroups.length,
     rows,
-    shiftGroups,
-    shiftRecords: orderedShifts.map(
-      ({
-        startMs: _s,
-        endMs: _e,
-        slotStartMs: _ss,
-        slotEndMs: _se,
-        fanSlotEndMs: _fse,
-        livePosts: _lp,
-        liveFans: _lf,
-        ...entry
-      }) => entry,
-    ),
+    shiftGroups: visibleShiftGroups,
+    shiftRecords: orderedShifts
+      .filter((entry) => !input.visibleModelIds || input.visibleModelIds.has(entry.modelId))
+      .map(
+        ({
+          startMs: _s,
+          endMs: _e,
+          slotStartMs: _ss,
+          slotEndMs: _se,
+          fanSlotEndMs: _fse,
+          livePosts: _lp,
+          liveFans: _lf,
+          ...entry
+        }) => entry,
+      ),
   };
 }
 
@@ -1911,6 +1938,19 @@ async function listAssignedAccounts(ids: string[]): Promise<Map<string, Assigned
       name: String(remote?.name || remote?.handle || "Cuenta").trim() || "Cuenta",
     });
     assigned.set(userId, list);
+  }
+  return assigned;
+}
+
+async function listDropperReportAccounts(ids: string[]): Promise<Map<string, AssignedAccount[]>> {
+  const { data, error } = await supabase.rpc("dropper_report_accounts").in("user_id", ids);
+  if (error) throw error;
+  const assigned = new Map<string, AssignedAccount[]>();
+  for (const row of data ?? []) {
+    const userId = row.user_id as string;
+    const accounts = assigned.get(userId) ?? [];
+    accounts.push({ modelId: row.model_id as string, name: row.account_name as string });
+    assigned.set(userId, accounts);
   }
   return assigned;
 }

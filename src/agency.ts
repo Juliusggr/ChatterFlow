@@ -827,7 +827,8 @@ type RealTxMatchEntry = {
   used: boolean;
 };
 
-async function fetchRangeModelTransactions(from: string, to: string) {
+async function fetchRangeModelTransactions(from: string, to: string, visibleModelIds: ReadonlySet<string> | null) {
+  if (visibleModelIds?.size === 0) return [];
   const pageSize = 1000;
   const all: {
     model_id: unknown;
@@ -839,7 +840,7 @@ async function fetchRangeModelTransactions(from: string, to: string) {
     created_at: unknown;
   }[] = [];
   for (let page = 0; page < 20; page += 1) {
-    const { data, error } = await supabase
+    let query = supabase
       .from("model_transactions")
       .select("model_id,of_transaction_id,of_fan_id,type,gross_amount,net_amount,created_at")
       .gte("created_at", from)
@@ -847,6 +848,8 @@ async function fetchRangeModelTransactions(from: string, to: string) {
       .order("created_at", { ascending: true })
       .order("id", { ascending: true })
       .range(page * pageSize, page * pageSize + pageSize - 1);
+    if (visibleModelIds) query = query.in("model_id", [...visibleModelIds]);
+    const { data, error } = await query;
     if (error) throw error;
     const batch = data ?? [];
     all.push(...batch);
@@ -861,6 +864,7 @@ async function dashboardChannelsAndRevenue(
   hourly: boolean,
   timeZone: string,
   sales: SaleRow[],
+  visibleModelIds: ReadonlySet<string> | null,
 ): Promise<{
   channels: Record<EarningsBasis, DashboardChannelPoint[]>;
   revenue: PeriodRevenue;
@@ -882,7 +886,7 @@ async function dashboardChannelsAndRevenue(
   const yestParts = zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone);
   const yesterdayKey = `${yestParts.year}-${String(yestParts.month).padStart(2, "0")}-${String(yestParts.day).padStart(2, "0")}`;
 
-  const rawTxRows = await fetchRangeModelTransactions(from, to).catch(() => null);
+  const rawTxRows = await fetchRangeModelTransactions(from, to, visibleModelIds).catch(() => null);
 
   const realTxPool: RealTxMatchEntry[] = [];
   const realModelTypeDays = new Set<string>();
@@ -1047,9 +1051,13 @@ export async function loadDashboardSnapshot(
     getFanCounts().catch(() => null),
   ]);
 
+  const visibleModelIds = profile && isManager(profile.role)
+    ? null
+    : new Set((fans?.accounts ?? []).map((account) => account.modelId));
+  const visibleSales = visibleModelIds ? sales.filter((sale) => visibleModelIds.has(sale.modelId)) : sales;
   const [{ salesByBasis }, { channels, revenue }] = await Promise.all([
     Promise.resolve(computeSalesMetrics(sales, from, to, timeZone)),
-    dashboardChannelsAndRevenue(from, to, hourly, timeZone, sales),
+    dashboardChannelsAndRevenue(from, to, hourly, timeZone, visibleSales, visibleModelIds),
   ]);
   const onShift = Boolean(profile && activeShifts.some((item) => item.userId === profile.id));
 

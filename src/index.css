@@ -162,6 +162,11 @@ html, body, #root {
   height: 100%;
 }
 
+html, body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 body {
   margin: 0;
   background: var(--bg);

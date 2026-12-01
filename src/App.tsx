@@ -390,7 +390,7 @@ function AppShell({
 
   return (
     <div
-      className="flex h-screen w-full min-h-0 overflow-hidden"
+      className="flex h-full w-full min-h-0 overflow-hidden"
       style={{ background: "var(--bg)", color: "var(--text-primary)" }}
     >
       <NotificationToastStack
