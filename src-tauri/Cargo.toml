@@ -1,6 +1,6 @@
 [package]
 name = "creatorfloww"
-version = "0.4.1"
+version = "0.5.0"
 description = "CreatorFloww desktop CRM"
 edition = "2021"
 rust-version = "1.95"
