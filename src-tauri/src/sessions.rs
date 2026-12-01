@@ -328,6 +328,15 @@ pub fn apply_app_theme(app: &AppHandle, dark: bool) {
     let _ = app.emit("theme-changed", dark);
 }
 
+pub fn refresh_scripts_overlays(app: &AppHandle) {
+    let script = "window.__CF_SCRIPTS_REFRESH && window.__CF_SCRIPTS_REFRESH();";
+    for (label, webview) in app.webviews() {
+        if label.contains("-of") || label.starts_with("model-") {
+            let _ = webview.eval(script);
+        }
+    }
+}
+
 fn theme_bootstrap() -> String {
     let dark = app_is_dark();
     let theme = if dark { "dark" } else { "light" };
@@ -2693,7 +2702,7 @@ fn schedule_profile_link(app: &AppHandle, model_id: String, label: String) {
 fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     let model_id_json = serde_json::to_string(model_id).unwrap_or_else(|_| "\"\"".to_owned());
     let dark = app_is_dark();
-    format!(
+    let base = format!(
         r##"
 (() => {{
   const modelId = {model_id_json};
@@ -4147,7 +4156,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   function findSendButton() {{
     const buttons = document.querySelectorAll("button, [role='button']");
     for (const btn of buttons) {{
-      if (btn.closest && btn.closest("#cf-emoji-dock")) continue;
+      if (btn.closest && (btn.closest("#cf-emoji-dock") || btn.closest("#cf-scripts-dock") || btn.closest("#cf-scripts-popover"))) continue;
       const text = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
       const label = ((btn.getAttribute && (btn.getAttribute("aria-label") || btn.getAttribute("title"))) || "").trim().toLowerCase();
       if (text === "enviar" || text === "send" || label === "enviar" || label === "send") return btn;
@@ -4229,12 +4238,24 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     bar.insertBefore(dock, bar.firstChild);
   }}
 
+  window.__CF_SCRIPTS_BRIDGE = {{
+    modelId: modelId,
+    findSendButton: findSendButton,
+    composerBar: composerBar,
+    composerInput: composerInput,
+    safeClick: safeClick,
+    isChatPage: isChatPage,
+    isDark: () => ofDark
+  }};
+
   let cleanQueued = false;
   const runComposerPass = () => {{
     if (isLoginOrAuthSurface()) return;
     if (window.__CF_APPLY_THEME) window.__CF_APPLY_THEME(ofDark);
+    if (window.__CF_SCRIPTS_THEME) window.__CF_SCRIPTS_THEME();
     cleanComposerButtons();
     mountChatEmoji();
+    if (window.__CF_MOUNT_SCRIPTS) window.__CF_MOUNT_SCRIPTS();
 
     const confirmDeleteBtn = findConfirmDeleteButton();
     if (confirmDeleteBtn && !confirmDeleteBtn.dataset.cfClicked) {{
@@ -4286,6 +4307,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   setInterval(() => {{
     if (isLoginOrAuthSurface()) return;
     mountChatEmoji();
+    if (window.__CF_MOUNT_SCRIPTS) window.__CF_MOUNT_SCRIPTS();
     if (!isChatPage()) runComposerPass();
   }}, 800);
   setInterval(() => {{
@@ -4330,7 +4352,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   }}
 }})();
 "##
-    )
+    );
+    format!("{base}\n{}", include_str!("chat_scripts_overlay.js"))
 }
 
 fn spawn_reader(app: AppHandle, webview_label: String, model_id: String) {

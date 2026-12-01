@@ -113,6 +113,51 @@ pub struct EarningStats {
     pub linked: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(alias = "model_id")]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(alias = "created_at", default)]
+    pub created_at: String,
+    #[serde(alias = "updated_at", default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptItem {
+    pub id: String,
+    #[serde(alias = "folder_id")]
+    pub folder_id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(alias = "created_at", default)]
+    pub created_at: String,
+    #[serde(alias = "updated_at", default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptsBundle {
+    pub folders: Vec<ScriptFolder>,
+    pub scripts: Vec<ScriptItem>,
+    pub sent_script_ids: Vec<String>,
+    pub can_manage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScriptSendRow {
+    script_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FanListItem {
@@ -1908,6 +1953,255 @@ impl SupabaseStore {
             Err(err) if sale_record_suppressed(&err) => Ok(()),
             Err(err) => Err(err),
         }
+    }
+
+    pub fn is_manager_session(&self) -> bool {
+        self.session
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .is_some_and(|auth| {
+                let role = auth.role.trim().to_ascii_lowercase();
+                role == "owner" || role == "admin"
+            })
+    }
+
+    pub fn can_manage_scripts(&self) -> bool {
+        self.session
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .is_some_and(|auth| {
+                let role = auth.role.trim().to_ascii_lowercase();
+                role == "owner" || role == "admin" || role == "chatter"
+            })
+    }
+
+    pub fn active_user_id(&self) -> Option<String> {
+        self.session
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|auth| auth.user_id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub async fn list_scripts_bundle(
+        &self,
+        model_id: Option<&str>,
+        fan_platform_id: Option<&str>,
+    ) -> Result<ScriptsBundle, DbError> {
+        let model_filter = model_id.map(str::trim).filter(|value| !value.is_empty());
+        let mut folders_req = self.request(Method::GET, "script_folders")?.query(&[
+            ("select", "id,name,model_id,position,created_at,updated_at"),
+            ("order", "position.asc,created_at.asc"),
+        ]);
+        if let Some(mid) = model_filter {
+            folders_req = folders_req.query(&[("or", format!("(model_id.is.null,model_id.eq.{mid})"))]);
+        }
+        let folders: Vec<ScriptFolder> = self.send_json(folders_req).await?;
+
+        let folder_ids: HashSet<String> = folders.iter().map(|folder| folder.id.clone()).collect();
+        let scripts_req = self.request(Method::GET, "scripts")?.query(&[
+            ("select", "id,folder_id,title,body,position,created_at,updated_at"),
+            ("order", "position.asc,created_at.asc"),
+        ]);
+        let all_scripts: Vec<ScriptItem> = self.send_json(scripts_req).await?;
+        let scripts: Vec<ScriptItem> = if model_filter.is_some() {
+            all_scripts
+                .into_iter()
+                .filter(|item| folder_ids.contains(&item.folder_id))
+                .collect()
+        } else {
+            all_scripts
+        };
+
+        let mut sent_script_ids = Vec::new();
+        if let (Some(mid), Some(fan_id)) = (
+            model_filter,
+            fan_platform_id
+                .map(|value| value.trim().trim_start_matches(['u', 'U']))
+                .filter(|value| !value.is_empty()),
+        ) {
+            let sends_req = self.request(Method::GET, "script_sends")?.query(&[
+                ("select", "script_id"),
+                ("model_id", &format!("eq.{mid}")),
+                ("fan_platform_id", &format!("eq.{fan_id}")),
+            ]);
+            if let Ok(rows) = self.send_json::<Vec<ScriptSendRow>>(sends_req).await {
+                sent_script_ids = rows.into_iter().map(|row| row.script_id).collect();
+            }
+        }
+
+        Ok(ScriptsBundle {
+            folders,
+            scripts,
+            sent_script_ids,
+            can_manage: self.can_manage_scripts(),
+        })
+    }
+
+    pub async fn create_script_folder(
+        &self,
+        name: &str,
+        model_id: Option<&str>,
+    ) -> Result<ScriptFolder, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Invalid("El nombre de la carpeta es obligatorio".to_owned()));
+        }
+        let clean_model = model_id.map(str::trim).filter(|value| !value.is_empty());
+        let mut payload = json!({
+            "name": trimmed,
+            "model_id": clean_model,
+            "updated_at": utc_now(),
+        });
+        if let Some(uid) = self.active_user_id() {
+            payload["created_by"] = json!(uid);
+        }
+        let req = self
+            .request(Method::POST, "script_folders")?
+            .header("Prefer", "return=representation")
+            .json(&payload);
+        let rows: Vec<ScriptFolder> = self.send_json(req).await?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| DbError::Http("No se pudo crear la carpeta".to_owned()))
+    }
+
+    pub async fn update_script_folder(
+        &self,
+        id: &str,
+        name: &str,
+        model_id: Option<&str>,
+    ) -> Result<ScriptFolder, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Invalid("El nombre de la carpeta es obligatorio".to_owned()));
+        }
+        let clean_model = model_id.map(str::trim).filter(|value| !value.is_empty());
+        let req = self
+            .request(Method::PATCH, "script_folders")?
+            .query(&[("id", &format!("eq.{}", id.trim()))])
+            .header("Prefer", "return=representation")
+            .json(&json!({
+                "name": trimmed,
+                "model_id": clean_model,
+                "updated_at": utc_now(),
+            }));
+        let rows: Vec<ScriptFolder> = self.send_json(req).await?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| DbError::NotFound("Carpeta no encontrada".to_owned()))
+    }
+
+    pub async fn delete_script_folder(&self, id: &str) -> Result<(), DbError> {
+        let req = self
+            .request(Method::DELETE, "script_folders")?
+            .query(&[("id", &format!("eq.{}", id.trim()))]);
+        self.send_empty(req).await
+    }
+
+    pub async fn create_script_item(
+        &self,
+        folder_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<ScriptItem, DbError> {
+        let clean_folder = folder_id.trim();
+        let clean_title = title.trim();
+        let clean_body = body.trim();
+        if clean_folder.is_empty() {
+            return Err(DbError::Invalid("Selecciona una carpeta".to_owned()));
+        }
+        if clean_title.is_empty() {
+            return Err(DbError::Invalid("El título del script es obligatorio".to_owned()));
+        }
+        if clean_body.is_empty() {
+            return Err(DbError::Invalid("El texto del script es obligatorio".to_owned()));
+        }
+        let mut payload = json!({
+            "folder_id": clean_folder,
+            "title": clean_title,
+            "body": clean_body,
+            "updated_at": utc_now(),
+        });
+        if let Some(uid) = self.active_user_id() {
+            payload["created_by"] = json!(uid);
+        }
+        let req = self
+            .request(Method::POST, "scripts")?
+            .header("Prefer", "return=representation")
+            .json(&payload);
+        let rows: Vec<ScriptItem> = self.send_json(req).await?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| DbError::Http("No se pudo crear el script".to_owned()))
+    }
+
+    pub async fn update_script_item(
+        &self,
+        id: &str,
+        folder_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<ScriptItem, DbError> {
+        let clean_folder = folder_id.trim();
+        let clean_title = title.trim();
+        let clean_body = body.trim();
+        if clean_folder.is_empty() || clean_title.is_empty() || clean_body.is_empty() {
+            return Err(DbError::Invalid("Carpeta, título y texto son obligatorios".to_owned()));
+        }
+        let req = self
+            .request(Method::PATCH, "scripts")?
+            .query(&[("id", &format!("eq.{}", id.trim()))])
+            .header("Prefer", "return=representation")
+            .json(&json!({
+                "folder_id": clean_folder,
+                "title": clean_title,
+                "body": clean_body,
+                "updated_at": utc_now(),
+            }));
+        let rows: Vec<ScriptItem> = self.send_json(req).await?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| DbError::NotFound("Script no encontrado".to_owned()))
+    }
+
+    pub async fn delete_script_item(&self, id: &str) -> Result<(), DbError> {
+        let req = self
+            .request(Method::DELETE, "scripts")?
+            .query(&[("id", &format!("eq.{}", id.trim()))]);
+        self.send_empty(req).await
+    }
+
+    pub async fn mark_script_sent(
+        &self,
+        script_id: &str,
+        model_id: &str,
+        fan_platform_id: &str,
+    ) -> Result<(), DbError> {
+        let clean_script = script_id.trim();
+        let clean_model = model_id.trim();
+        let clean_fan = fan_platform_id.trim().trim_start_matches(['u', 'U']);
+        if clean_script.is_empty() || clean_model.is_empty() || clean_fan.is_empty() {
+            return Ok(());
+        }
+        let mut payload = json!({
+            "script_id": clean_script,
+            "model_id": clean_model,
+            "fan_platform_id": clean_fan,
+            "sent_at": utc_now(),
+        });
+        if let Some(uid) = self.active_user_id() {
+            payload["sent_by"] = json!(uid);
+        }
+        let req = self
+            .request(Method::POST, "script_sends")?
+            .query(&[("on_conflict", "script_id,model_id,fan_platform_id")])
+            .header("Prefer", "resolution=merge-duplicates,return=minimal")
+            .json(&payload);
+        self.send_empty(req).await
     }
 }
 

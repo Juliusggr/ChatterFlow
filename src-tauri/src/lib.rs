@@ -52,6 +52,14 @@ pub fn run() {
             commands::list_vault_media,
             commands::download_vault_media,
             commands::prepare_for_update,
+            commands::list_scripts_bundle,
+            commands::create_script_folder,
+            commands::update_script_folder,
+            commands::delete_script_folder,
+            commands::create_script_item,
+            commands::update_script_item,
+            commands::delete_script_item,
+            commands::mark_script_sent,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CreatorFloww");

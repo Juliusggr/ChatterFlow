@@ -1,5 +1,6 @@
 import {
   BarChart3,
+  FileText,
   LayoutDashboard,
   MessageSquare,
   Moon,
@@ -46,8 +47,10 @@ import {
   MandatoryUpdateModal,
   SidebarUpdateControl,
   UpdateBanner,
+  WhatsNewModal,
 } from "./Updater";
 import { syncDropperShiftRecords } from "./reports/data";
+import { ScriptsManager } from "./messages/scripts/ScriptsManager";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 
 type Section = "dashboard" | "teams" | "models" | "messages" | "analytics";
@@ -124,6 +127,7 @@ export function App() {
   return (
     <AppUpdaterProvider>
       <MandatoryUpdateModal />
+      <WhatsNewModal />
       {content}
     </AppUpdaterProvider>
   );
@@ -616,6 +620,7 @@ function AppShell({
           {loaded && canOpenMessages && section === "messages" ? (
             <MessagesSection
               models={models}
+              canManageScripts={canOpenMessages}
               barPlacement={barPlacement}
               unreadCounts={unreadCounts}
               onChangePlacement={handleChangeBarPlacement}
@@ -632,17 +637,21 @@ function AppShell({
 /* ── MessagesSection ──────────────────────────────────────────────── */
 function MessagesSection({
   models,
+  canManageScripts,
   barPlacement,
   unreadCounts,
   onChangePlacement,
   onOpen,
 }: {
   models: Model[];
+  canManageScripts: boolean;
   barPlacement: MessageBarPlacement;
   unreadCounts: Record<string, number>;
   onChangePlacement: (placement: MessageBarPlacement) => void;
   onOpen: (modelId: string) => void;
 }) {
+  const [tab, setTab] = useState<"accounts" | "scripts">("accounts");
+
   return (
     <section className="flex flex-col gap-5">
       <header className="flex flex-wrap items-end justify-between gap-4">
@@ -651,61 +660,117 @@ function MessagesSection({
             Messages
           </h1>
           <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {barPlacement === "sidebar"
-              ? "Las cuentas se muestran en una barra lateral izquierda dentro de la ventana de mensajes."
-              : "Las cuentas se muestran en la barra superior de pestañas dentro de la ventana de mensajes."}
+            {tab === "scripts"
+              ? "Crea carpetas y scripts prearmados para que los chatters los inserten o envíen desde el chat con Tab."
+              : barPlacement === "sidebar"
+                ? "Las cuentas se muestran en una barra lateral izquierda dentro de la ventana de mensajes."
+                : "Las cuentas se muestran en la barra superior de pestañas dentro de la ventana de mensajes."}
           </p>
         </div>
 
-        {/* Toggle between Top Bar and Sidebar for Messages account selector */}
-        <div
-          role="group"
-          aria-label="Posición del selector de cuentas en Mensajes"
-          className="inline-flex items-center rounded-xl p-1"
-          style={{
-            background: "var(--bg-subtle)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          <button
-            type="button"
-            aria-pressed={barPlacement === "top"}
-            onClick={() => onChangePlacement("top")}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-            style={
-              barPlacement === "top"
-                ? {
-                    background: "var(--bg-elevated)",
-                    color: "var(--brand-700)",
-                    boxShadow: "var(--shadow-sm)",
-                  }
-                : { color: "var(--text-secondary)" }
-            }
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="Secciones de Messages"
+            className="inline-flex items-center rounded-xl p-1"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "1px solid var(--border)",
+            }}
           >
-            <PanelTop size={14} strokeWidth={2} />
-            Barra de arriba
-          </button>
-          <button
-            type="button"
-            aria-pressed={barPlacement === "sidebar"}
-            onClick={() => onChangePlacement("sidebar")}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-            style={
-              barPlacement === "sidebar"
-                ? {
-                    background: "var(--bg-elevated)",
-                    color: "var(--brand-700)",
-                    boxShadow: "var(--shadow-sm)",
-                  }
-                : { color: "var(--text-secondary)" }
-            }
-          >
-            <PanelLeft size={14} strokeWidth={2} />
-            Barra lateral
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "accounts"}
+              onClick={() => setTab("accounts")}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
+              style={
+                tab === "accounts"
+                  ? {
+                      background: "var(--bg-elevated)",
+                      color: "var(--brand-700)",
+                      boxShadow: "var(--shadow-sm)",
+                    }
+                  : { color: "var(--text-secondary)" }
+              }
+            >
+              <MessageSquare size={14} strokeWidth={2} />
+              Cuentas
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "scripts"}
+              onClick={() => setTab("scripts")}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
+              style={
+                tab === "scripts"
+                  ? {
+                      background: "var(--bg-elevated)",
+                      color: "var(--brand-700)",
+                      boxShadow: "var(--shadow-sm)",
+                    }
+                  : { color: "var(--text-secondary)" }
+              }
+            >
+              <FileText size={14} strokeWidth={2} />
+              Scripts / Plantillas
+            </button>
+          </div>
+
+          {tab === "accounts" ? (
+            <div
+              role="group"
+              aria-label="Posición del selector de cuentas en Mensajes"
+              className="inline-flex items-center rounded-xl p-1"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <button
+                type="button"
+                aria-pressed={barPlacement === "top"}
+                onClick={() => onChangePlacement("top")}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
+                style={
+                  barPlacement === "top"
+                    ? {
+                        background: "var(--bg-elevated)",
+                        color: "var(--brand-700)",
+                        boxShadow: "var(--shadow-sm)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
+              >
+                <PanelTop size={14} strokeWidth={2} />
+                Barra de arriba
+              </button>
+              <button
+                type="button"
+                aria-pressed={barPlacement === "sidebar"}
+                onClick={() => onChangePlacement("sidebar")}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
+                style={
+                  barPlacement === "sidebar"
+                    ? {
+                        background: "var(--bg-elevated)",
+                        color: "var(--brand-700)",
+                        boxShadow: "var(--shadow-sm)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
+              >
+                <PanelLeft size={14} strokeWidth={2} />
+                Barra lateral
+              </button>
+            </div>
+          ) : null}
         </div>
       </header>
-      {models.length === 0 ? (
+      {tab === "scripts" ? (
+        <ScriptsManager models={models} canManage={canManageScripts} />
+      ) : models.length === 0 ? (
         <div className="cf-card flex max-w-sm flex-col items-center justify-center gap-3 py-16 text-center">
           <MessageSquare size={32} strokeWidth={1.25} style={{ color: "var(--text-disabled)" }} />
           <p className="text-sm font-medium" style={{ color: "var(--text-secondary)" }}>

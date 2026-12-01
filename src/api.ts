@@ -182,3 +182,79 @@ export function downloadVaultMedia(
 export function prepareForUpdate(): Promise<void> {
   return invoke("prepare_for_update");
 }
+
+export type ScriptFolder = {
+  id: string;
+  name: string;
+  modelId: string | null;
+  position: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ScriptItem = {
+  id: string;
+  folderId: string;
+  title: string;
+  body: string;
+  position: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ScriptsBundle = {
+  folders: ScriptFolder[];
+  scripts: ScriptItem[];
+  sentScriptIds: string[];
+  canManage: boolean;
+};
+
+export function listScriptsBundle(
+  modelId?: string | null,
+  fanPlatformId?: string | null,
+): Promise<ScriptsBundle> {
+  return invoke("list_scripts_bundle", {
+    modelId: modelId ?? null,
+    fanPlatformId: fanPlatformId ?? null,
+  });
+}
+
+export function createScriptFolder(
+  name: string,
+  modelId?: string | null,
+): Promise<ScriptFolder> {
+  return invoke("create_script_folder", { name, modelId: modelId ?? null });
+}
+
+export function updateScriptFolder(
+  id: string,
+  name: string,
+  modelId?: string | null,
+): Promise<ScriptFolder> {
+  return invoke("update_script_folder", { id, name, modelId: modelId ?? null });
+}
+
+export function deleteScriptFolder(id: string): Promise<void> {
+  return invoke("delete_script_folder", { id });
+}
+
+export function createScriptItem(
+  folderId: string,
+  title: string,
+  body: string,
+): Promise<ScriptItem> {
+  return invoke("create_script_item", { folderId, title, body });
+}
+
+export function updateScriptItem(
+  id: string,
+  folderId: string,
+  title: string,
+  body: string,
+): Promise<ScriptItem> {
+  return invoke("update_script_item", { id, folderId, title, body });
+}
+
+export function deleteScriptItem(id: string): Promise<void> {
+  return invoke("delete_script_item", { id });
+}

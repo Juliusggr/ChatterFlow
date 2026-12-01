@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-script-folder"
+description = "Enables the create_script_folder command without any pre-configured scope."
+commands.allow = ["create_script_folder"]
+
+[[permission]]
+identifier = "deny-create-script-folder"
+description = "Denies the create_script_folder command without any pre-configured scope."
+commands.deny = ["create_script_folder"]

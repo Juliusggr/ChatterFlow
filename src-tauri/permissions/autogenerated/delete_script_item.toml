@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-script-item"
+description = "Enables the delete_script_item command without any pre-configured scope."
+commands.allow = ["delete_script_item"]
+
+[[permission]]
+identifier = "deny-delete-script-item"
+description = "Denies the delete_script_item command without any pre-configured scope."
+commands.deny = ["delete_script_item"]

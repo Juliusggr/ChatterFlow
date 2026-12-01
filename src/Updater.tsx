@@ -1,6 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
-import { ArrowDownToLine, CheckCircle2, RefreshCw, Sparkles, X } from "lucide-react";
+import { ArrowDownToLine, CheckCircle2, FileText, RefreshCw, Sparkles, X } from "lucide-react";
 import {
   createContext,
   useCallback,
@@ -613,5 +613,191 @@ export function SidebarUpdateControl({ navOpen }: { navOpen: boolean }) {
       )}
       {navOpen ? <span className="truncate tabular-nums">{idleLabel}</span> : null}
     </button>
+  );
+}
+
+const WHATS_NEW_STORAGE_KEY = "cf-last-seen-whats-new";
+
+type ReleaseHighlight = {
+  title: string;
+  description: string;
+};
+
+type VersionChangelog = {
+  headline: string;
+  subtitle: string;
+  items: ReleaseHighlight[];
+};
+
+const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.5.2": {
+    headline: "Novedades en CreatorFloww v0.5.2",
+    subtitle: "Llegaron los Scripts / Plantillas sincronizados en tiempo real para todo el equipo.",
+    items: [
+      {
+        title: "Botón ⚡ Plantillas dentro del chat",
+        description:
+          "Ahora tienes el botón Plantillas junto al cuadro de mensaje en OnlyFans para elegir scripts por carpeta, insertarlos para editar (+ Insertar) o mandarlos al instante (Enviar ➤).",
+      },
+      {
+        title: "Atajos rápidos con teclado",
+        description:
+          "Pulsa Tab en cualquier chat para abrir o cerrar las plantillas al instante, escribe / en el cuadro vacío para buscar, y Esc para cerrar.",
+      },
+      {
+        title: "Sincronizado entre todos los chatters",
+        description:
+          "Tanto Chatters como Admins/Owners pueden crear carpetas (globales o por modelo) y scripts. Todo script que cree un chatter queda disponible al momento para que los demás también lo usen.",
+      },
+      {
+        title: "Filtro Ocultar enviados por fan",
+        description:
+          "Marca los scripts enviados a cada fan con ✓ Enviado y activa Ocultar enviados para no repetir mensajes.",
+      },
+      {
+        title: "Gestor completo en Messages → Scripts / Plantillas",
+        description:
+          "Organiza tus carpetas, busca mensajes y edita scripts cómodamente desde la sección Messages del CRM.",
+      },
+    ],
+  },
+};
+
+export function WhatsNewModal() {
+  const updater = useAppUpdater();
+  const [openVersion, setOpenVersion] = useState<string | null>(null);
+
+  const currentVersion = updater?.currentVersion ?? "";
+  const mandatoryOpen = Boolean(updater?.availableUpdate?.isMandatory);
+
+  useEffect(() => {
+    if (!currentVersion || mandatoryOpen) return;
+    if (!CHANGELOG_BY_VERSION[currentVersion]) return;
+    try {
+      const seen = localStorage.getItem(WHATS_NEW_STORAGE_KEY);
+      if (seen !== currentVersion) {
+        setOpenVersion(currentVersion);
+      }
+    } catch {
+      setOpenVersion(currentVersion);
+    }
+  }, [currentVersion, mandatoryOpen]);
+
+  if (!openVersion || mandatoryOpen) return null;
+  const entry = CHANGELOG_BY_VERSION[openVersion];
+  if (!entry) return null;
+
+  const dismiss = () => {
+    try {
+      localStorage.setItem(WHATS_NEW_STORAGE_KEY, openVersion);
+    } catch {
+      // Ignore storage errors.
+    }
+    setOpenVersion(null);
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="cf-whats-new-title"
+      className="fixed inset-0 z-[95] flex items-center justify-center p-4"
+      style={{
+        background: "rgba(15, 23, 42, 0.72)",
+        backdropFilter: "blur(6px)",
+      }}
+      onClick={dismiss}
+    >
+      <div
+        className="cf-card flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden p-6 shadow-2xl"
+        style={{ background: "var(--bg-elevated)" }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
+              style={{
+                background: "var(--brand-50)",
+                color: "var(--brand-600)",
+              }}
+            >
+              <Sparkles size={20} strokeWidth={2} />
+            </div>
+            <div className="min-w-0">
+              <span
+                className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide"
+                style={{
+                  background: "var(--brand-50)",
+                  color: "var(--brand-700)",
+                }}
+              >
+                Actualización instalada · v{openVersion}
+              </span>
+              <h2
+                id="cf-whats-new-title"
+                className="mt-1 text-lg font-semibold tracking-tight"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {entry.headline}
+              </h2>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={dismiss}
+            aria-label="Cerrar novedades"
+            className="rounded-lg p-1.5 transition-colors hover:bg-black/10"
+            style={{ color: "var(--text-tertiary)" }}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+          {entry.subtitle}
+        </p>
+
+        <ul className="mt-4 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-1">
+          {entry.items.map((item) => (
+            <li
+              key={item.title}
+              className="flex items-start gap-3 rounded-xl p-3"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <span
+                className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
+                style={{
+                  background: "var(--brand-50)",
+                  color: "var(--brand-600)",
+                }}
+              >
+                <FileText size={13} strokeWidth={2.2} />
+              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {item.title}
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  {item.description}
+                </p>
+              </div>
+            </li>
+          ))}
+        </ul>
+
+        <button
+          type="button"
+          onClick={dismiss}
+          className="cf-btn-primary mt-5 flex w-full items-center justify-center gap-2 py-2.5 text-sm font-semibold"
+        >
+          <CheckCircle2 size={16} strokeWidth={2.2} />
+          <span>¡Entendido, vamos allá!</span>
+        </button>
+      </div>
+    </div>
   );
 }

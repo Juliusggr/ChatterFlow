@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-script-item"
+description = "Enables the create_script_item command without any pre-configured scope."
+commands.allow = ["create_script_item"]
+
+[[permission]]
+identifier = "deny-create-script-item"
+description = "Denies the create_script_item command without any pre-configured scope."
+commands.deny = ["create_script_item"]

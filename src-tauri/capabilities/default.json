@@ -29,6 +29,14 @@
     "allow-list-vault-media",
     "allow-download-vault-media",
     "allow-prepare-for-update",
+    "allow-list-scripts-bundle",
+    "allow-create-script-folder",
+    "allow-update-script-folder",
+    "allow-delete-script-folder",
+    "allow-create-script-item",
+    "allow-update-script-item",
+    "allow-delete-script-item",
+    "allow-mark-script-sent",
     "updater:default"
   ]
 }

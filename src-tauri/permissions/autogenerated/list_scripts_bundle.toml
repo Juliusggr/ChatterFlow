@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-scripts-bundle"
+description = "Enables the list_scripts_bundle command without any pre-configured scope."
+commands.allow = ["list_scripts_bundle"]
+
+[[permission]]
+identifier = "deny-list-scripts-bundle"
+description = "Denies the list_scripts_bundle command without any pre-configured scope."
+commands.deny = ["list_scripts_bundle"]

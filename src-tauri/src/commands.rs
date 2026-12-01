@@ -2,7 +2,7 @@ use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::notifications::{AppNotification, NotificationBus};
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
-use crate::supabase::SupabaseStore;
+use crate::supabase::{ScriptFolder, ScriptItem, ScriptsBundle, SupabaseStore};
 use crate::vault::{self, VaultDownloadFile, VaultDownloadReport, VaultPage};
 
 #[tauri::command]
@@ -239,4 +239,127 @@ pub async fn ingest_of_response(
 #[tauri::command]
 pub fn prepare_for_update(app: AppHandle) {
     sessions::shutdown_secondary_windows(&app);
+}
+
+#[tauri::command]
+pub async fn list_scripts_bundle(
+    store: State<'_, SupabaseStore>,
+    model_id: Option<String>,
+    fan_platform_id: Option<String>,
+) -> Result<ScriptsBundle, String> {
+    store
+        .list_scripts_bundle(model_id.as_deref(), fan_platform_id.as_deref())
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn create_script_folder(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    name: String,
+    model_id: Option<String>,
+) -> Result<ScriptFolder, String> {
+    let created = store
+        .create_script_folder(&name, model_id.as_deref())
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn update_script_folder(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    id: String,
+    name: String,
+    model_id: Option<String>,
+) -> Result<ScriptFolder, String> {
+    let updated = store
+        .update_script_folder(&id, &name, model_id.as_deref())
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_script_folder(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    id: String,
+) -> Result<(), String> {
+    store
+        .delete_script_folder(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn create_script_item(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    folder_id: String,
+    title: String,
+    body: String,
+) -> Result<ScriptItem, String> {
+    let created = store
+        .create_script_item(&folder_id, &title, &body)
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn update_script_item(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    id: String,
+    folder_id: String,
+    title: String,
+    body: String,
+) -> Result<ScriptItem, String> {
+    let updated = store
+        .update_script_item(&id, &folder_id, &title, &body)
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_script_item(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    id: String,
+) -> Result<(), String> {
+    store
+        .delete_script_item(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("scripts-changed", ());
+    sessions::refresh_scripts_overlays(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mark_script_sent(
+    store: State<'_, SupabaseStore>,
+    script_id: String,
+    model_id: String,
+    fan_platform_id: String,
+) -> Result<(), String> {
+    store
+        .mark_script_sent(&script_id, &model_id, &fan_platform_id)
+        .await
+        .map_err(|err| err.to_string())
 }

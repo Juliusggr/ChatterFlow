@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-script-item"
+description = "Enables the update_script_item command without any pre-configured scope."
+commands.allow = ["update_script_item"]
+
+[[permission]]
+identifier = "deny-update-script-item"
+description = "Denies the update_script_item command without any pre-configured scope."
+commands.deny = ["update_script_item"]
