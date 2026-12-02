@@ -1,5 +1,6 @@
 import type { EarningsBasis, FanCounts } from "./api";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
+import { scheduledShiftEndForClockIn } from "./shifts";
 import type { ScheduleDay, Weekday } from "./types";
 import { WEEKDAYS } from "./types";
 import { supabase, usernameToEmail } from "./supabase";
@@ -162,6 +163,7 @@ export async function loadMyProfile(force = false): Promise<AgencyProfile | null
 }
 
 export async function listEmployees(): Promise<AgencyEmployee[]> {
+  await autoCheckoutExpiredShifts();
   const [
     { data: profiles, error },
     { data: schedules, error: scheduleError },
@@ -254,12 +256,32 @@ export async function saveEmployee(input: {
   if (payload?.error) throw new Error(payload.error);
   const userId = input.id ?? payload?.id;
   if (!userId) throw new Error("No se recibió el id del empleado");
-  await Promise.all([
-    replaceSchedule(userId, input.days),
-    input.role === "chatter" || input.role === "dropper"
-      ? replaceAssignments(userId, input.modelIds)
-      : Promise.resolve(),
-  ]);
+  const scheduleRows = input.days
+    .map((day, index) => ({ day, index }))
+    .filter(({ day }) => day.enabled && day.start && day.end)
+    .map(({ day, index }) => ({
+      day_of_week: index,
+      start_time: day.start,
+      end_time: day.end,
+    }));
+  const replaceModels = input.role === "chatter" || input.role === "dropper";
+  const uniqueModelIds = replaceModels ? [...new Set(input.modelIds.filter(Boolean))] : [];
+
+  const { error: atomicError } = await supabase.rpc("save_employee_schedule_and_assignments", {
+    p_user_id: userId,
+    p_days: scheduleRows,
+    p_model_ids: uniqueModelIds,
+    p_replace_assignments: replaceModels,
+  });
+  if (atomicError) {
+    if (!isMissingRpcError(atomicError.message)) {
+      throw new Error(atomicError.message);
+    }
+    await Promise.all([
+      replaceSchedule(userId, input.days),
+      replaceModels ? replaceAssignments(userId, input.modelIds) : Promise.resolve(),
+    ]);
+  }
   if (input.id && trimmedPassword.length > 0) {
     await changeEmployeePassword(userId, trimmedPassword);
   }
@@ -478,6 +500,58 @@ export async function clockIn(): Promise<void> {
 export async function clockOut(): Promise<void> {
   const { error } = await supabase.rpc("clock_out");
   if (error) throw new Error(error.message);
+}
+
+export async function autoCheckoutExpiredShifts(): Promise<number> {
+  try {
+    const { data, error } = await supabase.rpc("auto_checkout_expired_shifts");
+    if (!error) {
+      return typeof data === "number" ? data : Number(data) || 0;
+    }
+    if (!isMissingRpcError(error.message)) {
+      return 0;
+    }
+
+    const profile = await loadMyProfile();
+    if (!profile || (profile.role !== "chatter" && profile.role !== "dropper")) {
+      return 0;
+    }
+    const [{ data: activeShift }, { data: schedules }] = await Promise.all([
+      supabase
+        .from("shifts")
+        .select("id,clock_in")
+        .eq("user_id", profile.id)
+        .eq("status", "active")
+        .maybeSingle(),
+      supabase
+        .from("schedules")
+        .select("day_of_week,start_time,end_time")
+        .eq("user_id", profile.id),
+    ]);
+    if (!activeShift?.clock_in) return 0;
+
+    const days = blankDays();
+    for (const row of schedules ?? []) {
+      const index = Number(row.day_of_week);
+      if (index >= 0 && index < days.length) {
+        days[index] = {
+          day: WEEKDAY_BY_INDEX[index],
+          enabled: true,
+          start: String(row.start_time).slice(0, 5),
+          end: String(row.end_time).slice(0, 5),
+        };
+      }
+    }
+
+    const windowEnd = scheduledShiftEndForClockIn(activeShift.clock_in as string, days, DEFAULT_TIME_ZONE);
+    if (windowEnd && Date.now() >= windowEnd.getTime()) {
+      await clockOut();
+      return 1;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
 }
 
 export async function deleteShift(
@@ -1040,6 +1114,7 @@ export async function loadDashboardSnapshot(
   range: DashboardRange,
   timeZone = getDashboardTimeZone(),
 ): Promise<DashboardSnapshot> {
+  await autoCheckoutExpiredShifts();
   const profile = await loadMyProfile();
   const { from, to } = rangeBounds(range, timeZone);
   const hourly = range === "today" || range === "yesterday";

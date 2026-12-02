@@ -69,20 +69,38 @@ export function saveNotificationPrefs(prefs: NotificationPrefs): void {
 
 let sharedAudioCtx: AudioContext | null = null;
 
-function playAlertChime(isSale: boolean): void {
+function getOrCreateAudioContext(): AudioContext | null {
+  const AudioCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtor) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+    sharedAudioCtx = new AudioCtor();
+  }
+  return sharedAudioCtx;
+}
+
+function unlockAlertAudio(): void {
   try {
-    const AudioCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtor) return;
-    if (!sharedAudioCtx) {
-      sharedAudioCtx = new AudioCtor();
-    }
-    const ctx = sharedAudioCtx;
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
     if (ctx.state === "suspended") {
-      void ctx.resume();
+      void ctx.resume().catch(() => undefined);
     }
-    const now = ctx.currentTime;
+  } catch {
+    // Audio playback is optional if blocked by OS policy
+  }
+}
+
+async function playAlertChime(isSale: boolean): Promise<void> {
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+    if (ctx.state !== "running") {
+      await ctx.resume();
+    }
+    if (ctx.state !== "running") return;
+    const now = ctx.currentTime + 0.015;
     const notes = isSale ? [523.25, 659.25, 783.99, 1046.5] : [587.33, 880];
     const spacing = isSale ? 0.075 : 0.085;
     notes.forEach((freq, index) => {
@@ -95,6 +113,10 @@ function playAlertChime(isSale: boolean): void {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + index * spacing + (isSale ? 0.28 : 0.18));
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+        gain.disconnect();
+      };
       osc.start(now + index * spacing);
       osc.stop(now + index * spacing + (isSale ? 0.3 : 0.2));
     });
@@ -170,6 +192,20 @@ export function NotificationToastStack({
   }, []);
 
   useEffect(() => {
+    if (!enableSystemEffects) return;
+    unlockAlertAudio();
+    const onInteract = () => unlockAlertAudio();
+    window.addEventListener("pointerdown", onInteract, { capture: true, passive: true });
+    window.addEventListener("keydown", onInteract, { capture: true, passive: true });
+    window.addEventListener("click", onInteract, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", onInteract, { capture: true });
+      window.removeEventListener("keydown", onInteract, { capture: true });
+      window.removeEventListener("click", onInteract, { capture: true });
+    };
+  }, [enableSystemEffects]);
+
+  useEffect(() => {
     let alive = true;
     let stopFn: (() => void) | undefined;
     const timers = new Map<string, number>();
@@ -213,7 +249,7 @@ export function NotificationToastStack({
       timers.set(item.id, handle);
 
       if (enableSystemEffects && currentPrefs.soundEnabled) {
-        playAlertChime(isSale);
+        void playAlertChime(isSale);
       }
     }).then((stop) => {
       if (alive) stopFn = stop;
@@ -676,7 +712,13 @@ export function NotificationBellPopover({
                   <VolumeX size={12} strokeWidth={2} />
                 )
               }
-              onClick={() => setPrefs({ ...prefs, soundEnabled: !prefs.soundEnabled })}
+              onClick={() => {
+                const nextSound = !prefs.soundEnabled;
+                setPrefs({ ...prefs, soundEnabled: nextSound });
+                if (nextSound) {
+                  void playAlertChime(false);
+                }
+              }}
             />
           </div>
 

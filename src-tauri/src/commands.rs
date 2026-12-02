@@ -51,6 +51,11 @@ pub async fn refresh_models(
     for removed in previous.iter().filter(|id| !next.contains(id)) {
         sessions::revoke_model_access(&app, removed).await;
     }
+    for account in &accounts {
+        if account.model.of_user_id.is_some() && !previous.contains(&account.model.id) {
+            sessions::schedule_background_monitor(&app, account.model.id.clone());
+        }
+    }
     if previous != next {
         let _ = app.emit("models-changed", ());
     }

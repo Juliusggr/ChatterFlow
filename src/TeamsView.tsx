@@ -12,7 +12,7 @@ import {
   type AgencyEmployee,
   type AgencyRole,
 } from "./agency";
-import { shiftsForRole } from "./shifts";
+import { findChatterModelConflicts, shiftsForRole, type ChatterModelConflict } from "./shifts";
 import { blankSchedule, modelLabel, summarizeSchedule, WEEKDAYS, type Model, type ScheduleDay } from "./types";
 
 const ROLES: AgencyRole[] = ["owner", "admin", "chatter", "dropper"];
@@ -122,6 +122,23 @@ export function TeamsView({
       setFormError(problem ?? "Selecciona un rol.");
       return;
     }
+    const draftActive = editingId == null ? true : draft.isActive;
+    const conflicts = findChatterModelConflicts({
+      candidateUserId: editingId,
+      role: draft.role,
+      isActive: draftActive,
+      days: draft.days,
+      modelIds: draft.modelIds,
+      employees,
+      models,
+    });
+    if (conflicts.length > 0) {
+      const first = conflicts[0];
+      setFormError(
+        `No se puede asignar a ${first.modelName}: ya está asignada a ${first.otherChatterName} en el mismo turno (${first.dayLabel} · ${first.shiftLabel}).`,
+      );
+      return;
+    }
     setBusy(editingId == null ? "save" : `save:${editingId}`);
     setFormError(null);
     setFormNotice(null);
@@ -188,6 +205,25 @@ export function TeamsView({
   }
 
   async function reactivate(id: string) {
+    const employee = employees.find((item) => item.id === id);
+    if (employee) {
+      const conflicts = findChatterModelConflicts({
+        candidateUserId: employee.id,
+        role: employee.role,
+        isActive: true,
+        days: employee.days,
+        modelIds: employee.modelIds,
+        employees,
+        models,
+      });
+      if (conflicts.length > 0) {
+        const first = conflicts[0];
+        setFormError(
+          `No se puede reactivar a ${employee.name}: la modelo ${first.modelName} ya está asignada a ${first.otherChatterName} en el mismo turno (${first.dayLabel} · ${first.shiftLabel}).`,
+        );
+        return;
+      }
+    }
     setBusy(`reactivate:${id}`);
     setFormError(null);
     try {
@@ -218,6 +254,19 @@ export function TeamsView({
 
   const saving = busy === "save" || (editingId != null && busy === `save:${editingId}`);
   const assignable = draft.role === "chatter" || draft.role === "dropper";
+  const conflictByModelId = new Map<string, ChatterModelConflict>(
+    draft.role === "chatter" && (editingId == null || draft.isActive)
+      ? findChatterModelConflicts({
+          candidateUserId: editingId,
+          role: draft.role,
+          isActive: true,
+          days: draft.days,
+          modelIds: models.map((model) => model.id),
+          employees,
+          models,
+        }).map((conflict) => [conflict.modelId, conflict])
+      : [],
+  );
   const activeCount = employees.filter((e) => e.is_active).length;
   const inactiveCount = employees.length - activeCount;
   const visibleEmployees = employees.filter((employee) => {
@@ -397,23 +446,44 @@ export function TeamsView({
                   Todavía no hay modelos sincronizadas.
                 </p>
               ) : (
-                models.map((model) => (
-                  <label key={model.id} className="flex items-center gap-2 text-sm" style={{ color: "var(--text-primary)" }}>
-                    <input
-                      type="checkbox"
-                      checked={draft.modelIds.includes(model.id)}
-                      onChange={(event) =>
-                        setDraft((current) => ({
-                          ...current,
-                          modelIds: event.target.checked
-                            ? [...current.modelIds, model.id]
-                            : current.modelIds.filter((item) => item !== model.id),
-                        }))
-                      }
-                    />
-                    {modelLabel(model)}
-                  </label>
-                ))
+                models.map((model) => {
+                  const checked = draft.modelIds.includes(model.id);
+                  const conflict = conflictByModelId.get(model.id);
+                  const blockedUnchecked = Boolean(conflict && !checked);
+                  return (
+                    <label
+                      key={model.id}
+                      className={`flex flex-wrap items-center gap-2 text-sm ${blockedUnchecked ? "cursor-not-allowed opacity-60" : ""}`}
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={blockedUnchecked}
+                        onChange={(event) => {
+                          if (event.target.checked && conflict) return;
+                          setDraft((current) => ({
+                            ...current,
+                            modelIds: event.target.checked
+                              ? [...current.modelIds, model.id]
+                              : current.modelIds.filter((item) => item !== model.id),
+                          }));
+                        }}
+                      />
+                      <span>{modelLabel(model)}</span>
+                      {conflict ? (
+                        <span
+                          className="text-xs"
+                          style={{ color: checked ? "var(--danger)" : "var(--text-tertiary)" }}
+                        >
+                          {checked
+                            ? `Conflicto: ya asignada a ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel}) — desmarca o cambia el turno`
+                            : `En uso por ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel})`}
+                        </span>
+                      ) : null}
+                    </label>
+                  );
+                })
               )}
             </div>
           </fieldset>

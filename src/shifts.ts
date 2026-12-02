@@ -1,3 +1,6 @@
+import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
+import type { ScheduleDay } from "./types";
+
 export type ShiftPreset = {
   start: string;
   end: string;
@@ -17,6 +20,8 @@ export const CHATTER_SHIFTS: ShiftPreset[] = [
 ];
 
 const PRESETS = [...DROPPER_SHIFTS, ...CHATTER_SHIFTS];
+const WEEK_MINUTES = 7 * 1440;
+const WEEKDAY_LABELS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 
 export function shiftsForRole(role: string): ShiftPreset[] | null {
   if (role === "dropper") return DROPPER_SHIFTS;
@@ -28,4 +33,191 @@ export function shiftsForRole(role: string): ShiftPreset[] | null {
 export function shiftLabel(start: string, end: string): string | null {
   const match = PRESETS.find((shift) => shift.start === start.slice(0, 5) && shift.end === end.slice(0, 5));
   return match?.label ?? null;
+}
+
+function parseHhMmMinutes(value: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})/.exec(value.trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null;
+  }
+  return hour * 60 + minute;
+}
+
+function slotWeeklyIntervals(dayIndex: number, start: string, end: string): [number, number][] {
+  if (dayIndex < 0 || dayIndex > 6) return [];
+  const startMin = parseHhMmMinutes(start);
+  const endMin = parseHhMmMinutes(end);
+  if (startMin == null || endMin == null || startMin === endMin) return [];
+
+  const s = dayIndex * 1440 + startMin;
+  let e = dayIndex * 1440 + endMin;
+  if (e <= s) e += 1440;
+
+  if (e <= WEEK_MINUTES) {
+    return [[s, e]];
+  }
+  return [
+    [s, WEEK_MINUTES],
+    [0, e - WEEK_MINUTES],
+  ];
+}
+
+export function scheduleSlotsOverlap(
+  dayAIndex: number,
+  startA: string,
+  endA: string,
+  dayBIndex: number,
+  startB: string,
+  endB: string,
+): boolean {
+  const intervalsA = slotWeeklyIntervals(dayAIndex, startA, endA);
+  const intervalsB = slotWeeklyIntervals(dayBIndex, startB, endB);
+  for (const [aStart, aEnd] of intervalsA) {
+    for (const [bStart, bEnd] of intervalsB) {
+      if (aStart < bEnd && bStart < aEnd) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export type ChatterModelConflict = {
+  modelId: string;
+  modelName: string;
+  otherChatterId: string;
+  otherChatterName: string;
+  dayLabel: string;
+  shiftLabel: string;
+};
+
+export function findChatterModelConflicts(params: {
+  candidateUserId?: string | null;
+  role: string;
+  isActive: boolean;
+  days: ScheduleDay[];
+  modelIds: string[];
+  employees: Array<{
+    id: string;
+    name: string;
+    role: string;
+    is_active: boolean;
+    days: ScheduleDay[];
+    modelIds: string[];
+  }>;
+  models: Array<{ id: string; display_name: string; username: string }>;
+}): ChatterModelConflict[] {
+  if (params.role !== "chatter" || !params.isActive) return [];
+
+  const candidateSlots = params.days
+    .map((day, index) => ({ day, index }))
+    .filter(({ day }) => day.enabled && parseHhMmMinutes(day.start) != null && parseHhMmMinutes(day.end) != null && day.start.slice(0, 5) !== day.end.slice(0, 5));
+
+  if (candidateSlots.length === 0) return [];
+
+  const uniqueModelIds = [...new Set(params.modelIds.filter(Boolean))];
+  if (uniqueModelIds.length === 0) return [];
+
+  const modelNameById = new Map<string, string>();
+  for (const model of params.models) {
+    const label = model.display_name.trim() || model.username.trim() || "Modelo";
+    modelNameById.set(model.id, label);
+  }
+
+  const otherActiveChatters = params.employees.filter(
+    (emp) => emp.id !== params.candidateUserId && emp.role === "chatter" && emp.is_active,
+  );
+
+  const conflicts: ChatterModelConflict[] = [];
+  for (const modelId of uniqueModelIds) {
+    let found: ChatterModelConflict | null = null;
+    for (const other of otherActiveChatters) {
+      if (!other.modelIds.includes(modelId)) continue;
+      for (const { day: dayA, index: indexA } of candidateSlots) {
+        for (let indexB = 0; indexB < other.days.length; indexB += 1) {
+          const dayB = other.days[indexB];
+          if (!dayB?.enabled) continue;
+          if (scheduleSlotsOverlap(indexA, dayA.start, dayA.end, indexB, dayB.start, dayB.end)) {
+            const s = dayA.start.slice(0, 5);
+            const e = dayA.end.slice(0, 5);
+            found = {
+              modelId,
+              modelName: modelNameById.get(modelId) ?? "Modelo",
+              otherChatterId: other.id,
+              otherChatterName: other.name,
+              dayLabel: WEEKDAY_LABELS[indexA] ?? dayA.day,
+              shiftLabel: shiftLabel(s, e) ?? `${s}–${e}`,
+            };
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (found) break;
+    }
+    if (found) conflicts.push(found);
+  }
+  return conflicts;
+}
+
+export function scheduledShiftEndForClockIn(
+  clockInIso: string,
+  days: ScheduleDay[],
+  timeZone = DEFAULT_TIME_ZONE,
+): Date | null {
+  const clockIn = new Date(clockInIso);
+  if (Number.isNaN(clockIn.getTime())) return null;
+
+  const local = zonedParts(clockIn, timeZone);
+  const dow = (new Date(Date.UTC(local.year, local.month - 1, local.day)).getUTCDay() + 6) % 7;
+  const prevDow = (dow + 6) % 7;
+  const minutes = local.hour * 60 + local.minute;
+
+  const slots = days
+    .map((day, index) => ({
+      index,
+      startMin: day.enabled ? parseHhMmMinutes(day.start) : null,
+      endMin: day.enabled ? parseHhMmMinutes(day.end) : null,
+    }))
+    .filter(
+      (slot): slot is { index: number; startMin: number; endMin: number } =>
+        slot.startMin != null && slot.endMin != null && slot.startMin !== slot.endMin,
+    )
+    .sort((a, b) => a.startMin - b.startMin);
+
+  if (slots.length === 0) return null;
+
+  let matched = slots.find(
+    (slot) =>
+      (slot.startMin < slot.endMin &&
+        slot.index === dow &&
+        minutes >= slot.startMin &&
+        minutes < slot.endMin) ||
+      (slot.startMin > slot.endMin && slot.index === dow && minutes >= slot.startMin) ||
+      (slot.startMin > slot.endMin && slot.index === prevDow && minutes < slot.endMin),
+  );
+
+  if (!matched) {
+    matched = slots.find(
+      (slot) =>
+        slot.index === dow &&
+        slot.startMin >= minutes &&
+        slot.startMin - minutes <= 90,
+    );
+  }
+
+  if (!matched) return null;
+
+  const endHour = Math.floor(matched.endMin / 60);
+  const endMinute = matched.endMin % 60;
+
+  if (matched.startMin < matched.endMin || matched.index !== dow) {
+    return zonedDate(local.year, local.month, local.day, endHour, endMinute, 0, timeZone);
+  }
+
+  const nextDayParts = zonedParts(addZonedDays(local, 1, timeZone), timeZone);
+  return zonedDate(nextDayParts.year, nextDayParts.month, nextDayParts.day, endHour, endMinute, 0, timeZone);
 }

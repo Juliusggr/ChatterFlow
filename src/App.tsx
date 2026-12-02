@@ -28,7 +28,7 @@ import {
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
-import { isManager, signOut, subscribeMyAssignments, type AgencyProfile } from "./agency";
+import { autoCheckoutExpiredShifts, isManager, signOut, subscribeMyAssignments, type AgencyProfile } from "./agency";
 import { startSaleRecording } from "./saleRecording";
 import { AuthGate } from "./AuthGate";
 import { AnalyticsView } from "./AnalyticsView";
@@ -213,6 +213,24 @@ function AppShell({
       stop();
     };
   }, []);
+
+  useEffect(() => {
+    if (profile.role !== "chatter" && profile.role !== "dropper") return;
+    let alive = true;
+    const run = () => {
+      void autoCheckoutExpiredShifts().then((closed) => {
+        if (alive && closed > 0 && profile.role === "dropper") {
+          void syncDropperShiftRecords();
+        }
+      });
+    };
+    run();
+    const timer = window.setInterval(run, 60_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [profile.role]);
 
   useEffect(() => {
     if (profile.role !== "dropper" && !canManage) return;
