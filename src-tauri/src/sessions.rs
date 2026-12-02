@@ -3461,26 +3461,48 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   }});
   fanFromUrl();
   let bgPollBusy = false;
+  let inboxPollBusy = false;
   let lastWsRefreshAt = 0;
+  async function pollInbox(force) {{
+    if (inboxPollBusy || isLoginOrAuthSurface()) return;
+    const now = Date.now();
+    if (!force && now - (window.__CF_LAST_INBOX_AT || 0) < 1500) return;
+    const client = findSignedClient();
+    if (!client) return;
+    inboxPollBusy = true;
+    window.__CF_LAST_INBOX_AT = now;
+    try {{
+      const chatUrl = "https://onlyfans.com/api2/v2/chats?limit=10&offset=0&order=recent";
+      const res = await client.get(chatUrl, {{ timeout: 10000 }});
+      if (res && res.data) {{
+        const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
+        deliver(chatUrl, res.status || 200, text);
+      }}
+    }} catch (e) {{
+    }} finally {{
+      inboxPollBusy = false;
+    }}
+  }}
+  // Inbox delivery must not wait for history sync or the native capture queue.
+  setInterval(() => void pollInbox(false), 2000);
   async function runBgPoll(forceInbox, forceSubNotifs) {{
+    void pollInbox(forceInbox);
     if (bgPollBusy || isLoginOrAuthSurface()) return;
     if (/statements|statistics/i.test(location.pathname)) return;
     const client = findSignedClient();
     if (!client) return;
     const now = Date.now();
-    const lastInbox = window.__CF_LAST_INBOX_AT || 0;
     const lastMutedChats = window.__CF_LAST_MUTED_CHATS_AT || 0;
     const lastTx = window.__CF_LAST_TX_AT || 0;
     const lastSubs = window.__CF_LAST_SUBS_AT || 0;
     const lastSubNotifs = window.__CF_LAST_SUB_NOTIFS_AT || 0;
     const lastSaleNotifs = window.__CF_LAST_SALE_NOTIFS_AT || 0;
-    const needInbox = forceInbox || (now - lastInbox >= 1500);
     const needMutedChats = (now - lastMutedChats >= 90000);
     const needTx = (now - lastTx >= 14000);
     const needSubs = (now - lastSubs >= 30000);
     const needSubNotifs = forceSubNotifs || (now - lastSubNotifs >= 15000);
     const needSaleNotifs = (now - lastSaleNotifs >= 12000);
-    if (!needInbox && !needMutedChats && !needTx && !needSubs && !needSubNotifs && !needSaleNotifs) return;
+    if (!needMutedChats && !needTx && !needSubs && !needSubNotifs && !needSaleNotifs) return;
     bgPollBusy = true;
     try {{
       if (!window.__CF_CREATOR_ID) {{
@@ -3500,17 +3522,6 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
           if (res && res.data) {{
             const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
             deliver(mutedUrl, res.status || 200, text);
-          }}
-        }} catch (e) {{}}
-      }}
-      if (needInbox) {{
-        window.__CF_LAST_INBOX_AT = Date.now();
-        try {{
-          const chatUrl = "https://onlyfans.com/api2/v2/chats?limit=10&offset=0&order=recent";
-          const res = await client.get(chatUrl);
-          if (res && res.data) {{
-            const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
-            deliver(chatUrl, res.status || 200, text);
           }}
         }} catch (e) {{}}
       }}

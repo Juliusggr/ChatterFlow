@@ -562,6 +562,7 @@ impl NotificationBus {
         viewing: Option<&LiveFocus>,
         unread_changed: &mut bool,
     ) -> Option<AppNotification> {
+        let historical_message = message_is_historical(&candidate, &row.last_seen_message_id);
         match candidate {
             CandidateEvent::IncomingMessage {
                 of_message_id,
@@ -575,15 +576,8 @@ impl NotificationBus {
                     return None;
                 }
                 let key = format!("msg:{model_id}:{msg_id}");
-                let numeric_id = parse_numeric_id(msg_id);
-                let watermark = parse_numeric_id(&row.last_seen_message_id).unwrap_or(0);
-                if watermark > 0 {
-                    if let Some(id) = numeric_id {
-                        if id <= watermark {
-                            let _ = store.claim_notified_event(model_id, &key, now_iso).await;
-                            return None;
-                        }
-                    }
+                if historical_message {
+                    return None;
                 }
                 let fan_id = of_fan_id.trim().to_owned();
                 if !fan_id.is_empty() && store.is_fan_muted(model_id, &fan_id).await {
@@ -986,6 +980,17 @@ fn candidate_is_fresh(cand: &CandidateEvent) -> bool {
     };
     let age = chrono::Utc::now().signed_duration_since(stamp.with_timezone(&chrono::Utc));
     age < chrono::Duration::seconds(FRESH_WINDOW_SECS) && age > chrono::Duration::seconds(-600)
+}
+
+fn message_is_historical(candidate: &CandidateEvent, watermark: &str) -> bool {
+    let CandidateEvent::IncomingMessage { of_message_id, .. } = candidate else {
+        return false;
+    };
+    let (Some(id), Some(last_seen)) = (parse_numeric_id(of_message_id), parse_numeric_id(watermark)) else {
+        return false;
+    };
+    // Recent inbox and WebSocket messages may arrive out of order; deduplicate them by event ID.
+    last_seen > 0 && id <= last_seen && !candidate_is_fresh(candidate)
 }
 
 fn sale_within_recent_window(cand: &CandidateEvent) -> bool {
@@ -1635,6 +1640,50 @@ fn money_from_text(text: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn incoming_message(id: &str, fan_id: &str, created_at: &str) -> CandidateEvent {
+        CandidateEvent::IncomingMessage {
+            of_message_id: id.to_owned(),
+            of_fan_id: fan_id.to_owned(),
+            fan_name: "Fan".to_owned(),
+            preview: "Hola".to_owned(),
+            created_at: created_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn recent_inbox_messages_survive_newest_first_order() {
+        let now = utc_now();
+        let mut watermark = "100".to_owned();
+        for id in ["103", "102", "101"] {
+            let message = incoming_message(id, id, &now);
+            assert!(!message_is_historical(&message, &watermark));
+            if parse_numeric_id(id) > parse_numeric_id(&watermark) {
+                watermark = id.to_owned();
+            }
+        }
+        assert_eq!(watermark, "103");
+    }
+
+    #[test]
+    fn late_recent_messages_reach_event_dedup_across_chats_and_models() {
+        let message = incoming_message("102", "fan-a", &utc_now());
+        assert!(!message_is_historical(&message, "103"));
+        assert!(!message_is_historical(&message, "102"));
+        assert_eq!(event_key("model-a", &message), "msg:model-a:102");
+        assert_ne!(event_key("model-a", &message), event_key("model-b", &message));
+    }
+
+    #[test]
+    fn old_chat_history_stays_silent_below_the_watermark() {
+        let old = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let message = incoming_message("99", "fan-a", &old);
+        assert!(message_is_historical(&message, "100"));
+        assert!(message_is_historical(&message, "99"));
+        assert!(!message_is_historical(&message, "98"));
+        assert!(!message_is_historical(&message, ""));
+        assert!(message_is_historical(&incoming_message("99", "fan-a", ""), "100"));
+    }
 
     #[test]
     fn parses_live_ws_message_and_sale_frames() {
