@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-use crate::supabase::{Model, SupabaseStore};
+use crate::supabase::{Model, RemoteSession, SupabaseStore};
 use crate::sync::{ingest_body, IngestOutcome};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -236,6 +236,47 @@ fn resolve_model_alias(model_id: &str) -> String {
         .get(model_id)
         .cloned()
         .unwrap_or_else(|| model_id.to_owned())
+}
+
+fn verified_auth_models() -> &'static Mutex<HashSet<String>> {
+    static VERIFIED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    VERIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_model_auth_verified(model_id: &str, verified: bool) {
+    let mut set = verified_auth_models()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if verified {
+        set.insert(model_id.to_owned());
+    } else {
+        set.remove(model_id);
+    }
+}
+
+fn is_model_auth_verified(model_id: &str) -> bool {
+    verified_auth_models()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(model_id)
+}
+
+fn forced_restore_cooldown() -> &'static Mutex<HashMap<String, Instant>> {
+    static COOLDOWN: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_seeded_local_storage(script: String, local_storage: &HashMap<String, String>) -> String {
+    if local_storage.is_empty() {
+        return script;
+    }
+    let Ok(ls_json) = serde_json::to_string(local_storage) else {
+        return script;
+    };
+    format!(
+        "(() => {{ try {{ if (!location || !location.hostname || !location.hostname.endsWith('onlyfans.com')) return; const items = {ls_json}; for (const [k, v] of Object.entries(items)) {{ if (k === 'bcTokenSha') {{ if (!localStorage.getItem(k)) localStorage.setItem(k, String(v)); }} else if (localStorage.getItem(k) === null) {{ localStorage.setItem(k, String(v)); }} }} }} catch (e) {{}} }})();\n{script}"
+    )
 }
 
 pub fn warm_session_environment(app: &AppHandle) {
@@ -474,17 +515,12 @@ pub async fn open_model_session(
     };
     remember_model_id(&model.id);
     let _ = detach_model_from_hub(app, None, &model.id).await;
-    let remote_ua = if model.of_user_id.is_some() {
-        store
-            .fetch_model_session(&model.id)
-            .await
-            .ok()
-            .map(|s| s.user_agent)
-            .filter(|ua| !ua.is_empty())
+    let remote_session = if model.of_user_id.is_some() {
+        store.fetch_model_session(&model.id).await.ok()
     } else {
         None
     };
-    let window = open_or_focus(app, &model, remote_ua.as_deref())?;
+    let window = open_or_focus(app, &model, remote_session.as_ref())?;
     let label = window.label().to_string();
     spawn_reader(app.clone(), label, model.id.clone());
     Ok(account(app, model))
@@ -828,7 +864,7 @@ pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {
     }
     let app_async = app.clone();
     tauri::async_runtime::spawn(async move {
-        let (model, remote_ua) = {
+        let (model, remote_session) = {
             let Some(store) = app_async.try_state::<SupabaseStore>() else {
                 return;
             };
@@ -841,17 +877,12 @@ pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {
             if model.of_user_id.is_none() {
                 return;
             }
-            let ua = store
-                .fetch_model_session(&model.id)
-                .await
-                .ok()
-                .map(|s| s.user_agent)
-                .filter(|ua| !ua.is_empty());
-            (model, ua)
+            let session = store.fetch_model_session(&model.id).await.ok();
+            (model, session)
         };
         let app_inner = app_async.clone();
         let _ = app_async.run_on_main_thread(move || {
-            let _ = ensure_background_monitor_on_main(&app_inner, &model, remote_ua.as_deref());
+            let _ = ensure_background_monitor_on_main(&app_inner, &model, remote_session.as_ref());
         });
     });
 }
@@ -859,7 +890,7 @@ pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {
 fn ensure_background_monitor_on_main(
     app: &AppHandle,
     model: &Model,
-    user_agent: Option<&str>,
+    remote_session: Option<&RemoteSession>,
 ) -> Result<(), String> {
     if APP_QUITTING.load(Ordering::SeqCst) {
         return Ok(());
@@ -891,17 +922,27 @@ fn ensure_background_monitor_on_main(
     let directory = partition_dir(app, &model.partition_id)?;
     std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
     let nav_model_id = model.id.clone();
+    let init_script = match remote_session {
+        Some(session) => with_seeded_local_storage(
+            capture_script(&model.id, true),
+            &session.local_storage,
+        ),
+        None => capture_script(&model.id, true),
+    };
     let builder = tauri::webview::WebviewBuilder::new(
         of_label.clone(),
         WebviewUrl::External(chats_url()?),
     )
     .background_color(tauri::window::Color(15, 23, 42, 255))
     .data_directory(directory)
-    .initialization_script(capture_script(&model.id, true))
+    .initialization_script(init_script)
     .on_navigation(move |url| navigation_allowed(&nav_model_id, url))
     .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
     .focused(false);
-    let builder = if let Some(ua) = user_agent.filter(|ua| !ua.trim().is_empty()) {
+    let builder = if let Some(ua) = remote_session
+        .map(|s| s.user_agent.trim())
+        .filter(|ua| !ua.is_empty())
+    {
         builder.user_agent(ua)
     } else {
         builder
@@ -1245,10 +1286,27 @@ pub async fn record_capture(
     };
     note(bus, &effective_model_id, &outcome);
 
-    if outcome.kind == crate::sync::CaptureKind::Profile && !outcome.unauthorized && was_unauthenticated {
-        if let Ok(updated) = store.get_model(&effective_model_id).await {
-            if updated.of_user_id.is_some() {
-                on_model_first_authenticated(app, model_id, &updated);
+    if outcome.kind == crate::sync::CaptureKind::Profile {
+        if outcome.unauthorized {
+            mark_model_auth_verified(&effective_model_id, false);
+            schedule_forced_session_restore(
+                app,
+                effective_model_id.clone(),
+                window_label_value.to_owned(),
+            );
+        } else {
+            mark_model_auth_verified(&effective_model_id, true);
+            schedule_session_sync(
+                app,
+                effective_model_id.clone(),
+                window_label_value.to_owned(),
+            );
+            if was_unauthenticated {
+                if let Ok(updated) = store.get_model(&effective_model_id).await {
+                    if updated.of_user_id.is_some() {
+                        on_model_first_authenticated(app, model_id, &updated);
+                    }
+                }
             }
         }
     }
@@ -1676,12 +1734,7 @@ pub async fn open_messages(
 ) -> Result<(), String> {
     let model = store.get_model(model_id).await.map_err(|err| err.to_string())?;
     remember_model_id(&model.id);
-    let remote_ua = store
-        .fetch_model_session(&model.id)
-        .await
-        .ok()
-        .map(|s| s.user_agent)
-        .filter(|ua| !ua.is_empty());
+    let remote_session = store.fetch_model_session(&model.id).await.ok();
 
     let of_label = messages_of_label(model_id);
     let insights_label = messages_insights_label(model_id);
@@ -1705,6 +1758,17 @@ pub async fn open_messages(
         if app.get_webview(&of_label).is_none() {
             let directory = partition_dir(app, &model.partition_id)?;
             std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+            let init_script = match remote_session.as_ref() {
+                Some(session) => with_seeded_local_storage(
+                    capture_script(&model.id, true),
+                    &session.local_storage,
+                ),
+                None => capture_script(&model.id, true),
+            };
+            let remote_ua = remote_session
+                .as_ref()
+                .map(|s| s.user_agent.trim())
+                .filter(|ua| !ua.is_empty());
             let mut last_err = String::new();
             let mut attached = false;
             for attempt in 0..8 {
@@ -1715,11 +1779,11 @@ pub async fn open_messages(
                 )
                 .background_color(tauri::window::Color(15, 23, 42, 255))
                 .data_directory(directory.clone())
-                .initialization_script(capture_script(&model.id, true))
+                .initialization_script(init_script.clone())
                 .on_navigation(move |url| navigation_allowed(&nav_id, url))
                 .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
                 .focused(true);
-                let builder = if let Some(ua) = remote_ua.as_deref() {
+                let builder = if let Some(ua) = remote_ua {
                     builder.user_agent(ua)
                 } else {
                     builder
@@ -1847,7 +1911,7 @@ fn account(app: &AppHandle, model: Model) -> ModelAccount {
 fn open_or_focus(
     app: &AppHandle,
     model: &Model,
-    user_agent: Option<&str>,
+    remote_session: Option<&RemoteSession>,
 ) -> Result<WebviewWindow, String> {
     let label = window_label(&model.id);
     if let Some(window) = app.get_webview_window(&label) {
@@ -1869,6 +1933,16 @@ fn open_or_focus(
     } else {
         "Iniciar sesión en OnlyFans · CreatorFloww".to_owned()
     };
+    let init_script = match remote_session {
+        Some(session) => with_seeded_local_storage(
+            capture_script(&model.id, false),
+            &session.local_storage,
+        ),
+        None => capture_script(&model.id, false),
+    };
+    let remote_ua = remote_session
+        .map(|s| s.user_agent.trim())
+        .filter(|ua| !ua.is_empty());
     let mut last_err = String::new();
     for attempt in 0..6 {
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(home_url()?))
@@ -1881,8 +1955,8 @@ fn open_or_focus(
             .focused(true)
             .background_color(tauri::window::Color(15, 23, 42, 255))
             .data_directory(directory.clone())
-            .initialization_script(capture_script(&model.id, false));
-        let builder = if let Some(ua) = user_agent.filter(|ua| !ua.trim().is_empty()) {
+            .initialization_script(init_script.clone());
+        let builder = if let Some(ua) = remote_ua {
             builder.user_agent(ua)
         } else {
             builder
@@ -2353,7 +2427,7 @@ fn schedule_session_sync(app: &AppHandle, model_id: String, label: String) {
     let app = app.clone();
     std::thread::spawn(move || {
         let _slot = SessionSyncSlot(label.clone());
-        for delay in [2u64, 6, 15] {
+        for delay in [1u64, 3, 8, 16] {
             if APP_QUITTING.load(Ordering::SeqCst) {
                 return;
             }
@@ -2374,7 +2448,14 @@ fn schedule_session_sync(app: &AppHandle, model_id: String, label: String) {
             let label_http = label.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             tauri::async_runtime::spawn(async move {
-                let done = publish_or_restore_session(&app_http, &model_http, &label_http, cookies).await;
+                let done = publish_or_restore_session(
+                    &app_http,
+                    &model_http,
+                    &label_http,
+                    cookies,
+                    false,
+                )
+                .await;
                 let _ = tx.send(done);
             });
             if rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false) {
@@ -2382,6 +2463,89 @@ fn schedule_session_sync(app: &AppHandle, model_id: String, label: String) {
             }
         }
     });
+}
+
+fn schedule_forced_session_restore(app: &AppHandle, model_id: String, label: String) {
+    if APP_QUITTING.load(Ordering::SeqCst) || label.is_empty() || model_id.is_empty() {
+        return;
+    }
+    {
+        let mut map = forced_restore_cooldown()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = Instant::now();
+        if let Some(last) = map.get(&model_id) {
+            if now.duration_since(*last) < Duration::from_secs(45) {
+                return;
+            }
+        }
+        map.insert(model_id.clone(), now);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = publish_or_restore_session(&app, &model_id, &label, Vec::new(), true).await;
+    });
+}
+
+fn is_portable_onlyfans_cookie_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("__cf_bm")
+        && !trimmed.eq_ignore_ascii_case("_cfuvid")
+        && !trimmed.eq_ignore_ascii_case("cf_clearance")
+}
+
+fn cookie_rank(name: &str) -> u8 {
+    if name.eq_ignore_ascii_case("auth_id") {
+        0
+    } else if name.eq_ignore_ascii_case("sess") {
+        1
+    } else if name.eq_ignore_ascii_case("fp") {
+        2
+    } else if name.eq_ignore_ascii_case("st") {
+        3
+    } else if name.eq_ignore_ascii_case("csrf") {
+        4
+    } else if name.eq_ignore_ascii_case("auth_hash") {
+        5
+    } else if name.eq_ignore_ascii_case("ref_src") {
+        6
+    } else {
+        10
+    }
+}
+
+fn dedup_session_cookies(cookies: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut best_by_name: HashMap<String, (i64, serde_json::Value)> = HashMap::new();
+    for cookie in cookies {
+        let Some(name) = cookie.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(val) = cookie.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_portable_onlyfans_cookie_name(name) || val.is_empty() {
+            continue;
+        }
+        let expires = cookie.get("expires").and_then(|v| v.as_i64()).unwrap_or(0);
+        let key = name.to_ascii_lowercase();
+        match best_by_name.get(&key) {
+            Some((prev_exp, _)) if *prev_exp > expires => {}
+            _ => {
+                best_by_name.insert(key, (expires, cookie.clone()));
+            }
+        }
+    }
+    let mut out: Vec<serde_json::Value> = best_by_name.into_values().map(|(_, v)| v).collect();
+    out.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        cookie_rank(na)
+            .cmp(&cookie_rank(nb))
+            .then_with(|| na.cmp(nb))
+    });
+    out.truncate(80);
+    out
 }
 
 fn read_onlyfans_cookies(app: &AppHandle, label: &str) -> Option<Vec<serde_json::Value>> {
@@ -2393,21 +2557,13 @@ fn read_onlyfans_cookies(app: &AppHandle, label: &str) -> Option<Vec<serde_json:
         .ok()?;
     cookies.retain(|cookie| {
         onlyfans_cookie(cookie)
+            && is_portable_onlyfans_cookie_name(cookie.name())
+            && !cookie.value().is_empty()
             && cookie.name().len() <= 128
             && cookie.value().len() <= 4096
     });
-    cookies.sort_by_key(|cookie| match cookie.name() {
-        "auth_id" => 0,
-        "sess" => 1,
-        "fp" => 2,
-        "st" => 3,
-        "csrf" => 4,
-        "auth_hash" => 5,
-        "ref_src" => 6,
-        _ => 10,
-    });
-    let values = cookies.iter().map(cookie_json).take(80).collect();
-    Some(values)
+    let values: Vec<serde_json::Value> = cookies.iter().map(cookie_json).collect();
+    Some(dedup_session_cookies(&values))
 }
 
 fn onlyfans_cookie(cookie: &tauri::webview::Cookie<'_>) -> bool {
@@ -2613,6 +2769,7 @@ async fn publish_or_restore_session(
     model_id: &str,
     label: &str,
     cookies: Vec<serde_json::Value>,
+    force_restore: bool,
 ) -> bool {
     if APP_QUITTING.load(Ordering::SeqCst) {
         return true;
@@ -2620,10 +2777,14 @@ async fn publish_or_restore_session(
     let Some(store) = app.try_state::<SupabaseStore>() else {
         return false;
     };
-    let local_auth = has_authenticated_cookies(&cookies);
-    if local_auth {
+    let clean_local = dedup_session_cookies(&cookies);
+    let local_auth = has_authenticated_cookies(&clean_local);
+    if !force_restore && local_auth {
+        if !is_model_auth_verified(model_id) {
+            return false;
+        }
         let (local_storage, user_agent) = read_onlyfans_client_state(app, label).await;
-        let fingerprint = cookie_fingerprint(&cookies, &local_storage, &user_agent);
+        let fingerprint = cookie_fingerprint(&clean_local, &local_storage, &user_agent);
         let remote = store.fetch_model_session(model_id).await.ok();
         if remote.as_ref().is_some_and(|session| {
             session.fingerprint == fingerprint && has_authenticated_cookies(&session.cookies)
@@ -2631,7 +2792,7 @@ async fn publish_or_restore_session(
             return true;
         }
         return store
-            .save_model_cookies(model_id, &cookies, &fingerprint, &local_storage, &user_agent)
+            .save_model_cookies(model_id, &clean_local, &fingerprint, &local_storage, &user_agent)
             .await
             .is_ok();
     }
@@ -2639,14 +2800,22 @@ async fn publish_or_restore_session(
     let Ok(remote) = store.fetch_model_session(model_id).await else {
         return false;
     };
-    if !has_authenticated_cookies(&remote.cookies) {
+    let deduped_remote = dedup_session_cookies(&remote.cookies);
+    if !has_authenticated_cookies(&deduped_remote) {
         return false;
     }
     let Some(webview) = app.get_webview(label) else {
         return true;
     };
+    if let Ok(existing) = webview.cookies() {
+        for cookie in existing {
+            if onlyfans_cookie(&cookie) {
+                let _ = webview.delete_cookie(cookie);
+            }
+        }
+    }
     let mut applied = 0usize;
-    for value in &remote.cookies {
+    for value in &deduped_remote {
         if let Some(cookie) = cookie_from_stored(value) {
             if webview.set_cookie(cookie).is_ok() {
                 applied += 1;
@@ -2664,7 +2833,7 @@ async fn publish_or_restore_session(
             let _ = webview.eval(&ls_script);
         }
     }
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     let target = if label.ends_with("-of") {
         "https://onlyfans.com/my/chats"
     } else {
@@ -4849,5 +5018,37 @@ mod tests {
         assert_eq!(cookie.name(), "auth_id");
         assert_eq!(cookie.domain(), Some("onlyfans.com"));
         assert!(cookie.max_age().is_some());
+    }
+
+    #[test]
+    fn dedup_session_cookies_keeps_newest_and_drops_cloudflare_ip_cookies() {
+        let raw = vec![
+            serde_json::json!({ "name": "__cf_bm", "value": "cf1", "expires": 1900000000 }),
+            serde_json::json!({ "name": "_cfuvid", "value": "cf2", "expires": 1900000000 }),
+            serde_json::json!({ "name": "cf_clearance", "value": "cf3", "expires": 1900000000 }),
+            serde_json::json!({ "name": "ref_src", "value": "", "expires": 1900000000 }),
+            serde_json::json!({ "name": "st", "value": "newer-st", "expires": 1830778274 }),
+            serde_json::json!({ "name": "st", "value": "older-st", "expires": 1830712238 }),
+            serde_json::json!({ "name": "fp", "value": "older-fp", "expires": 1827722514 }),
+            serde_json::json!({ "name": "fp", "value": "newer-fp", "expires": 1827754276 }),
+            serde_json::json!({ "name": "auth_id", "value": "412345678", "expires": 1830753288 }),
+            serde_json::json!({ "name": "sess", "value": "real-sess", "expires": 1797081859 }),
+        ];
+        let deduped = super::dedup_session_cookies(&raw);
+        let names: Vec<&str> = deduped
+            .iter()
+            .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names, vec!["auth_id", "sess", "fp", "st"]);
+        let st = deduped
+            .iter()
+            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("st"))
+            .and_then(|c| c.get("value").and_then(|v| v.as_str()));
+        let fp = deduped
+            .iter()
+            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("fp"))
+            .and_then(|c| c.get("value").and_then(|v| v.as_str()));
+        assert_eq!(st, Some("newer-st"));
+        assert_eq!(fp, Some("newer-fp"));
     }
 }
