@@ -25,6 +25,8 @@ fn main() {
                 "of_api_bridge_reply",
                 "list_vault_media",
                 "download_vault_media",
+                "can_download_media",
+                "download_viewer_media",
                 "prepare_for_update",
                 "list_scripts_bundle",
                 "create_script_folder",

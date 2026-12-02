@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-can-download-media"
+description = "Enables the can_download_media command without any pre-configured scope."
+commands.allow = ["can_download_media"]
+
+[[permission]]
+identifier = "deny-can-download-media"
+description = "Denies the can_download_media command without any pre-configured scope."
+commands.deny = ["can_download_media"]

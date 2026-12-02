@@ -536,14 +536,42 @@
     return rect.width > 0 && rect.height > 0;
   }
 
+  function findCenteredLargeMedia(scope) {
+    const root = scope || document;
+    const vx = window.innerWidth / 2;
+    const vy = window.innerHeight / 2;
+    const nodes = Array.from(root.querySelectorAll("video, img"));
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (!isElementVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 220 || rect.height < 220) continue;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dist = Math.hypot(cx - vx, cy - vy);
+      if (dist > Math.max(window.innerWidth, window.innerHeight) * 0.45) continue;
+      const score = rect.width * rect.height - dist * 30;
+      if (score > bestScore) {
+        bestScore = score;
+        best = node;
+      }
+    }
+    return best;
+  }
+
   function findOpenViewerRoot() {
     const selectors = [
       ".pswp--open",
       ".pswp[aria-hidden='false']",
-      ".b-photoswipe.pswp--open",
+      ".b-photoswipe",
+      "[class*='photoswipe']",
       "[class*='MediaViewer']",
       "[class*='lightbox']",
+      "[class*='modal']",
       "[role='dialog']",
+      ".b-popup",
     ];
     for (let i = 0; i < selectors.length; i += 1) {
       const nodes = document.querySelectorAll(selectors[i]);
@@ -551,9 +579,23 @@
         const node = nodes[j];
         if (!isElementVisible(node)) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.width >= window.innerWidth * 0.6 && rect.height >= window.innerHeight * 0.6) {
+        if (rect.width >= window.innerWidth * 0.55 && rect.height >= window.innerHeight * 0.55) {
           if (node.querySelector("img, video")) return node;
         }
+      }
+    }
+
+    // Fallback: detect open viewer via bottom-left "Etiquetas" pill + centered large media
+    const anchor = findAnchorButton(document);
+    if (anchor) {
+      const media = findCenteredLargeMedia(document);
+      if (media) {
+        let ancestor = anchor.parentElement;
+        while (ancestor && ancestor !== document.body) {
+          if (ancestor.contains(media)) return ancestor;
+          ancestor = ancestor.parentElement;
+        }
+        return document.body;
       }
     }
     return null;
@@ -722,17 +764,21 @@
 
   function findAnchorButton(viewerRoot) {
     const scope = viewerRoot || document;
-    const buttons = Array.from(scope.querySelectorAll("button, a[role='button'], [role='button']"));
     const minTop = window.innerHeight - 150;
+    const maxLeft = window.innerWidth * 0.65;
     let labelsBtn = null;
     let dotsBtn = null;
 
-    for (let i = 0; i < buttons.length; i += 1) {
-      const btn = buttons[i];
+    const candidates = Array.from(
+      scope.querySelectorAll("button, a, [role='button'], [class*='btn'], [class*='button']")
+    );
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const btn = candidates[i];
       if (btn.closest && btn.closest("#" + WRAP_ID)) continue;
       if (!isElementVisible(btn)) continue;
       const rect = btn.getBoundingClientRect();
-      if (rect.bottom < minTop || rect.left > window.innerWidth * 0.65) continue;
+      if (rect.bottom < minTop || rect.left > maxLeft || rect.height > 72) continue;
 
       const text = String(btn.textContent || "").trim();
       if (/^(etiquetas|labels?|tags?)$/i.test(text)) {
