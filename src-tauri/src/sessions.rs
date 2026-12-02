@@ -205,6 +205,10 @@ fn reveal_messages_hub(window: &tauri::Window) {
 const FAST_WEBVIEW_ARGS: &str =
     "--no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=TranslateUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion";
 
+#[cfg(target_os = "windows")]
+const APP_WEBVIEW_ARGS: &str =
+    "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
 fn messages_hub_state() -> &'static Mutex<MessageTabsState> {
     static STATE: std::sync::OnceLock<Mutex<MessageTabsState>> = std::sync::OnceLock::new();
     STATE.get_or_init(|| Mutex::new(MessageTabsState::default()))
@@ -1594,14 +1598,17 @@ fn ensure_hub_window(
         .closable(true)
         .build()
         .map_err(|err| err.to_string())?;
+    let tabs_builder = tauri::webview::WebviewBuilder::new(
+        MESSAGES_TABS_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .background_color(tauri::window::Color(15, 23, 42, 255))
+    .initialization_script(tabs_script());
+    #[cfg(target_os = "windows")]
+    let tabs_builder = tabs_builder.additional_browser_args(APP_WEBVIEW_ARGS);
     created
         .add_child(
-            tauri::webview::WebviewBuilder::new(
-                MESSAGES_TABS_LABEL,
-                WebviewUrl::App("index.html".into()),
-            )
-            .background_color(tauri::window::Color(15, 23, 42, 255))
-            .initialization_script(tabs_script()),
+            tabs_builder,
             tauri::LogicalPosition::new(initial_panes.tabs_x, initial_panes.tabs_y),
             tauri::LogicalSize::new(initial_panes.tabs_width, initial_panes.tabs_height),
         )
@@ -1745,13 +1752,16 @@ pub async fn open_messages(
             }
         }
         if app.get_webview(&insights_label).is_none() {
+            let insights_builder = tauri::webview::WebviewBuilder::new(
+                insights_label,
+                WebviewUrl::App("index.html".into()),
+            )
+            .initialization_script(insights_script(&model.id, &model.partition_id));
+            #[cfg(target_os = "windows")]
+            let insights_builder = insights_builder.additional_browser_args(APP_WEBVIEW_ARGS);
             window
                 .add_child(
-                    tauri::webview::WebviewBuilder::new(
-                        insights_label,
-                        WebviewUrl::App("index.html".into()),
-                    )
-                    .initialization_script(insights_script(&model.id, &model.partition_id)),
+                    insights_builder,
                     tauri::LogicalPosition::new(initial_panes.insights_x, initial_panes.insights_y),
                     tauri::LogicalSize::new(
                         initial_panes.insights_width,
