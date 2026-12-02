@@ -2162,13 +2162,26 @@ fn chats_url() -> Result<Url, String> {
         .map_err(|err| err.to_string())
 }
 
-pub fn onlyfans_webview(app: &AppHandle, model_id: &str) -> Result<tauri::Webview, String> {
-    for label in [window_label(model_id), format!("messages-{model_id}-of")] {
+pub fn onlyfans_webviews(app: &AppHandle, model_id: &str) -> Result<Vec<tauri::Webview>, String> {
+    let mut found = Vec::new();
+    for label in [format!("messages-{model_id}-of"), window_label(model_id)] {
         if let Some(webview) = app.get_webview(&label) {
-            return Ok(webview);
+            found.push(webview);
         }
     }
-    Err("Abre la ventana de la modelo e inicia sesión en OnlyFans.".to_owned())
+    if found.is_empty() {
+        Err("Abre la ventana de la modelo e inicia sesión en OnlyFans.".to_owned())
+    } else {
+        Ok(found)
+    }
+}
+
+#[allow(dead_code)]
+pub fn onlyfans_webview(app: &AppHandle, model_id: &str) -> Result<tauri::Webview, String> {
+    onlyfans_webviews(app, model_id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Abre la ventana de la modelo e inicia sesión en OnlyFans.".to_owned())
 }
 
 pub async fn fetch_onlyfans_json(app: &AppHandle, model_id: &str, url: &str) -> Result<String, String> {
@@ -3066,19 +3079,46 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     const kind = /\.(mp4|mov|m4v|webm)$/i.test(path) ? "video" : "photo";
     return {{ url: src, kind: kind }};
   }}
+  const vaultLists = window.__CF_VAULT_LISTS || (window.__CF_VAULT_LISTS = {{}});
+  const vaultByList = window.__CF_VAULT_BY_LIST || (window.__CF_VAULT_BY_LIST = {{}});
   function rememberVault(url, body) {{
     try {{
-      const path = new URL(url, location.href).pathname;
+      const parsed = new URL(url, location.href);
+      const path = parsed.pathname;
       const isVault = path.indexOf("/api2/v2/vault/") === 0;
       const isMessages = path.indexOf("/api2/v2/chats/") === 0 && path.indexOf("/messages") !== -1;
       const isPosts = /\/api2\/v2\/(users\/\d+\/)?posts\b/.test(path);
       if (!isVault && !isMessages && !isPosts) return;
       const data = JSON.parse(body);
+      if (path.indexOf("/api2/v2/vault/lists") === 0 && path.indexOf("/media") === -1) {{
+        const folders = Array.isArray(data) ? data : ((data && data.list) || []);
+        if (Array.isArray(folders)) {{
+          folders.forEach((f) => {{
+            if (!f || f.id == null) return;
+            const idStr = String(f.id).trim();
+            if (!idStr || idStr.toLowerCase() === "all" || String(f.type || "").toLowerCase() === "all") return;
+            vaultLists[idStr] = {{
+              id: idStr,
+              name: String(f.name || ("Carpeta " + idStr)).trim()
+            }};
+          }});
+        }}
+        return;
+      }}
+      const listParam = path.indexOf("/api2/v2/vault/media") === 0
+        ? String(parsed.searchParams.get("list") || "").trim()
+        : "";
+      const targetListBucket = (listParam && listParam.toLowerCase() !== "all")
+        ? (vaultByList[listParam] || (vaultByList[listParam] = {{}}))
+        : null;
       const indexMedia = (item) => {{
         if (!item || item.id == null) return;
         const kind = String(item.type || "").toLowerCase();
         if (kind === "photo" || kind === "video" || kind === "gif") {{
           vaultItems[String(item.id)] = item;
+          if (targetListBucket) {{
+            targetListBucket[String(item.id)] = item;
+          }}
         }}
       }};
       const list = Array.isArray(data) ? data : ((data && (data.list || data.media)) || []);
@@ -3488,6 +3528,50 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     const verb = encodeURIComponent(String(method || "POST").toUpperCase());
     return absoluteUrl + (absoluteUrl.indexOf("?") === -1 ? "?" : "&") + "_cf_method=" + verb;
   }}
+  function patchPendingChatMessageBody(method, url, rawBody) {{
+    try {{
+      const pending = window.__CF_PENDING_SEND;
+      if (!pending || !Array.isArray(pending.mediaIds) || !pending.mediaIds.length) return rawBody;
+      if (pending.expiresAt && Date.now() > pending.expiresAt) {{
+        window.__CF_PENDING_SEND = null;
+        return rawBody;
+      }}
+      if (String(method || "GET").toUpperCase() !== "POST") return rawBody;
+      const parsed = new URL(url, location.href);
+      const host = parsed.hostname.toLowerCase();
+      if (host !== "onlyfans.com" && !host.endsWith(".onlyfans.com")) return rawBody;
+      const match = parsed.pathname.match(/^\/api2\/v2\/chats\/u?(\d+)\/messages\/?$/i);
+      if (!match || !match[1]) return rawBody;
+      const targetFan = String(match[1]);
+      if (pending.fanId && String(pending.fanId) !== targetFan) return rawBody;
+      if (typeof rawBody !== "string") return rawBody;
+      const payload = JSON.parse(rawBody);
+      if (!payload || typeof payload !== "object") return rawBody;
+      const numericIds = pending.mediaIds
+        .map((id) => Number(id))
+        .filter((num) => Number.isFinite(num) && num > 0);
+      if (!numericIds.length) return rawBody;
+      if (typeof payload.text === "string") {{
+        payload.text = payload.text.replace(/\u200B/g, "");
+      }}
+      payload.mediaFiles = numericIds;
+      payload.lockedText = false;
+      if (pending.price != null && Number(pending.price) >= 3.99) {{
+        payload.price = Math.round(Number(pending.price) * 100) / 100;
+      }} else {{
+        delete payload.price;
+      }}
+      window.__CF_PENDING_SEND = null;
+      if (typeof window.__CF_ON_PENDING_SEND_CONSUMED === "function") {{
+        try {{
+          window.__CF_ON_PENDING_SEND_CONSUMED(pending, targetFan);
+        }} catch (e) {{}}
+      }}
+      return JSON.stringify(payload);
+    }} catch (error) {{
+      return rawBody;
+    }}
+  }}
   const originalFetch = window.fetch;
   if (typeof originalFetch === "function") {{
     window.fetch = function () {{
@@ -3495,7 +3579,17 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       const init = arguments[1];
       const url = typeof input === "string" ? input : (input && input.url) || "";
       const method = (init && init.method) || (input && input.method) || "GET";
-      const pending = originalFetch.apply(this, arguments);
+      let pending;
+      if (init && typeof init.body === "string") {{
+        const patchedBody = patchPendingChatMessageBody(method, url, init.body);
+        if (patchedBody !== init.body) {{
+          pending = originalFetch.call(this, input, Object.assign({{}}, init, {{ body: patchedBody }}));
+        }} else {{
+          pending = originalFetch.apply(this, arguments);
+        }}
+      }} else {{
+        pending = originalFetch.apply(this, arguments);
+      }}
       const publish = isPublish(method, url);
       const muteToggle = isMuteToggle(url);
       if (!watched(url) && !publish && !muteToggle) {{
@@ -3550,6 +3644,12 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       const target = publish ? publishUrl(url) : muteToggle ? muteToggleUrl(this.__cfMethod, url) : url;
       deliver(target, this.status, body);
     }});
+    if (typeof arguments[0] === "string") {{
+      const patchedBody = patchPendingChatMessageBody(this.__cfMethod, this.__cfUrl, arguments[0]);
+      if (patchedBody !== arguments[0]) {{
+        return originalSend.call(this, patchedBody);
+      }}
+    }}
     return originalSend.apply(this, arguments);
   }};
   function fanFromLocation() {{
@@ -3658,6 +3758,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     return window.__CF_CHART_RECEIVED || false;
   }}
   function webpackRequire() {{
+    if (window.__CF_WP_REQ && typeof window.__CF_WP_REQ === "function") return window.__CF_WP_REQ;
     const names = Object.getOwnPropertyNames(window).filter((name) => name.indexOf("webpackChunk") === 0);
     for (let index = 0; index < names.length; index += 1) {{
       const chunk = window[names[index]];
@@ -3674,7 +3775,10 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
           chunk.push([[id + "b"], {{}}, function (require) {{ req = require; }}]);
         }} catch (error) {{}}
       }}
-      if (req) return req;
+      if (req) {{
+        window.__CF_WP_REQ = req;
+        return req;
+      }}
     }}
     return null;
   }}
@@ -3694,21 +3798,38 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   }}
   function findSignedClient() {{
     if (scoreClient(window.__CF_HTTP) > 0) return window.__CF_HTTP;
-    const req = webpackRequire();
-    const cache = req && (req.c || req.cache);
-    if (!cache) return null;
     let best = null;
     let bestScore = 0;
-    Object.keys(cache).forEach((id) => {{
-      const exp = cache[id] && cache[id].exports;
-      [exp, exp && exp.default, exp && exp.axios, exp && exp.api].forEach((value) => {{
-        const score = scoreClient(value);
-        if (score > bestScore) {{
-          best = value;
-          bestScore = score;
-        }}
+    const consider = (value) => {{
+      const score = scoreClient(value);
+      if (score > bestScore) {{
+        best = value;
+        bestScore = score;
+      }}
+    }};
+    try {{
+      const appRoot = document.querySelector("#app");
+      const vue2 = appRoot && appRoot.__vue__;
+      if (vue2) {{
+        consider(vue2.$axios);
+        consider(vue2.$http);
+        consider(vue2.$api);
+      }}
+      const vue3 = appRoot && appRoot.__vue_app__ && appRoot.__vue_app__.config && appRoot.__vue_app__.config.globalProperties;
+      if (vue3) {{
+        consider(vue3.$axios);
+        consider(vue3.$http);
+        consider(vue3.$api);
+      }}
+    }} catch (error) {{}}
+    const req = webpackRequire();
+    const cache = req && (req.c || req.cache);
+    if (cache) {{
+      Object.keys(cache).forEach((id) => {{
+        const exp = cache[id] && cache[id].exports;
+        [exp, exp && exp.default, exp && exp.axios, exp && exp.api].forEach((value) => consider(value));
       }});
-    }});
+    }}
     if (best) window.__CF_HTTP = best;
     return best;
   }}

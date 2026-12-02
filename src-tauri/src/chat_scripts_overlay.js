@@ -5,6 +5,7 @@
   const STYLE_ID = "cf-scripts-overlay-styles";
   const DOCK_ID = "cf-scripts-dock";
   const POPOVER_ID = "cf-scripts-popover";
+  const STAGED_ID = "cf-scripts-staged-tray";
 
   const state = {
     open: false,
@@ -23,6 +24,18 @@
     editingScript: null,
     editingFolder: null,
     saving: false,
+    sendingId: null,
+    sendingStaged: false,
+    staged: null, // { scriptId, fanId, price, mediaItems }
+    editorDraft: null, // { folderId, title, body, price, mediaItems }
+    vaultOpen: false,
+    vaultFolderId: "",
+    vaultKind: "all",
+    vaultItems: [],
+    vaultOffset: 0,
+    vaultHasMore: false,
+    vaultLoading: false,
+    vaultError: "",
   };
 
   function getHelpers() {
@@ -479,6 +492,256 @@
         border-top-color: #e2e8f0;
         color: #64748b;
       }
+      #${POPOVER_ID} .cf-sp-meta-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      #${POPOVER_ID} .cf-sp-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.08);
+        color: #d1d5db;
+      }
+      #${POPOVER_ID}.cf-sp-light .cf-sp-pill {
+        background: #f1f5f9;
+        color: #334155;
+      }
+      #${POPOVER_ID} .cf-sp-pill-price {
+        background: rgba(16, 185, 129, 0.18);
+        color: #34d399;
+      }
+      #${POPOVER_ID}.cf-sp-light .cf-sp-pill-price {
+        background: #dcfce7;
+        color: #15803d;
+      }
+      #${POPOVER_ID} .cf-sp-pill-paid {
+        background: rgba(59, 130, 246, 0.16);
+        color: #93c5fd;
+      }
+      #${POPOVER_ID}.cf-sp-light .cf-sp-pill-paid {
+        background: #dbeafe;
+        color: #1d4ed8;
+      }
+      #${POPOVER_ID} .cf-sp-thumbs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 6px;
+      }
+      #${POPOVER_ID} .cf-sp-thumb {
+        position: relative;
+        width: 38px;
+        height: 38px;
+        border-radius: 6px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.06);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        color: #9ca3af;
+      }
+      #${POPOVER_ID} .cf-sp-thumb img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      #${POPOVER_ID} .cf-sp-thumb-vid {
+        position: absolute;
+        right: 2px;
+        bottom: 2px;
+        padding: 0 3px;
+        border-radius: 3px;
+        background: rgba(0, 0, 0, 0.78);
+        color: #fff;
+        font-size: 8px;
+        font-weight: 700;
+      }
+      #${POPOVER_ID} .cf-sp-vault-box {
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        background: rgba(255, 255, 255, 0.03);
+      }
+      #${POPOVER_ID}.cf-sp-light .cf-sp-vault-box {
+        border-color: #cbd5e1;
+        background: #f8fafc;
+      }
+      #${POPOVER_ID} .cf-sp-vault-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-auto-rows: 96px;
+        gap: 8px;
+        max-height: 240px;
+        overflow-y: auto;
+        padding: 2px;
+      }
+      #${POPOVER_ID} .cf-sp-vault-tile {
+        position: relative;
+        width: 100%;
+        height: 96px;
+        min-height: 96px;
+        max-height: 96px;
+        box-sizing: border-box;
+        border-radius: 6px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.06);
+        cursor: pointer;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #9ca3af;
+      }
+      #${POPOVER_ID} .cf-sp-vault-tile.cf-sp-selected {
+        border: 2px solid #3b82f6;
+      }
+      #${POPOVER_ID} .cf-sp-vault-tile img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      #${POPOVER_ID} .cf-sp-vault-check {
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 999px;
+        background: #2563eb;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #${STAGED_ID} {
+        position: fixed;
+        z-index: 2147482990;
+        background: #181a20;
+        color: #f3f4f6;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 12px;
+        box-sizing: border-box;
+      }
+      #${STAGED_ID}.cf-sp-light {
+        background: #ffffff;
+        color: #0f172a;
+        border-color: #cbd5e1;
+      }
+      #${STAGED_ID} .cf-st-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      #${STAGED_ID} .cf-st-price-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #${STAGED_ID} .cf-st-price-input {
+        width: 78px;
+        height: 26px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        background: rgba(255, 255, 255, 0.08);
+        color: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        outline: none;
+      }
+      #${STAGED_ID}.cf-sp-light .cf-st-price-input {
+        border-color: #cbd5e1;
+        background: #f8fafc;
+      }
+      #${STAGED_ID} .cf-st-thumbs {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        overflow-x: auto;
+        padding-bottom: 2px;
+      }
+      #${STAGED_ID} .cf-st-thumb {
+        position: relative;
+        flex: 0 0 auto;
+        width: 56px;
+        height: 56px;
+        border-radius: 8px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        background: rgba(255, 255, 255, 0.06);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #9ca3af;
+      }
+      #${STAGED_ID} .cf-st-thumb img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      #${STAGED_ID} .cf-st-rm {
+        position: absolute;
+        top: 2px;
+        right: 2px;
+        width: 17px;
+        height: 17px;
+        border-radius: 999px;
+        border: none;
+        background: rgba(0, 0, 0, 0.78);
+        color: #fff;
+        font-size: 11px;
+        line-height: 1;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #${STAGED_ID} .cf-st-btn {
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.08);
+        color: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #${STAGED_ID} .cf-st-btn-primary {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      #${STAGED_ID} .cf-st-btn-primary:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -608,13 +871,282 @@
     return true;
   }
 
-  function sendScriptNow(script) {
+  function readComposerText() {
+    const helpers = getHelpers();
+    if (!helpers) return "";
+    const send = helpers.findSendButton();
+    const target = send ? helpers.composerInput(send) : document.querySelector("[contenteditable='true'], textarea");
+    if (!target) return "";
+    if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") {
+      return String(target.value || "");
+    }
+    return String(target.textContent || "");
+  }
+
+  function clearComposerText() {
     const helpers = getHelpers();
     if (!helpers) return;
+    const send = helpers.findSendButton();
+    const target = send ? helpers.composerInput(send) : document.querySelector("[contenteditable='true'], textarea");
+    if (!target) return;
+    if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") {
+      const proto = Object.getPrototypeOf(target);
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(target, "");
+      else target.value = "";
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      target.textContent = "";
+      target.dispatchEvent(new InputEvent("input", { bubbles: true, data: "", inputType: "deleteContentBackward" }));
+    }
+  }
+
+  function armPendingSend(scriptId, fanId, mediaItems, price, ttlMs) {
+    const list = Array.isArray(mediaItems) ? mediaItems : [];
+    const numPrice = price != null && Number(price) >= 3.99 ? Math.round(Number(price) * 100) / 100 : null;
+    window.__CF_PENDING_SEND = {
+      scriptId: scriptId || null,
+      fanId: String(fanId || ""),
+      mediaIds: list.map((m) => String(m.id)),
+      price: numPrice,
+      expiresAt: ttlMs ? Date.now() + ttlMs : 0,
+    };
+  }
+
+  function clearPendingSend() {
+    window.__CF_PENDING_SEND = null;
+  }
+
+  function removeStagedTray() {
+    state.staged = null;
+    state.sendingStaged = false;
+    clearPendingSend();
+    const el = document.getElementById(STAGED_ID);
+    if (el) el.remove();
+  }
+
+  window.__CF_ON_PENDING_SEND_CONSUMED = (pending, targetFan) => {
+    removeStagedTray();
+    const helpers = getHelpers();
+    const fan = String(targetFan || (pending && pending.fanId) || currentFanId() || "");
+    if (pending && pending.scriptId && fan && helpers) {
+      state.sentIds.add(pending.scriptId);
+      invoke("mark_script_sent", {
+        scriptId: pending.scriptId,
+        modelId: helpers.modelId,
+        fanPlatformId: fan,
+      }).catch(() => {});
+      if (state.open) renderPopover();
+    }
+  };
+
+  function positionStagedTray() {
+    const tray = document.getElementById(STAGED_ID);
+    if (!tray) return;
+    const dock = document.getElementById(DOCK_ID);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(560, Math.max(300, vw - 32));
+    tray.style.width = width + "px";
+    if (dock) {
+      const rect = dock.getBoundingClientRect();
+      let left = rect.left;
+      if (left + width > vw - 12) left = vw - width - 12;
+      if (left < 12) left = 12;
+      const bottom = Math.max(68, vh - rect.top + 8);
+      tray.style.left = Math.round(left) + "px";
+      tray.style.bottom = Math.round(bottom) + "px";
+    } else {
+      tray.style.left = Math.round(Math.max(12, (vw - width) / 2)) + "px";
+      tray.style.bottom = "80px";
+    }
+  }
+
+  function renderStagedTray() {
+    const fanId = currentFanId();
+    if (!state.staged || !state.staged.mediaItems.length || (state.staged.fanId && fanId && state.staged.fanId !== fanId)) {
+      removeStagedTray();
+      return;
+    }
+    armPendingSend(
+      state.staged.scriptId,
+      fanId || state.staged.fanId,
+      state.staged.mediaItems,
+      state.staged.price,
+      0,
+    );
+    ensureStyles();
+    let tray = document.getElementById(STAGED_ID);
+    if (!tray) {
+      tray = document.createElement("div");
+      tray.id = STAGED_ID;
+      document.body.appendChild(tray);
+    }
+    const helpers = getHelpers();
+    const dark = helpers ? Boolean(helpers.isDark()) : true;
+    tray.classList.toggle("cf-sp-light", !dark);
+    tray.innerHTML = "";
+
+    const top = document.createElement("div");
+    top.className = "cf-st-top";
+
+    const priceGroup = document.createElement("div");
+    priceGroup.className = "cf-st-price-group";
+    const hasPrice = state.staged.price && Number(state.staged.price) > 0;
+    const badge = document.createElement("span");
+    badge.style.fontWeight = "600";
+    badge.textContent = hasPrice
+      ? "🔒 Medio de pago (" + state.staged.mediaItems.length + ")"
+      : "🖼 Medio gratis (" + state.staged.mediaItems.length + ")";
+    priceGroup.appendChild(badge);
+
+    const dollar = document.createElement("span");
+    dollar.textContent = "$";
+    dollar.style.opacity = "0.75";
+    priceGroup.appendChild(dollar);
+
+    const priceInput = document.createElement("input");
+    priceInput.type = "number";
+    priceInput.min = "3.99";
+    priceInput.step = "0.01";
+    priceInput.className = "cf-st-price-input";
+    priceInput.placeholder = "Gratis";
+    priceInput.value = hasPrice ? String(state.staged.price) : "";
+    priceInput.addEventListener("change", () => {
+      const raw = priceInput.value.trim();
+      if (!raw) {
+        state.staged.price = null;
+        renderStagedTray();
+        return;
+      }
+      const val = parseFloat(raw);
+      if (!Number.isFinite(val) || val <= 0) {
+        state.staged.price = null;
+      } else if (val < 3.99) {
+        alert("El precio mínimo PPV es $3.99 (o déjalo vacío para enviarlo gratis).");
+        priceInput.value = hasPrice ? String(state.staged.price) : "";
+        return;
+      } else {
+        state.staged.price = Math.round(val * 100) / 100;
+      }
+      renderStagedTray();
+    });
+    priceGroup.appendChild(priceInput);
+    top.appendChild(priceGroup);
+
+    const rightActions = document.createElement("div");
+    rightActions.style.cssText = "display:inline-flex;align-items:center;gap:6px;";
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "cf-st-btn";
+    clearBtn.textContent = "Quitar";
+    clearBtn.onclick = () => removeStagedTray();
+    rightActions.appendChild(clearBtn);
+
+    const sendBtn = document.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "cf-st-btn cf-st-btn-primary";
+    sendBtn.disabled = state.sendingStaged;
+    sendBtn.textContent = state.sendingStaged ? "Enviando..." : "Enviar con media ➤";
+    sendBtn.onclick = () => {
+      if (!state.staged || state.sendingStaged) return;
+      const h = getHelpers();
+      const activeFan = currentFanId() || state.staged.fanId;
+      if (!h || !activeFan) return;
+      const price = state.staged.price && Number(state.staged.price) >= 3.99 ? Number(state.staged.price) : null;
+      state.sendingStaged = true;
+      renderStagedTray();
+      armPendingSend(state.staged.scriptId, activeFan, state.staged.mediaItems, price, 12000);
+      if (!readComposerText().trim()) {
+        insertTextIntoComposer("\u200B");
+      }
+      setTimeout(() => {
+        const nativeSend = h.findSendButton();
+        if (nativeSend && !nativeSend.disabled) {
+          h.safeClick(nativeSend);
+        } else {
+          state.sendingStaged = false;
+          renderStagedTray();
+        }
+      }, 80);
+    };
+    rightActions.appendChild(sendBtn);
+    top.appendChild(rightActions);
+    tray.appendChild(top);
+
+    const thumbs = document.createElement("div");
+    thumbs.className = "cf-st-thumbs";
+    state.staged.mediaItems.forEach((media) => {
+      const tile = document.createElement("div");
+      tile.className = "cf-st-thumb";
+      if (media.thumbUrl) {
+        const img = document.createElement("img");
+        img.src = media.thumbUrl;
+        img.alt = "";
+        tile.appendChild(img);
+      } else {
+        tile.textContent = media.kind === "video" ? "🎬" : "🖼";
+      }
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "cf-st-rm";
+      rm.textContent = "×";
+      rm.title = "Quitar archivo";
+      rm.onclick = () => {
+        state.staged.mediaItems = state.staged.mediaItems.filter((m) => m.id !== media.id);
+        renderStagedTray();
+      };
+      tile.appendChild(rm);
+      thumbs.appendChild(tile);
+    });
+    tray.appendChild(thumbs);
+    positionStagedTray();
+  }
+
+  async function sendScriptNow(script) {
+    const helpers = getHelpers();
+    if (!helpers) return;
+    const fanId = currentFanId();
+    const mediaList = Array.isArray(script.mediaItems) ? script.mediaItems : [];
+    const hasPrice = script.price != null && Number(script.price) >= 3.99;
+
+    if (mediaList.length > 0) {
+      if (!fanId) {
+        state.error = "Abre un chat con un fan para enviar este script.";
+        renderPopover();
+        return;
+      }
+      armPendingSend(
+        script.id,
+        fanId,
+        mediaList,
+        hasPrice ? Number(script.price) : null,
+        12000,
+      );
+      clearComposerText();
+      const ok = insertTextIntoComposer(script.body && script.body.trim() ? script.body : "\u200B");
+      if (!ok) {
+        clearPendingSend();
+        return;
+      }
+      state.staged = null;
+      const trayEl = document.getElementById(STAGED_ID);
+      if (trayEl) trayEl.remove();
+      closePopover();
+      setTimeout(() => {
+        const sendBtn = helpers.findSendButton();
+        if (sendBtn && !sendBtn.disabled) {
+          helpers.safeClick(sendBtn);
+        }
+      }, 100);
+      return;
+    }
+
     const ok = insertTextIntoComposer(script.body);
     if (!ok) return;
     closePopover();
-    const fanId = currentFanId();
     setTimeout(() => {
       const sendBtn = helpers.findSendButton();
       if (sendBtn && !sendBtn.disabled) {
@@ -632,7 +1164,19 @@
   }
 
   function insertScriptOnly(script) {
-    insertTextIntoComposer(script.body);
+    if (script.body) {
+      insertTextIntoComposer(script.body);
+    }
+    const mediaList = Array.isArray(script.mediaItems) ? script.mediaItems : [];
+    if (mediaList.length > 0) {
+      state.staged = {
+        scriptId: script.id,
+        fanId: currentFanId(),
+        price: script.price != null && Number(script.price) > 0 ? Number(script.price) : null,
+        mediaItems: mediaList.map((m) => ({ id: m.id, kind: m.kind, thumbUrl: m.thumbUrl || null })),
+      };
+      renderStagedTray();
+    }
     closePopover();
   }
 
@@ -809,10 +1353,118 @@
     }
 
     const isEdit = Boolean(state.editingScript);
+    if (!state.editorDraft) {
+      state.editorDraft = {
+        folderId: isEdit
+          ? state.editingScript.folderId
+          : state.selectedFolderId !== "__all__"
+            ? state.selectedFolderId
+            : state.folders[0]
+              ? state.folders[0].id
+              : "",
+        title: isEdit ? state.editingScript.title : "",
+        body: isEdit ? state.editingScript.body : "",
+        price:
+          isEdit && state.editingScript.price != null && Number(state.editingScript.price) > 0
+            ? String(state.editingScript.price)
+            : "",
+        mediaItems:
+          isEdit && Array.isArray(state.editingScript.mediaItems)
+            ? state.editingScript.mediaItems.map((m) => ({
+                id: m.id,
+                kind: m.kind,
+                thumbUrl: m.thumbUrl || null,
+              }))
+            : [],
+      };
+    }
+    const draft = state.editorDraft;
+
+    const getCustomVaultFolders = () => {
+      const byList = window.__CF_VAULT_BY_LIST || {};
+      const listsMeta = window.__CF_VAULT_LISTS || {};
+      const folderIds = Object.keys(byList);
+      const result = [];
+      for (let i = 0; i < folderIds.length; i += 1) {
+        const fid = String(folderIds[i] || "").trim();
+        if (!fid || fid.toLowerCase() === "all") continue;
+        const bucket = byList[fid];
+        const count = bucket ? Object.keys(bucket).length : 0;
+        if (count === 0) continue;
+        const meta = listsMeta[fid];
+        const name = meta && meta.name ? meta.name : ("Carpeta " + fid);
+        result.push({ id: fid, name, count });
+      }
+      result.sort((a, b) => a.name.localeCompare(b.name));
+      return result;
+    };
+
+    const readFolderVaultItems = (folderId, kind) => {
+      const byList = window.__CF_VAULT_BY_LIST || {};
+      const bucket = folderId ? byList[folderId] : null;
+      if (!bucket) return [];
+      const ids = Object.keys(bucket);
+      const extractUrl = (val) => {
+        if (!val) return "";
+        if (typeof val === "string") return val.indexOf("https://") === 0 ? val : "";
+        const u = val.url || val.src || "";
+        return typeof u === "string" && u.indexOf("https://") === 0 ? u : "";
+      };
+      const list = [];
+      for (let i = 0; i < ids.length; i += 1) {
+        const item = bucket[ids[i]];
+        if (!item || item.id == null) continue;
+        const itemKind = String(item.type || "photo").toLowerCase();
+        if (kind === "photo" && itemKind !== "photo" && itemKind !== "gif") continue;
+        if (kind === "video" && itemKind !== "video") continue;
+        const files = item.files || {};
+        const thumbUrl =
+          extractUrl(files.squarePreview) ||
+          extractUrl(files.square_preview) ||
+          extractUrl(files.thumb) ||
+          extractUrl(files.preview) ||
+          extractUrl(files.full) ||
+          extractUrl(item.squarePreview) ||
+          extractUrl(item.thumb) ||
+          extractUrl(item.preview) ||
+          null;
+        list.push({
+          id: String(item.id),
+          kind: itemKind,
+          thumbUrl,
+        });
+      }
+      list.sort((a, b) => Number(b.id) - Number(a.id));
+      return list;
+    };
+
+    const loadVaultIntoEditor = (kind) => {
+      state.vaultLoading = false;
+      state.vaultHasMore = false;
+      const folders = getCustomVaultFolders();
+      if (folders.length === 0) {
+        state.vaultItems = [];
+        state.vaultError = "Abre la Bóveda de OnlyFans y selecciona una carpeta específica (no 'Todos los medios') para cargar sus fotos y videos aquí.";
+        renderPopover();
+        return;
+      }
+      if (!state.vaultFolderId || !folders.some((f) => f.id === state.vaultFolderId)) {
+        state.vaultFolderId = folders[0].id;
+      }
+      state.vaultItems = readFolderVaultItems(state.vaultFolderId, kind);
+      state.vaultError = state.vaultItems.length === 0
+        ? "No hay archivos en esta carpeta para el filtro seleccionado."
+        : "";
+      renderPopover();
+    };
+
     const title = document.createElement("div");
     title.style.cssText = "font-weight:700;font-size:14px;";
     title.textContent = isEdit ? "Editar script" : "Nuevo script";
     wrap.appendChild(title);
+
+    const topRow = document.createElement("div");
+    topRow.style.cssText = "display:grid;grid-template-columns:1fr 120px;gap:8px;";
 
     const folderField = document.createElement("div");
     folderField.className = "cf-sp-field";
@@ -826,14 +1478,32 @@
       opt.textContent = f.name;
       fSelect.appendChild(opt);
     }
-    if (isEdit) {
-      fSelect.value = state.editingScript.folderId;
-    } else if (state.selectedFolderId !== "__all__") {
-      fSelect.value = state.selectedFolderId;
-    }
+    if (draft.folderId) fSelect.value = draft.folderId;
+    fSelect.addEventListener("change", () => {
+      draft.folderId = fSelect.value;
+    });
     folderField.appendChild(fLbl);
     folderField.appendChild(fSelect);
-    wrap.appendChild(folderField);
+    topRow.appendChild(folderField);
+
+    const priceField = document.createElement("div");
+    priceField.className = "cf-sp-field";
+    const pLbl = document.createElement("label");
+    pLbl.textContent = "Precio (mín. $3.99)";
+    const pInput = document.createElement("input");
+    pInput.type = "number";
+    pInput.min = "3.99";
+    pInput.step = "0.01";
+    pInput.className = "cf-sp-input";
+    pInput.placeholder = "Gratis";
+    pInput.value = draft.price;
+    pInput.addEventListener("input", () => {
+      draft.price = pInput.value;
+    });
+    priceField.appendChild(pLbl);
+    priceField.appendChild(pInput);
+    topRow.appendChild(priceField);
+    wrap.appendChild(topRow);
 
     const nameField = document.createElement("div");
     nameField.className = "cf-sp-field";
@@ -842,7 +1512,10 @@
     const nInput = document.createElement("input");
     nInput.className = "cf-sp-input";
     nInput.placeholder = "Ej: Saludo inicial, Sext 1...";
-    nInput.value = isEdit ? state.editingScript.title : "";
+    nInput.value = draft.title;
+    nInput.addEventListener("input", () => {
+      draft.title = nInput.value;
+    });
     nameField.appendChild(nLbl);
     nameField.appendChild(nInput);
     wrap.appendChild(nameField);
@@ -853,11 +1526,169 @@
     bLbl.textContent = "Mensaje";
     const bArea = document.createElement("textarea");
     bArea.className = "cf-sp-textarea";
+    bArea.style.minHeight = "70px";
     bArea.placeholder = "Escribe el mensaje del script...";
-    bArea.value = isEdit ? state.editingScript.body : "";
+    bArea.value = draft.body;
+    bArea.addEventListener("input", () => {
+      draft.body = bArea.value;
+    });
     bodyField.appendChild(bLbl);
     bodyField.appendChild(bArea);
     wrap.appendChild(bodyField);
+
+    // Vault media selector for this model only
+    const vaultBox = document.createElement("div");
+    vaultBox.className = "cf-sp-vault-box";
+
+    const vHeader = document.createElement("div");
+    vHeader.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const vTitle = document.createElement("span");
+    vTitle.style.cssText = "font-size:11.5px;font-weight:600;";
+    vTitle.textContent = "Media del Vault de esta modelo (" + draft.mediaItems.length + ")";
+    const vToggle = document.createElement("button");
+    vToggle.type = "button";
+    vToggle.className = "cf-sp-btn";
+    vToggle.textContent = state.vaultOpen ? "Ocultar Vault" : "+ Elegir del Vault";
+    vToggle.onclick = () => {
+      state.vaultOpen = !state.vaultOpen;
+      if (state.vaultOpen) {
+        loadVaultIntoEditor(state.vaultKind);
+      } else {
+        renderPopover();
+      }
+    };
+    vHeader.appendChild(vTitle);
+    vHeader.appendChild(vToggle);
+    vaultBox.appendChild(vHeader);
+
+    if (draft.mediaItems.length > 0) {
+      const selRow = document.createElement("div");
+      selRow.className = "cf-sp-thumbs";
+      draft.mediaItems.forEach((m) => {
+        const t = document.createElement("div");
+        t.className = "cf-sp-thumb";
+        t.style.cursor = "pointer";
+        t.title = "Clic para quitar";
+        if (m.thumbUrl) {
+          const img = document.createElement("img");
+          img.src = m.thumbUrl;
+          img.alt = "";
+          t.appendChild(img);
+        } else {
+          t.textContent = m.kind === "video" ? "🎬" : "🖼";
+        }
+        if (m.kind === "video") {
+          const vTag = document.createElement("span");
+          vTag.className = "cf-sp-thumb-vid";
+          vTag.textContent = "VID";
+          t.appendChild(vTag);
+        }
+        t.onclick = () => {
+          draft.mediaItems = draft.mediaItems.filter((item) => item.id !== m.id);
+          renderPopover();
+        };
+        selRow.appendChild(t);
+      });
+      vaultBox.appendChild(selRow);
+    }
+
+    if (state.vaultOpen) {
+      const vaultFolders = getCustomVaultFolders();
+      if (vaultFolders.length > 0) {
+        if (!state.vaultFolderId || !vaultFolders.some((f) => f.id === state.vaultFolderId)) {
+          state.vaultFolderId = vaultFolders[0].id;
+        }
+        const folderSel = document.createElement("select");
+        folderSel.className = "cf-sp-select";
+        vaultFolders.forEach((vf) => {
+          const opt = document.createElement("option");
+          opt.value = vf.id;
+          opt.textContent = vf.name + " (" + vf.count + ")";
+          folderSel.appendChild(opt);
+        });
+        folderSel.value = state.vaultFolderId;
+        folderSel.addEventListener("change", () => {
+          state.vaultFolderId = folderSel.value;
+          loadVaultIntoEditor(state.vaultKind);
+        });
+        vaultBox.appendChild(folderSel);
+      }
+
+      const filterRow = document.createElement("div");
+      filterRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+      [
+        { id: "all", label: "Todos" },
+        { id: "photo", label: "Fotos" },
+        { id: "video", label: "Videos" },
+      ].forEach((tab) => {
+        const tb = document.createElement("button");
+        tb.type = "button";
+        tb.className = "cf-sp-btn" + (state.vaultKind === tab.id ? " cf-sp-btn-primary" : "");
+        tb.textContent = tab.label;
+        tb.onclick = () => {
+          state.vaultKind = tab.id;
+          loadVaultIntoEditor(tab.id);
+        };
+        filterRow.appendChild(tb);
+      });
+      const reloadVaultBtn = document.createElement("button");
+      reloadVaultBtn.type = "button";
+      reloadVaultBtn.className = "cf-sp-btn";
+      reloadVaultBtn.style.marginLeft = "auto";
+      reloadVaultBtn.textContent = "↻ Recargar";
+      reloadVaultBtn.onclick = () => loadVaultIntoEditor(state.vaultKind);
+      filterRow.appendChild(reloadVaultBtn);
+      vaultBox.appendChild(filterRow);
+
+      if (state.vaultError) {
+        const verr = document.createElement("div");
+        verr.style.cssText = "font-size:11.5px;color:#fca5a5;";
+        verr.textContent = state.vaultError;
+        vaultBox.appendChild(verr);
+      } else if (state.vaultItems.length > 0) {
+        const grid = document.createElement("div");
+        grid.className = "cf-sp-vault-grid";
+        state.vaultItems.forEach((v) => {
+          const selIndex = draft.mediaItems.findIndex((m) => m.id === v.id);
+          const isSel = selIndex !== -1;
+          const tile = document.createElement("button");
+          tile.type = "button";
+          tile.className = "cf-sp-vault-tile" + (isSel ? " cf-sp-selected" : "");
+          const thumb = v.thumbUrl || (v.kind !== "video" ? v.downloadUrl : null);
+          if (thumb) {
+            const img = document.createElement("img");
+            img.src = thumb;
+            img.alt = "";
+            tile.appendChild(img);
+          } else {
+            tile.textContent = v.kind === "video" ? "🎬" : "🖼";
+          }
+          if (v.kind === "video") {
+            const vTag = document.createElement("span");
+            vTag.className = "cf-sp-thumb-vid";
+            vTag.textContent = "VID";
+            tile.appendChild(vTag);
+          }
+          if (isSel) {
+            const chk = document.createElement("span");
+            chk.className = "cf-sp-vault-check";
+            chk.textContent = String(selIndex + 1);
+            tile.appendChild(chk);
+          }
+          tile.onclick = () => {
+            if (isSel) {
+              draft.mediaItems = draft.mediaItems.filter((m) => m.id !== v.id);
+            } else if (draft.mediaItems.length < 30) {
+              draft.mediaItems.push({ id: v.id, kind: v.kind, thumbUrl: thumb || null });
+            }
+            renderPopover();
+          };
+          grid.appendChild(tile);
+        });
+        vaultBox.appendChild(grid);
+      }
+    }
+    wrap.appendChild(vaultBox);
 
     const actions = document.createElement("div");
     actions.className = "cf-sp-card-actions";
@@ -868,6 +1699,8 @@
     cancelBtn.onclick = () => {
       state.editorMode = null;
       state.editingScript = null;
+      state.editorDraft = null;
+      state.vaultOpen = false;
       renderPopover();
     };
     const saveBtn = document.createElement("button");
@@ -879,8 +1712,39 @@
       const folderId = fSelect.value;
       const scriptTitle = nInput.value.trim();
       const scriptBody = bArea.value.trim();
-      if (!folderId || !scriptTitle || !scriptBody) return;
+      const rawPrice = pInput.value.trim();
+      const parsedPrice = rawPrice ? Number(rawPrice) : null;
+      if (!folderId || !scriptTitle) return;
+      if (!scriptBody && draft.mediaItems.length === 0) {
+        state.error = "Escribe un mensaje o selecciona al menos un archivo del Vault";
+        renderPopover();
+        return;
+      }
+      if (parsedPrice !== null && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+        state.error = "Ingresa un precio válido";
+        renderPopover();
+        return;
+      }
+      if (parsedPrice !== null && parsedPrice > 0 && parsedPrice < 3.99) {
+        state.error = "El precio mínimo PPV es $3.99 (o déjalo vacío para enviarlo gratis)";
+        renderPopover();
+        return;
+      }
+      if (parsedPrice && parsedPrice > 0 && draft.mediaItems.length === 0) {
+        state.error = "Para asignar precio PPV debes seleccionar al menos un archivo del Vault";
+        renderPopover();
+        return;
+      }
+      const targetModelId =
+        draft.mediaItems.length > 0
+          ? helpers
+            ? helpers.modelId
+            : null
+          : isEdit && state.editingScript.modelId
+            ? state.editingScript.modelId
+            : null;
       state.saving = true;
+      state.error = "";
       renderPopover();
       try {
         if (isEdit) {
@@ -889,16 +1753,24 @@
             folderId,
             title: scriptTitle,
             body: scriptBody,
+            modelId: targetModelId,
+            price: parsedPrice && parsedPrice > 0 ? parsedPrice : null,
+            mediaItems: draft.mediaItems,
           });
         } else {
           await invoke("create_script_item", {
             folderId,
             title: scriptTitle,
             body: scriptBody,
+            modelId: targetModelId,
+            price: parsedPrice && parsedPrice > 0 ? parsedPrice : null,
+            mediaItems: draft.mediaItems,
           });
         }
         state.editorMode = null;
         state.editingScript = null;
+        state.editorDraft = null;
+        state.vaultOpen = false;
         await loadScripts(true);
       } catch (err) {
         state.error = String((err && (err.message || err)) || "Error guardando script");
@@ -911,7 +1783,6 @@
     actions.appendChild(saveBtn);
     wrap.appendChild(actions);
     pop.appendChild(wrap);
-    setTimeout(() => nInput.focus(), 20);
   }
 
   function renderPopover() {
@@ -973,6 +1844,8 @@
         } else {
           state.editorMode = "script";
           state.editingScript = null;
+          state.editorDraft = null;
+          state.vaultOpen = false;
         }
         renderPopover();
       };
@@ -1124,6 +1997,8 @@
           } else {
             state.editorMode = "script";
             state.editingScript = null;
+            state.editorDraft = null;
+            state.vaultOpen = false;
           }
           renderPopover();
         };
@@ -1154,10 +2029,34 @@
         }
         card.appendChild(top);
 
-        const bodyEl = document.createElement("div");
-        bodyEl.className = "cf-sp-card-body";
-        bodyEl.textContent = script.body;
-        card.appendChild(bodyEl);
+        if (script.body) {
+          const bodyEl = document.createElement("div");
+          bodyEl.className = "cf-sp-card-body";
+          bodyEl.textContent = script.body;
+          card.appendChild(bodyEl);
+        }
+
+        const mediaItems = Array.isArray(script.mediaItems) ? script.mediaItems : [];
+        const hasPrice = script.price != null && Number(script.price) > 0;
+        if (mediaItems.length > 0 || hasPrice) {
+          const metaRow = document.createElement("div");
+          metaRow.className = "cf-sp-meta-row";
+          if (hasPrice) {
+            const pPill = document.createElement("span");
+            pPill.className = "cf-sp-pill cf-sp-pill-price";
+            const num = Number(script.price);
+            pPill.textContent = "$" + num.toFixed(num % 1 === 0 ? 0 : 2);
+            metaRow.appendChild(pPill);
+          }
+          if (mediaItems.length > 0) {
+            const mPill = document.createElement("span");
+            mPill.className = "cf-sp-pill" + (hasPrice ? " cf-sp-pill-paid" : "");
+            mPill.textContent =
+              "🖼 " + mediaItems.length + (hasPrice ? " De pago" : " Gratuito");
+            metaRow.appendChild(mPill);
+          }
+          card.appendChild(metaRow);
+        }
 
         const actions = document.createElement("div");
         actions.className = "cf-sp-card-actions";
@@ -1172,6 +2071,8 @@
             e.stopPropagation();
             state.editorMode = "script";
             state.editingScript = script;
+            state.editorDraft = null;
+            state.vaultOpen = false;
             renderPopover();
           };
           actions.appendChild(editBtn);
@@ -1208,11 +2109,13 @@
         const sendBtn = document.createElement("button");
         sendBtn.type = "button";
         sendBtn.className = "cf-sp-btn cf-sp-btn-primary";
-        sendBtn.textContent = "Enviar ➤";
+        const isSending = state.sendingId === script.id;
+        sendBtn.disabled = Boolean(state.sendingId);
+        sendBtn.textContent = isSending ? "Enviando..." : "Enviar ➤";
         sendBtn.onmousedown = (e) => e.preventDefault();
         sendBtn.onclick = (e) => {
           e.stopPropagation();
-          sendScriptNow(script);
+          void sendScriptNow(script);
         };
         actions.appendChild(sendBtn);
 
@@ -1249,7 +2152,16 @@
     if (!send || !helpers.isChatPage()) {
       if (existing) existing.remove();
       if (state.open) closePopover();
+      if (state.staged) removeStagedTray();
       return;
+    }
+    if (state.staged) {
+      const fanId = currentFanId();
+      if (state.staged.fanId && fanId && state.staged.fanId !== fanId) {
+        removeStagedTray();
+      } else {
+        positionStagedTray();
+      }
     }
     const bar = helpers.composerBar(send);
     if (!bar) return;

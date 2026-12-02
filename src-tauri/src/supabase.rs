@@ -128,14 +128,34 @@ pub struct ScriptFolder {
     pub updated_at: String,
 }
 
+fn default_script_media_kind() -> String {
+    "photo".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptMediaItem {
+    pub id: String,
+    #[serde(default = "default_script_media_kind")]
+    pub kind: String,
+    #[serde(alias = "thumb_url", default)]
+    pub thumb_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptItem {
     pub id: String,
     #[serde(alias = "folder_id")]
     pub folder_id: String,
+    #[serde(alias = "model_id", default)]
+    pub model_id: Option<String>,
     pub title: String,
     pub body: String,
+    #[serde(default)]
+    pub price: Option<f64>,
+    #[serde(alias = "media_items", default)]
+    pub media_items: Vec<ScriptMediaItem>,
     #[serde(default)]
     pub position: i32,
     #[serde(alias = "created_at", default)]
@@ -2003,14 +2023,22 @@ impl SupabaseStore {
 
         let folder_ids: HashSet<String> = folders.iter().map(|folder| folder.id.clone()).collect();
         let scripts_req = self.request(Method::GET, "scripts")?.query(&[
-            ("select", "id,folder_id,title,body,position,created_at,updated_at"),
+            ("select", "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at"),
             ("order", "position.asc,created_at.asc"),
         ]);
         let all_scripts: Vec<ScriptItem> = self.send_json(scripts_req).await?;
-        let scripts: Vec<ScriptItem> = if model_filter.is_some() {
+        let scripts: Vec<ScriptItem> = if let Some(mid) = model_filter {
             all_scripts
                 .into_iter()
-                .filter(|item| folder_ids.contains(&item.folder_id))
+                .filter(|item| {
+                    if !folder_ids.contains(&item.folder_id) {
+                        return false;
+                    }
+                    if !item.media_items.is_empty() {
+                        return item.model_id.as_deref() == Some(mid);
+                    }
+                    item.model_id.is_none() || item.model_id.as_deref() == Some(mid)
+                })
                 .collect()
         } else {
             all_scripts
@@ -2102,28 +2130,156 @@ impl SupabaseStore {
         self.send_empty(req).await
     }
 
+    async fn get_script_folder(&self, id: &str) -> Result<Option<ScriptFolder>, DbError> {
+        let req = self
+            .request(Method::GET, "script_folders")?
+            .query(&[
+                ("select", "id,name,model_id,position,created_at,updated_at"),
+                ("id", &format!("eq.{}", id.trim())),
+                ("limit", "1"),
+            ]);
+        let rows: Vec<ScriptFolder> = self.send_json(req).await?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub async fn get_script_item(&self, id: &str) -> Result<Option<ScriptItem>, DbError> {
+        let req = self.request(Method::GET, "scripts")?.query(&[
+            ("select", "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at"),
+            ("id", &format!("eq.{}", id.trim())),
+            ("limit", "1"),
+        ]);
+        let rows: Vec<ScriptItem> = self.send_json(req).await?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn normalize_script_media(media_items: Vec<ScriptMediaItem>) -> Vec<ScriptMediaItem> {
+        let mut seen = HashSet::new();
+        let mut clean = Vec::new();
+        for item in media_items {
+            let id = item.id.trim().to_owned();
+            if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let kind = match item.kind.trim().to_ascii_lowercase().as_str() {
+                "video" => "video".to_owned(),
+                "gif" => "gif".to_owned(),
+                _ => "photo".to_owned(),
+            };
+            let thumb_url = item
+                .thumb_url
+                .map(|url| url.trim().to_owned())
+                .filter(|url| url.starts_with("https://"));
+            clean.push(ScriptMediaItem {
+                id,
+                kind,
+                thumb_url,
+            });
+            if clean.len() >= 30 {
+                break;
+            }
+        }
+        clean
+    }
+
+    fn normalize_script_price(price: Option<f64>) -> Result<Option<f64>, DbError> {
+        match price {
+            None => Ok(None),
+            Some(value) if !value.is_finite() || value < 0.0 => {
+                Err(DbError::Invalid("El precio debe ser un número válido".to_owned()))
+            }
+            Some(value) if value == 0.0 => Ok(None),
+            Some(value) => {
+                let rounded = (value * 100.0).round() / 100.0;
+                if rounded < 3.99 {
+                    return Err(DbError::Invalid(
+                        "El precio mínimo PPV es $3.99 (o déjalo vacío para enviarlo gratis)".to_owned(),
+                    ));
+                }
+                Ok(Some(rounded))
+            }
+        }
+    }
+
+    async fn resolve_script_model(
+        &self,
+        folder_id: &str,
+        requested_model_id: Option<&str>,
+        has_media: bool,
+    ) -> Result<Option<String>, DbError> {
+        let clean_model = requested_model_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let folder = self
+            .get_script_folder(folder_id)
+            .await?
+            .ok_or_else(|| DbError::NotFound("Carpeta no encontrada".to_owned()))?;
+        let folder_model = folder
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        let effective = match (folder_model, clean_model) {
+            (Some(fm), Some(cm)) if fm != cm => {
+                return Err(DbError::Invalid(
+                    "La carpeta seleccionada pertenece a otra modelo".to_owned(),
+                ));
+            }
+            (Some(fm), _) => Some(fm),
+            (None, Some(cm)) => Some(cm),
+            (None, None) => None,
+        };
+
+        if has_media && effective.is_none() {
+            return Err(DbError::Invalid(
+                "Los scripts con fotos o videos del vault deben asignarse a una modelo específica".to_owned(),
+            ));
+        }
+
+        Ok(effective)
+    }
+
     pub async fn create_script_item(
         &self,
         folder_id: &str,
         title: &str,
         body: &str,
+        model_id: Option<&str>,
+        price: Option<f64>,
+        media_items: Vec<ScriptMediaItem>,
     ) -> Result<ScriptItem, DbError> {
         let clean_folder = folder_id.trim();
         let clean_title = title.trim();
         let clean_body = body.trim();
+        let clean_media = Self::normalize_script_media(media_items);
+        let clean_price = Self::normalize_script_price(price)?;
         if clean_folder.is_empty() {
             return Err(DbError::Invalid("Selecciona una carpeta".to_owned()));
         }
         if clean_title.is_empty() {
             return Err(DbError::Invalid("El título del script es obligatorio".to_owned()));
         }
-        if clean_body.is_empty() {
-            return Err(DbError::Invalid("El texto del script es obligatorio".to_owned()));
+        if clean_body.is_empty() && clean_media.is_empty() {
+            return Err(DbError::Invalid("Agrega un texto o al menos un archivo del vault".to_owned()));
         }
+        if clean_price.is_some() && clean_media.is_empty() {
+            return Err(DbError::Invalid("Para poner precio PPV debes seleccionar al menos una foto o video del vault".to_owned()));
+        }
+        let effective_model = self
+            .resolve_script_model(clean_folder, model_id, !clean_media.is_empty())
+            .await?;
         let mut payload = json!({
             "folder_id": clean_folder,
+            "model_id": effective_model,
             "title": clean_title,
             "body": clean_body,
+            "price": clean_price,
+            "media_items": clean_media,
             "updated_at": utc_now(),
         });
         if let Some(uid) = self.active_user_id() {
@@ -2145,21 +2301,38 @@ impl SupabaseStore {
         folder_id: &str,
         title: &str,
         body: &str,
+        model_id: Option<&str>,
+        price: Option<f64>,
+        media_items: Vec<ScriptMediaItem>,
     ) -> Result<ScriptItem, DbError> {
         let clean_folder = folder_id.trim();
         let clean_title = title.trim();
         let clean_body = body.trim();
-        if clean_folder.is_empty() || clean_title.is_empty() || clean_body.is_empty() {
-            return Err(DbError::Invalid("Carpeta, título y texto son obligatorios".to_owned()));
+        let clean_media = Self::normalize_script_media(media_items);
+        let clean_price = Self::normalize_script_price(price)?;
+        if clean_folder.is_empty() || clean_title.is_empty() {
+            return Err(DbError::Invalid("Carpeta y título son obligatorios".to_owned()));
         }
+        if clean_body.is_empty() && clean_media.is_empty() {
+            return Err(DbError::Invalid("Agrega un texto o al menos un archivo del vault".to_owned()));
+        }
+        if clean_price.is_some() && clean_media.is_empty() {
+            return Err(DbError::Invalid("Para poner precio PPV debes seleccionar al menos una foto o video del vault".to_owned()));
+        }
+        let effective_model = self
+            .resolve_script_model(clean_folder, model_id, !clean_media.is_empty())
+            .await?;
         let req = self
             .request(Method::PATCH, "scripts")?
             .query(&[("id", &format!("eq.{}", id.trim()))])
             .header("Prefer", "return=representation")
             .json(&json!({
                 "folder_id": clean_folder,
+                "model_id": effective_model,
                 "title": clean_title,
                 "body": clean_body,
+                "price": clean_price,
+                "media_items": clean_media,
                 "updated_at": utc_now(),
             }));
         let rows: Vec<ScriptItem> = self.send_json(req).await?;

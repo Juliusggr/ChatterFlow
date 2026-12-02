@@ -2,10 +2,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   Copy,
+  DollarSign,
   FileText,
+  Film,
   Folder,
   FolderPlus,
   Globe,
+  Image as ImageIcon,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -21,10 +25,13 @@ import {
   deleteScriptItem,
   errorMessage,
   listScriptsBundle,
+  listVaultMedia,
   updateScriptFolder,
   updateScriptItem,
   type ScriptFolder,
   type ScriptItem,
+  type ScriptMediaItem,
+  type VaultItem,
 } from "../../api";
 import { modelLabel, type Model } from "../../types";
 
@@ -57,9 +64,21 @@ export function ScriptsManager({
     mode: "create" | "edit";
     id?: string;
     folderId: string;
+    modelId: string;
     title: string;
     body: string;
+    price: string;
+    mediaItems: ScriptMediaItem[];
   } | null>(null);
+
+  // Vault picker state inside script modal
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultKind, setVaultKind] = useState<"all" | "photo" | "video">("all");
+  const [vaultItems, setVaultItems] = useState<VaultItem[]>([]);
+  const [vaultOffset, setVaultOffset] = useState(0);
+  const [vaultHasMore, setVaultHasMore] = useState(false);
+  const [vaultLoading, setVaultLoading] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
 
@@ -132,22 +151,34 @@ export function ScriptsManager({
     return map;
   }, [folders]);
 
+  const scriptMatchesModelFilter = useCallback(
+    (item: ScriptItem) => {
+      if (modelFilter === "__all__") return true;
+      if (modelFilter === "__global__") return !item.modelId && item.mediaItems.length === 0;
+      if (item.mediaItems.length > 0) return item.modelId === modelFilter;
+      return !item.modelId || item.modelId === modelFilter;
+    },
+    [modelFilter],
+  );
+
   const countByFolder = useMemo(() => {
     const counts = new Map<string, number>();
     let total = 0;
     for (const item of scripts) {
       if (!visibleFolderIds.has(item.folderId)) continue;
+      if (!scriptMatchesModelFilter(item)) continue;
       total += 1;
       counts.set(item.folderId, (counts.get(item.folderId) ?? 0) + 1);
     }
     counts.set("__all__", total);
     return counts;
-  }, [scripts, visibleFolderIds]);
+  }, [scripts, visibleFolderIds, scriptMatchesModelFilter]);
 
   const filteredScripts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return scripts.filter((item) => {
       if (!visibleFolderIds.has(item.folderId)) return false;
+      if (!scriptMatchesModelFilter(item)) return false;
       if (selectedFolderId !== "__all__" && item.folderId !== selectedFolderId) return false;
       if (!q) return true;
       const folderName = folderById.get(item.folderId)?.name.toLowerCase() ?? "";
@@ -157,7 +188,59 @@ export function ScriptsManager({
         folderName.includes(q)
       );
     });
-  }, [scripts, visibleFolderIds, selectedFolderId, search, folderById]);
+  }, [scripts, visibleFolderIds, scriptMatchesModelFilter, selectedFolderId, search, folderById]);
+
+  const loadVaultPage = useCallback(
+    async (modelId: string, kind: "all" | "photo" | "video", offset: number, append: boolean) => {
+      if (!modelId) return;
+      setVaultLoading(true);
+      setVaultError(null);
+      try {
+        const page = await listVaultMedia(modelId, offset, kind);
+        setVaultItems((prev) => (append ? [...prev, ...page.items] : page.items));
+        setVaultOffset(page.nextOffset);
+        setVaultHasMore(page.hasMore);
+      } catch (caught) {
+        setVaultError(errorMessage(caught));
+        if (!append) setVaultItems([]);
+      } finally {
+        setVaultLoading(false);
+      }
+    },
+    [],
+  );
+
+  function closeScriptModal() {
+    setScriptModal(null);
+    setVaultOpen(false);
+    setVaultItems([]);
+    setVaultError(null);
+  }
+
+  function toggleVaultMedia(item: VaultItem) {
+    setScriptModal((current) => {
+      if (!current) return current;
+      const exists = current.mediaItems.some((m) => m.id === item.id);
+      if (exists) {
+        return {
+          ...current,
+          mediaItems: current.mediaItems.filter((m) => m.id !== item.id),
+        };
+      }
+      if (current.mediaItems.length >= 30) return current;
+      return {
+        ...current,
+        mediaItems: [
+          ...current.mediaItems,
+          {
+            id: item.id,
+            kind: item.kind,
+            thumbUrl: item.thumbUrl ?? (item.kind !== "video" ? item.downloadUrl : null),
+          },
+        ],
+      };
+    });
+  }
 
   async function handleSaveFolder(event: React.FormEvent) {
     event.preventDefault();
@@ -204,15 +287,53 @@ export function ScriptsManager({
     if (!scriptModal) return;
     const title = scriptModal.title.trim();
     const body = scriptModal.body.trim();
-    if (!scriptModal.folderId || !title || !body) return;
+    const rawPrice = scriptModal.price.trim();
+    const parsedPrice = rawPrice ? Number(rawPrice) : null;
+    if (!scriptModal.folderId || !title) return;
+    if (!body && scriptModal.mediaItems.length === 0) {
+      setError("Agrega un texto o al menos una foto/video del vault.");
+      return;
+    }
+    if (parsedPrice !== null && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+      setError("Ingresa un precio válido.");
+      return;
+    }
+    if (parsedPrice !== null && parsedPrice > 0 && parsedPrice < 3.99) {
+      setError("El precio mínimo PPV es $3.99 (o déjalo vacío para enviarlo gratis).");
+      return;
+    }
+    if (parsedPrice && parsedPrice > 0 && scriptModal.mediaItems.length === 0) {
+      setError("Para asignar precio PPV debes adjuntar al menos una foto o video del vault.");
+      return;
+    }
+    const targetModelId = scriptModal.modelId || folderById.get(scriptModal.folderId)?.modelId || null;
+    if (scriptModal.mediaItems.length > 0 && !targetModelId) {
+      setError("Selecciona la modelo dueña de los archivos del vault.");
+      return;
+    }
     setSaving(true);
     try {
       if (scriptModal.mode === "edit" && scriptModal.id) {
-        await updateScriptItem(scriptModal.id, scriptModal.folderId, title, body);
+        await updateScriptItem(
+          scriptModal.id,
+          scriptModal.folderId,
+          title,
+          body,
+          targetModelId,
+          parsedPrice && parsedPrice > 0 ? parsedPrice : null,
+          scriptModal.mediaItems,
+        );
       } else {
-        await createScriptItem(scriptModal.folderId, title, body);
+        await createScriptItem(
+          scriptModal.folderId,
+          title,
+          body,
+          targetModelId,
+          parsedPrice && parsedPrice > 0 ? parsedPrice : null,
+          scriptModal.mediaItems,
+        );
       }
-      setScriptModal(null);
+      closeScriptModal();
       await reload();
     } catch (caught) {
       setError(errorMessage(caught));
@@ -247,11 +368,19 @@ export function ScriptsManager({
       setFolderModal({ mode: "create", name: "", modelId: modelFilter.startsWith("__") ? "" : modelFilter });
       return;
     }
+    const folderModel = folderById.get(defaultFolder)?.modelId ?? "";
+    const defaultModel = folderModel || (modelFilter.startsWith("__") ? "" : modelFilter);
+    setVaultOpen(false);
+    setVaultItems([]);
+    setVaultError(null);
     setScriptModal({
       mode: "create",
       folderId: defaultFolder,
+      modelId: defaultModel,
       title: "",
       body: "",
+      price: "",
+      mediaItems: [],
     });
   }
 
@@ -503,6 +632,10 @@ export function ScriptsManager({
             <div className="flex flex-col gap-2.5">
               {filteredScripts.map((item, idx) => {
                 const folder = folderById.get(item.folderId);
+                const itemModelId = item.modelId ?? folder?.modelId ?? null;
+                const itemModelName = itemModelId ? modelNameById.get(itemModelId) : null;
+                const photoCount = item.mediaItems.filter((m) => m.kind !== "video").length;
+                const videoCount = item.mediaItems.filter((m) => m.kind === "video").length;
                 return (
                   <article
                     key={item.id}
@@ -532,40 +665,137 @@ export function ScriptsManager({
                               {folder.name}
                             </span>
                           ) : null}
+                          {itemModelName ? (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                              style={{
+                                background: "rgba(99, 102, 241, 0.14)",
+                                color: "#818cf8",
+                              }}
+                            >
+                              <UserRound size={10} />
+                              {itemModelName}
+                            </span>
+                          ) : null}
+                          {item.price && item.price > 0 ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-bold"
+                              style={{
+                                background: "rgba(16, 185, 129, 0.16)",
+                                color: "#10b981",
+                              }}
+                            >
+                              <DollarSign size={10} />
+                              {item.price.toFixed(item.price % 1 === 0 ? 0 : 2)}
+                            </span>
+                          ) : null}
+                          {item.mediaItems.length > 0 ? (
+                            <span
+                              className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                              style={{
+                                background: "rgba(59, 130, 246, 0.14)",
+                                color: "#60a5fa",
+                              }}
+                            >
+                              {photoCount > 0 ? (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <ImageIcon size={10} />
+                                  {photoCount}
+                                </span>
+                              ) : null}
+                              {videoCount > 0 ? (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Film size={10} />
+                                  {videoCount}
+                                </span>
+                              ) : null}
+                            </span>
+                          ) : null}
                         </div>
-                        <p
-                          className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          {item.body}
-                        </p>
+                        {item.body ? (
+                          <p
+                            className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {item.body}
+                          </p>
+                        ) : null}
+                        {item.mediaItems.length > 0 ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            {item.mediaItems.slice(0, 6).map((media) => (
+                              <div
+                                key={media.id}
+                                className="relative flex h-11 w-11 items-center justify-center overflow-hidden rounded-lg"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  border: "1px solid var(--border)",
+                                }}
+                                title={`${media.kind === "video" ? "Video" : "Foto"} #${media.id}`}
+                              >
+                                {media.thumbUrl ? (
+                                  <img
+                                    src={media.thumbUrl}
+                                    alt=""
+                                    className="h-full w-full object-cover"
+                                    loading="lazy"
+                                  />
+                                ) : media.kind === "video" ? (
+                                  <Film size={16} style={{ color: "var(--text-tertiary)" }} />
+                                ) : (
+                                  <ImageIcon size={16} style={{ color: "var(--text-tertiary)" }} />
+                                )}
+                                {media.kind === "video" ? (
+                                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 text-[8px] font-bold text-white">
+                                    VID
+                                  </span>
+                                ) : null}
+                              </div>
+                            ))}
+                            {item.mediaItems.length > 6 ? (
+                              <span
+                                className="text-[11px] font-semibold"
+                                style={{ color: "var(--text-tertiary)" }}
+                              >
+                                +{item.mediaItems.length - 6} más
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          title="Copiar texto"
-                          className="cf-btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold"
-                          onClick={() => handleCopy(item)}
-                        >
-                          {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
-                          {copiedId === item.id ? "Copiado" : "Copiar"}
-                        </button>
+                        {item.body ? (
+                          <button
+                            type="button"
+                            title="Copiar texto"
+                            className="cf-btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold"
+                            onClick={() => handleCopy(item)}
+                          >
+                            {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedId === item.id ? "Copiado" : "Copiar"}
+                          </button>
+                        ) : null}
                         {canManage ? (
                           <>
                             <button
                               type="button"
                               title="Editar script"
                               className="cf-btn-secondary p-1.5"
-                              onClick={() =>
+                              onClick={() => {
+                                setVaultOpen(false);
+                                setVaultItems([]);
+                                setVaultError(null);
                                 setScriptModal({
                                   mode: "edit",
                                   id: item.id,
                                   folderId: item.folderId,
+                                  modelId: item.modelId ?? folder?.modelId ?? "",
                                   title: item.title,
                                   body: item.body,
-                                })
-                              }
+                                  price: item.price && item.price > 0 ? String(item.price) : "",
+                                  mediaItems: item.mediaItems ?? [],
+                                });
+                              }}
                             >
                               <Pencil size={13} />
                             </button>
@@ -663,10 +893,10 @@ export function ScriptsManager({
       {scriptModal ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => setScriptModal(null)}
+          onClick={() => closeScriptModal()}
         >
           <form
-            className="cf-card flex w-full max-w-lg flex-col gap-4 p-5"
+            className="cf-card flex max-h-[90vh] w-full max-w-2xl flex-col gap-4 overflow-y-auto p-5"
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => void handleSaveScript(e)}
           >
@@ -674,57 +904,382 @@ export function ScriptsManager({
               <h2 className="text-base font-semibold" style={{ color: "var(--text-primary)" }}>
                 {scriptModal.mode === "edit" ? "Editar script" : "Nuevo script"}
               </h2>
-              <button type="button" onClick={() => setScriptModal(null)} style={{ color: "var(--text-tertiary)" }}>
+              <button
+                type="button"
+                onClick={() => closeScriptModal()}
+                style={{ color: "var(--text-tertiary)" }}
+              >
                 <X size={18} />
               </button>
             </div>
 
-            <label className="flex flex-col gap-1.5 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-              Carpeta
-              <select
-                required
-                value={scriptModal.folderId}
-                onChange={(e) => setScriptModal({ ...scriptModal, folderId: e.target.value })}
-                className="cf-input px-3 py-2 text-sm"
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label
+                className="flex flex-col gap-1.5 text-xs font-semibold"
+                style={{ color: "var(--text-secondary)" }}
               >
-                {folders.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                Carpeta
+                <select
+                  required
+                  value={scriptModal.folderId}
+                  onChange={(e) => {
+                    const nextFolderId = e.target.value;
+                    const folderModel = folderById.get(nextFolderId)?.modelId ?? "";
+                    const nextModelId = folderModel || scriptModal.modelId;
+                    const modelChanged = nextModelId !== scriptModal.modelId;
+                    setScriptModal({
+                      ...scriptModal,
+                      folderId: nextFolderId,
+                      modelId: nextModelId,
+                      mediaItems: modelChanged ? [] : scriptModal.mediaItems,
+                      price: modelChanged ? "" : scriptModal.price,
+                    });
+                    if (modelChanged) {
+                      setVaultOpen(false);
+                      setVaultItems([]);
+                    }
+                  }}
+                  className="cf-input px-3 py-2 text-sm"
+                >
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                      {f.modelId && modelNameById.get(f.modelId)
+                        ? ` (${modelNameById.get(f.modelId)})`
+                        : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-            <label className="flex flex-col gap-1.5 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-              Título
-              <input
-                type="text"
-                required
-                autoFocus
-                value={scriptModal.title}
-                onChange={(e) => setScriptModal({ ...scriptModal, title: e.target.value })}
-                placeholder="Ej: Saludo, Sext 1, Oferta VIP..."
-                className="cf-input px-3 py-2 text-sm"
-              />
-            </label>
+              <label
+                className="flex flex-col gap-1.5 text-xs font-semibold"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Modelo (exclusivo para sus chats)
+                <select
+                  value={
+                    folderById.get(scriptModal.folderId)?.modelId || scriptModal.modelId
+                  }
+                  disabled={Boolean(folderById.get(scriptModal.folderId)?.modelId)}
+                  onChange={(e) => {
+                    const nextModelId = e.target.value;
+                    const changed = nextModelId !== scriptModal.modelId;
+                    setScriptModal({
+                      ...scriptModal,
+                      modelId: nextModelId,
+                      mediaItems: changed ? [] : scriptModal.mediaItems,
+                      price: changed && !nextModelId ? "" : scriptModal.price,
+                    });
+                    setVaultOpen(false);
+                    setVaultItems([]);
+                    setVaultError(null);
+                  }}
+                  className="cf-input px-3 py-2 text-sm disabled:opacity-65"
+                >
+                  <option value="">Todas las modelos (solo texto)</option>
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {modelLabel(m)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
 
-            <label className="flex flex-col gap-1.5 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label
+                className="flex flex-col gap-1.5 text-xs font-semibold sm:col-span-2"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Título
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={scriptModal.title}
+                  onChange={(e) => setScriptModal({ ...scriptModal, title: e.target.value })}
+                  placeholder="Ej: Pack 1, Sexting video, Oferta VIP..."
+                  className="cf-input px-3 py-2 text-sm"
+                />
+              </label>
+
+              <label
+                className="flex flex-col gap-1.5 text-xs font-semibold"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Precio PPV (USD · mín. $3.99)
+                <div className="relative">
+                  <DollarSign
+                    size={14}
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: "var(--text-tertiary)" }}
+                  />
+                  <input
+                    type="number"
+                    min="3.99"
+                    step="0.01"
+                    value={scriptModal.price}
+                    onChange={(e) => setScriptModal({ ...scriptModal, price: e.target.value })}
+                    placeholder="Gratis"
+                    className="cf-input w-full py-2 pl-7 pr-3 text-sm"
+                  />
+                </div>
+              </label>
+            </div>
+
+            <label
+              className="flex flex-col gap-1.5 text-xs font-semibold"
+              style={{ color: "var(--text-secondary)" }}
+            >
               Mensaje del script
               <textarea
-                required
-                rows={5}
+                rows={4}
                 value={scriptModal.body}
                 onChange={(e) => setScriptModal({ ...scriptModal, body: e.target.value })}
-                placeholder="Escribe el mensaje que los chatters podrán insertar o enviar..."
+                placeholder="Escribe el mensaje que se enviará junto con las fotos/videos y el precio..."
                 className="cf-input resize-y p-3 text-sm leading-relaxed"
               />
             </label>
+
+            {/* Vault media section */}
+            <div
+              className="flex flex-col gap-2.5 rounded-xl p-3"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                    Media del Vault ({scriptModal.mediaItems.length})
+                  </span>
+                  <span className="text-[11px]" style={{ color: "var(--text-tertiary)" }}>
+                    Solo visible en los chats de esta modelo
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="cf-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold"
+                  onClick={() => {
+                    const effectiveModel =
+                      folderById.get(scriptModal.folderId)?.modelId || scriptModal.modelId;
+                    if (!effectiveModel) {
+                      setVaultError("Primero selecciona una modelo arriba para abrir su Vault.");
+                      setVaultOpen(true);
+                      return;
+                    }
+                    const nextOpen = !vaultOpen;
+                    setVaultOpen(nextOpen);
+                    if (nextOpen && vaultItems.length === 0) {
+                      void loadVaultPage(effectiveModel, vaultKind, 0, false);
+                    }
+                  }}
+                >
+                  <ImageIcon size={13} />
+                  {vaultOpen ? "Ocultar Vault" : "+ Elegir del Vault"}
+                </button>
+              </div>
+
+              {scriptModal.mediaItems.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {scriptModal.mediaItems.map((media) => (
+                    <div
+                      key={media.id}
+                      className="group relative flex h-14 w-14 items-center justify-center overflow-hidden rounded-lg"
+                      style={{
+                        background: "var(--bg-card)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      {media.thumbUrl ? (
+                        <img
+                          src={media.thumbUrl}
+                          alt=""
+                          className="h-full w-full object-cover"
+                        />
+                      ) : media.kind === "video" ? (
+                        <Film size={18} style={{ color: "var(--text-tertiary)" }} />
+                      ) : (
+                        <ImageIcon size={18} style={{ color: "var(--text-tertiary)" }} />
+                      )}
+                      {media.kind === "video" ? (
+                        <span className="absolute bottom-0.5 left-0.5 rounded bg-black/75 px-1 text-[8px] font-bold text-white">
+                          VID
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        title="Quitar"
+                        className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/80 text-white"
+                        onClick={() =>
+                          setScriptModal({
+                            ...scriptModal,
+                            mediaItems: scriptModal.mediaItems.filter((m) => m.id !== media.id),
+                          })
+                        }
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {vaultOpen ? (
+                <div
+                  className="mt-1 flex flex-col gap-2.5 rounded-lg p-2.5"
+                  style={{
+                    background: "var(--bg-card)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1">
+                      {(["all", "photo", "video"] as const).map((kind) => (
+                        <button
+                          key={kind}
+                          type="button"
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            vaultKind === kind ? "cf-btn-primary" : "cf-btn-secondary"
+                          }`}
+                          onClick={() => {
+                            setVaultKind(kind);
+                            const effectiveModel =
+                              folderById.get(scriptModal.folderId)?.modelId || scriptModal.modelId;
+                            if (effectiveModel) {
+                              void loadVaultPage(effectiveModel, kind, 0, false);
+                            }
+                          }}
+                        >
+                          {kind === "all" ? "Todos" : kind === "photo" ? "Fotos" : "Videos"}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="cf-btn-secondary px-2 py-1 text-[11px] font-semibold"
+                      disabled={vaultLoading}
+                      onClick={() => {
+                        const effectiveModel =
+                          folderById.get(scriptModal.folderId)?.modelId || scriptModal.modelId;
+                        if (effectiveModel) {
+                          void loadVaultPage(effectiveModel, vaultKind, 0, false);
+                        }
+                      }}
+                    >
+                      Recargar
+                    </button>
+                  </div>
+
+                  {vaultError ? (
+                    <div
+                      className="rounded-lg px-2.5 py-2 text-xs"
+                      style={{
+                        background: "rgba(239, 68, 68, 0.12)",
+                        color: "var(--danger)",
+                      }}
+                    >
+                      {vaultError}
+                    </div>
+                  ) : null}
+
+                  {vaultLoading && vaultItems.length === 0 ? (
+                    <div
+                      className="flex items-center justify-center gap-2 py-6 text-xs"
+                      style={{ color: "var(--text-tertiary)" }}
+                    >
+                      <Loader2 size={14} className="animate-spin" />
+                      Cargando Vault de la modelo...
+                    </div>
+                  ) : vaultItems.length > 0 ? (
+                    <>
+                      <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-6">
+                        {vaultItems.map((v) => {
+                          const selected = scriptModal.mediaItems.some((m) => m.id === v.id);
+                          const thumb = v.thumbUrl ?? (v.kind !== "video" ? v.downloadUrl : null);
+                          return (
+                            <button
+                              key={v.id}
+                              type="button"
+                              onClick={() => toggleVaultMedia(v)}
+                              className="relative aspect-square overflow-hidden rounded-lg transition-all"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: selected
+                                  ? "2px solid #2563eb"
+                                  : "1px solid var(--border)",
+                              }}
+                              title={`${v.kind === "video" ? "Video" : "Foto"} #${v.id}`}
+                            >
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt=""
+                                  className="h-full w-full object-cover"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center">
+                                  {v.kind === "video" ? (
+                                    <Film size={18} style={{ color: "var(--text-tertiary)" }} />
+                                  ) : (
+                                    <ImageIcon
+                                      size={18}
+                                      style={{ color: "var(--text-tertiary)" }}
+                                    />
+                                  )}
+                                </div>
+                              )}
+                              {v.kind === "video" ? (
+                                <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
+                                  VID
+                                </span>
+                              ) : null}
+                              {selected ? (
+                                <span className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-blue-600 text-white shadow">
+                                  <Check size={12} />
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {vaultHasMore ? (
+                        <button
+                          type="button"
+                          disabled={vaultLoading}
+                          className="cf-btn-secondary w-full py-1.5 text-xs font-semibold"
+                          onClick={() => {
+                            const effectiveModel =
+                              folderById.get(scriptModal.folderId)?.modelId || scriptModal.modelId;
+                            if (effectiveModel) {
+                              void loadVaultPage(effectiveModel, vaultKind, vaultOffset, true);
+                            }
+                          }}
+                        >
+                          {vaultLoading ? "Cargando..." : "Cargar más del Vault"}
+                        </button>
+                      ) : null}
+                    </>
+                  ) : !vaultError ? (
+                    <div
+                      className="py-5 text-center text-xs"
+                      style={{ color: "var(--text-tertiary)" }}
+                    >
+                      No se encontraron archivos en el Vault.
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
 
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 className="cf-btn-secondary px-3.5 py-2 text-xs font-semibold"
-                onClick={() => setScriptModal(null)}
+                onClick={() => closeScriptModal()}
               >
                 Cancelar
               </button>

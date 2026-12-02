@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-script-message"
+description = "Enables the send_script_message command without any pre-configured scope."
+commands.allow = ["send_script_message"]
+
+[[permission]]
+identifier = "deny-send-script-message"
+description = "Denies the send_script_message command without any pre-configured scope."
+commands.deny = ["send_script_message"]

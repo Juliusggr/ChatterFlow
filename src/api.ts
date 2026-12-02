@@ -154,6 +154,7 @@ export type VaultItem = {
   width: number | null;
   height: number | null;
   downloadUrl: string | null;
+  thumbUrl: string | null;
 };
 
 export type VaultPage = {
@@ -192,11 +193,20 @@ export type ScriptFolder = {
   updatedAt: string;
 };
 
+export type ScriptMediaItem = {
+  id: string;
+  kind: string;
+  thumbUrl: string | null;
+};
+
 export type ScriptItem = {
   id: string;
   folderId: string;
+  modelId: string | null;
   title: string;
   body: string;
+  price: number | null;
+  mediaItems: ScriptMediaItem[];
   position: number;
   createdAt: string;
   updatedAt: string;
@@ -242,8 +252,18 @@ export function createScriptItem(
   folderId: string,
   title: string,
   body: string,
+  modelId?: string | null,
+  price?: number | null,
+  mediaItems?: ScriptMediaItem[],
 ): Promise<ScriptItem> {
-  return invoke("create_script_item", { folderId, title, body });
+  return invoke("create_script_item", {
+    folderId,
+    title,
+    body,
+    modelId: modelId ?? null,
+    price: price ?? null,
+    mediaItems: mediaItems ?? [],
+  });
 }
 
 export function updateScriptItem(
@@ -251,8 +271,19 @@ export function updateScriptItem(
   folderId: string,
   title: string,
   body: string,
+  modelId?: string | null,
+  price?: number | null,
+  mediaItems?: ScriptMediaItem[],
 ): Promise<ScriptItem> {
-  return invoke("update_script_item", { id, folderId, title, body });
+  return invoke("update_script_item", {
+    id,
+    folderId,
+    title,
+    body,
+    modelId: modelId ?? null,
+    price: price ?? null,
+    mediaItems: mediaItems ?? [],
+  });
 }
 
 export function deleteScriptItem(id: string): Promise<void> {

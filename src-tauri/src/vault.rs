@@ -20,6 +20,7 @@ pub struct VaultItem {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub download_url: Option<String>,
+    pub thumb_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,6 +243,13 @@ fn vault_item(value: &Value) -> Option<VaultItem> {
         .unwrap_or("")
         .to_owned();
     let best = best_file(object);
+    let thumb_url = best_thumb_url(object).or_else(|| {
+        if kind != "video" {
+            best.as_ref().map(|file| file.url.clone())
+        } else {
+            None
+        }
+    });
     Some(VaultItem {
         id,
         kind,
@@ -249,7 +257,36 @@ fn vault_item(value: &Value) -> Option<VaultItem> {
         width: best.as_ref().and_then(|file| file.width),
         height: best.as_ref().and_then(|file| file.height),
         download_url: best.map(|file| file.url),
+        thumb_url,
     })
+}
+
+fn best_thumb_url(object: &serde_json::Map<String, Value>) -> Option<String> {
+    let extract = |val: &Value| -> Option<String> {
+        match val {
+            Value::String(s) if s.starts_with("https://") => Some(s.clone()),
+            Value::Object(map) => map
+                .get("url")
+                .or_else(|| map.get("src"))
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("https://"))
+                .map(ToOwned::to_owned),
+            _ => None,
+        }
+    };
+    if let Some(files) = object.get("files").and_then(Value::as_object) {
+        for key in ["squarePreview", "square_preview", "thumb", "preview", "full"] {
+            if let Some(url) = files.get(key).and_then(extract) {
+                return Some(url);
+            }
+        }
+    }
+    for key in ["squarePreview", "thumb", "preview", "full"] {
+        if let Some(url) = object.get(key).and_then(extract) {
+            return Some(url);
+        }
+    }
+    None
 }
 
 struct RankedFile {

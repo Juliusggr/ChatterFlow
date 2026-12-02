@@ -79,7 +79,27 @@ async fn request_once(
     path: &str,
     payload: Option<Value>,
 ) -> Result<String, String> {
-    let webview = sessions::onlyfans_webview(app, model_id)?;
+    let webviews = sessions::onlyfans_webviews(app, model_id)?;
+    let mut last_err = "Abre la ventana de la modelo e inicia sesión en OnlyFans.".to_owned();
+    for webview in webviews {
+        match request_on_webview(&webview, method, path, payload.clone()).await {
+            Ok(body) => return Ok(body),
+            Err(err) if err.contains("CLIENT_NOT_READY") => {
+                last_err = err;
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+async fn request_on_webview(
+    webview: &tauri::Webview,
+    method: &str,
+    path: &str,
+    payload: Option<Value>,
+) -> Result<String, String> {
     let req_id = format!("req-{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
     let (sender, receiver) = oneshot::channel();
     pending_replies()
@@ -229,7 +249,6 @@ pub async fn list_vault_media(
     get_json(app, model_id, &path).await
 }
 
-#[allow(dead_code)]
 pub async fn send_chat_message(
     app: &AppHandle,
     model_id: &str,
@@ -242,17 +261,23 @@ pub async fn send_chat_message(
     if clean_fan.is_empty() || !clean_fan.chars().all(|ch| ch.is_ascii_digit()) {
         return Err("ID de fan inválido".to_owned());
     }
+    let clean_price = price.filter(|value| value.is_finite() && *value > 0.0);
+    if let Some(amount) = clean_price {
+        if amount < 3.99 {
+            return Err("El precio mínimo PPV es $3.99 (o déjalo vacío para enviarlo gratis)".to_owned());
+        }
+    }
+    if clean_price.is_some() && media_ids.is_empty() {
+        return Err("Para enviar un mensaje con precio debes adjuntar al menos una foto o video del vault".to_owned());
+    }
     let path = format!("/api2/v2/chats/{clean_fan}/messages");
     let mut body = json!({
         "text": text,
-        "lockedText": price.unwrap_or(0.0) > 0.0,
+        "lockedText": false,
         "mediaFiles": media_ids,
-        "price": price.unwrap_or(0.0),
     });
-    if price.unwrap_or(0.0) <= 0.0 {
-        if let Some(object) = body.as_object_mut() {
-            object.remove("price");
-        }
+    if let Some(amount) = clean_price {
+        body["price"] = json!(amount);
     }
     let raw = request_raw(app, model_id, "POST", &path, Some(body)).await?;
     serde_json::from_str(&raw).map_err(|err| err.to_string())

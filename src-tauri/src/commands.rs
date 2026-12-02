@@ -1,8 +1,9 @@
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::notifications::{AppNotification, NotificationBus};
+use crate::of_api;
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
-use crate::supabase::{ScriptFolder, ScriptItem, ScriptsBundle, SupabaseStore};
+use crate::supabase::{ScriptFolder, ScriptItem, ScriptMediaItem, ScriptsBundle, SupabaseStore};
 use crate::vault::{
     self, VaultDownloadFile, VaultDownloadReport, VaultPage, ViewerDownloadRequest,
     ViewerDownloadResult,
@@ -324,9 +325,19 @@ pub async fn create_script_item(
     folder_id: String,
     title: String,
     body: String,
+    model_id: Option<String>,
+    price: Option<f64>,
+    media_items: Option<Vec<ScriptMediaItem>>,
 ) -> Result<ScriptItem, String> {
     let created = store
-        .create_script_item(&folder_id, &title, &body)
+        .create_script_item(
+            &folder_id,
+            &title,
+            &body,
+            model_id.as_deref(),
+            price,
+            media_items.unwrap_or_default(),
+        )
         .await
         .map_err(|err| err.to_string())?;
     let _ = app.emit("scripts-changed", ());
@@ -342,14 +353,73 @@ pub async fn update_script_item(
     folder_id: String,
     title: String,
     body: String,
+    model_id: Option<String>,
+    price: Option<f64>,
+    media_items: Option<Vec<ScriptMediaItem>>,
 ) -> Result<ScriptItem, String> {
     let updated = store
-        .update_script_item(&id, &folder_id, &title, &body)
+        .update_script_item(
+            &id,
+            &folder_id,
+            &title,
+            &body,
+            model_id.as_deref(),
+            price,
+            media_items.unwrap_or_default(),
+        )
         .await
         .map_err(|err| err.to_string())?;
     let _ = app.emit("scripts-changed", ());
     sessions::refresh_scripts_overlays(&app);
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn send_script_message(
+    app: AppHandle,
+    store: State<'_, SupabaseStore>,
+    model_id: String,
+    fan_platform_id: String,
+    script_id: Option<String>,
+    text: String,
+    price: Option<f64>,
+    media_ids: Vec<String>,
+) -> Result<(), String> {
+    if let Some(sid) = script_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(script)) = store.get_script_item(sid).await {
+            if let Some(script_model) = script.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if script_model != model_id.trim() {
+                    return Err("Este script pertenece a otra modelo y no puede enviarse en este chat".to_owned());
+                }
+            }
+        }
+    }
+    let mut parsed_ids = Vec::with_capacity(media_ids.len());
+    for raw in media_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = trimmed
+            .parse::<u64>()
+            .map_err(|_| format!("ID de media inválido: {trimmed}"))?;
+        if !parsed_ids.contains(&id) {
+            parsed_ids.push(id);
+        }
+    }
+    of_api::send_chat_message(
+        &app,
+        &model_id,
+        &fan_platform_id,
+        &text,
+        price,
+        parsed_ids,
+    )
+    .await?;
+    if let Some(sid) = script_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = store.mark_script_sent(sid, &model_id, &fan_platform_id).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]

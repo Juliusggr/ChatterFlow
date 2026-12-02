@@ -62,6 +62,7 @@ pub fn run() {
             commands::update_script_item,
             commands::delete_script_item,
             commands::mark_script_sent,
+            commands::send_script_message,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CreatorFloww");

@@ -11,6 +11,7 @@
     "allow-ingest-of-response",
     "allow-fan-selected",
     "allow-download-vault-media",
+    "allow-list-vault-media",
     "allow-can-download-media",
     "allow-download-viewer-media",
     "allow-of-api-bridge-reply",
@@ -21,6 +22,7 @@
     "allow-create-script-item",
     "allow-update-script-item",
     "allow-delete-script-item",
-    "allow-mark-script-sent"
+    "allow-mark-script-sent",
+    "allow-send-script-message"
   ]
 }

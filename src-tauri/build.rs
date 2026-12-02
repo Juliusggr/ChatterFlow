@@ -36,6 +36,7 @@ fn main() {
                 "update_script_item",
                 "delete_script_item",
                 "mark_script_sent",
+                "send_script_message",
             ]),
         ),
     )
