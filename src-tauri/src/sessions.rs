@@ -3069,16 +3069,29 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   function rememberVault(url, body) {{
     try {{
       const path = new URL(url, location.href).pathname;
-      if (path.indexOf("/api2/v2/vault/") !== 0) return;
+      const isVault = path.indexOf("/api2/v2/vault/") === 0;
+      const isMessages = path.indexOf("/api2/v2/chats/") === 0 && path.indexOf("/messages") !== -1;
+      const isPosts = /\/api2\/v2\/(users\/\d+\/)?posts\b/.test(path);
+      if (!isVault && !isMessages && !isPosts) return;
       const data = JSON.parse(body);
-      const list = Array.isArray(data) ? data : ((data && (data.list || data.media)) || []);
-      if (!Array.isArray(list)) return;
-      list.forEach((item) => {{
+      const indexMedia = (item) => {{
         if (!item || item.id == null) return;
-        const kind = String(item.type || "");
-        if (kind !== "photo" && kind !== "video" && kind !== "gif") return;
-        vaultItems[String(item.id)] = item;
-      }});
+        const kind = String(item.type || "").toLowerCase();
+        if (kind === "photo" || kind === "video" || kind === "gif") {{
+          vaultItems[String(item.id)] = item;
+        }}
+      }};
+      const list = Array.isArray(data) ? data : ((data && (data.list || data.media)) || []);
+      if (Array.isArray(list)) {{
+        list.forEach((entry) => {{
+          if (!entry) return;
+          indexMedia(entry);
+          if (Array.isArray(entry.media)) entry.media.forEach(indexMedia);
+        }});
+      }}
+      if (data && Array.isArray(data.media)) {{
+        data.media.forEach(indexMedia);
+      }}
     }} catch (error) {{}}
   }}
   function vaultNotice(text) {{
@@ -4353,7 +4366,11 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
 }})();
 "##
     );
-    format!("{base}\n{}", include_str!("chat_scripts_overlay.js"))
+    format!(
+        "{base}\n{}\n{}",
+        include_str!("chat_scripts_overlay.js"),
+        include_str!("media_download_overlay.js")
+    )
 }
 
 fn spawn_reader(app: AppHandle, webview_label: String, model_id: String) {
@@ -4618,6 +4635,9 @@ mod tests {
         assert!(script.contains("findSignedClient"));
         assert!(!script.contains("__CF_FETCH_ATTEMPTED"));
         assert!(!script.contains("earnings/chart?startDate"));
+        assert!(script.contains("cf-media-dl-wrap"));
+        assert!(script.contains("download_viewer_media"));
+        assert!(script.contains("720p"));
     }
 
     #[test]

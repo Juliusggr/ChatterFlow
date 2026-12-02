@@ -3,7 +3,10 @@ use tauri::{AppHandle, Emitter, State, WebviewWindow};
 use crate::notifications::{AppNotification, NotificationBus};
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
 use crate::supabase::{ScriptFolder, ScriptItem, ScriptsBundle, SupabaseStore};
-use crate::vault::{self, VaultDownloadFile, VaultDownloadReport, VaultPage};
+use crate::vault::{
+    self, VaultDownloadFile, VaultDownloadReport, VaultPage, ViewerDownloadRequest,
+    ViewerDownloadResult,
+};
 
 #[tauri::command]
 pub fn set_supabase_session(
@@ -210,6 +213,19 @@ pub async fn download_vault_media(
     files: Vec<VaultDownloadFile>,
 ) -> Result<VaultDownloadReport, String> {
     vault::download_vault_media(&app, &store, &model_id, files).await
+}
+
+#[tauri::command]
+pub fn can_download_media(store: State<'_, SupabaseStore>) -> bool {
+    store.is_manager_session()
+}
+
+#[tauri::command]
+pub async fn download_viewer_media(
+    store: State<'_, SupabaseStore>,
+    file: ViewerDownloadRequest,
+) -> Result<ViewerDownloadResult, String> {
+    vault::download_viewer_media(&store, file).await
 }
 
 #[tauri::command]

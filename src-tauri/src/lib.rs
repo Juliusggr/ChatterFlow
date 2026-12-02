@@ -51,6 +51,8 @@ pub fn run() {
             of_api::of_api_bridge_reply,
             commands::list_vault_media,
             commands::download_vault_media,
+            commands::can_download_media,
+            commands::download_viewer_media,
             commands::prepare_for_update,
             commands::list_scripts_bundle,
             commands::create_script_folder,

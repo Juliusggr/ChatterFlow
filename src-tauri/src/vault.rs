@@ -46,6 +46,23 @@ pub struct VaultDownloadReport {
     pub failed: Vec<String>,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDownloadRequest {
+    pub id: String,
+    pub kind: String,
+    pub url: String,
+    pub quality_label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDownloadResult {
+    pub path: String,
+    pub file_name: String,
+    pub bytes: u64,
+}
+
 pub async fn list_vault_media(
     app: &AppHandle,
     model_id: &str,
@@ -71,6 +88,7 @@ pub async fn download_vault_media(
     model_id: &str,
     files: Vec<VaultDownloadFile>,
 ) -> Result<VaultDownloadReport, String> {
+    ensure_download_allowed(store)?;
     if files.is_empty() {
         return Err("no hay archivos para descargar".to_owned());
     }
@@ -129,6 +147,61 @@ pub async fn download_vault_media(
         directory: directory.display().to_string(),
         saved,
         failed,
+    })
+}
+
+pub fn ensure_download_allowed(store: &SupabaseStore) -> Result<(), String> {
+    if store.is_manager_session() {
+        Ok(())
+    } else {
+        Err("Solo administradores y dueños pueden descargar media".to_owned())
+    }
+}
+
+pub async fn download_viewer_media(
+    store: &SupabaseStore,
+    file: ViewerDownloadRequest,
+) -> Result<ViewerDownloadResult, String> {
+    ensure_download_allowed(store)?;
+    if !downloadable(&file.url) {
+        return Err(
+            "Este archivo está protegido por DRM o no tiene descarga directa disponible".to_owned(),
+        );
+    }
+    let default_name = viewer_file_name(
+        &file.id,
+        &file.kind,
+        &file.url,
+        file.quality_label.as_deref(),
+    );
+    let ext = extension(&file.url, &file.kind).to_owned();
+    let target_path = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Guardar media")
+            .set_file_name(&default_name)
+            .add_filter("Media", &[ext.as_str()])
+            .save_file()
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .ok_or_else(|| "descarga cancelada".to_owned())?;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|err| err.to_string())?;
+
+    let bytes = save_file_to_path(&client, &target_path, &file.url).await?;
+    let saved_name = target_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("archivo")
+        .to_owned();
+    Ok(ViewerDownloadResult {
+        path: target_path.display().to_string(),
+        file_name: saved_name,
+        bytes,
     })
 }
 
@@ -326,6 +399,35 @@ fn file_name(id: &str, kind: &str, url: &str) -> String {
     format!("{kind}-{id}.{}", extension(url, kind))
 }
 
+fn viewer_file_name(id: &str, kind: &str, url: &str, quality_label: Option<&str>) -> String {
+    let clean_id: String = id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(40)
+        .collect();
+    let clean_id = if clean_id.is_empty() {
+        "archivo".to_owned()
+    } else {
+        clean_id
+    };
+    let kind_prefix = if kind == "video" { "video" } else { "foto" };
+    let ext = extension(url, kind_prefix);
+    let clean_quality = quality_label
+        .map(|label| {
+            label
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .take(16)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    if kind_prefix == "video" && !clean_quality.is_empty() {
+        format!("{kind_prefix}-{clean_id}-{clean_quality}.{ext}")
+    } else {
+        format!("{kind_prefix}-{clean_id}.{ext}")
+    }
+}
+
 fn extension(url: &str, kind: &str) -> &'static str {
     let path = tauri::Url::parse(url).map(|parsed| parsed.path().to_owned()).unwrap_or_default();
     let lower = path.to_ascii_lowercase();
@@ -342,6 +444,12 @@ fn extension(url: &str, kind: &str) -> &'static str {
 }
 
 async fn save_file(client: &reqwest::Client, directory: &Path, name: &str, url: &str) -> Result<(), String> {
+    let path = unique_path(directory, name);
+    save_file_to_path(client, &path, url).await?;
+    Ok(())
+}
+
+async fn save_file_to_path(client: &reqwest::Client, path: &Path, url: &str) -> Result<u64, String> {
     if !downloadable(url) {
         return Err("OnlyFans no entregó un archivo directo en la calidad original".to_owned());
     }
@@ -351,6 +459,7 @@ async fn save_file(client: &reqwest::Client, directory: &Path, name: &str, url: 
             "user-agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         )
+        .header("referer", "https://onlyfans.com/")
         .send()
         .await
         .map_err(|err| err.to_string())?;
@@ -364,16 +473,17 @@ async fn save_file(client: &reqwest::Client, directory: &Path, name: &str, url: 
         .unwrap_or("")
         .to_ascii_lowercase();
     if content_type.starts_with("text/") || content_type.contains("mpegurl") || content_type.contains("dash+xml") {
-        return Err("OnlyFans no entregó el archivo original".to_owned());
+        return Err("Este archivo está protegido por DRM o no es descargable directamente".to_owned());
     }
-    let path = unique_path(directory, name);
-    let mut file = tokio::fs::File::create(&path).await.map_err(|err| err.to_string())?;
+    let mut file = tokio::fs::File::create(path).await.map_err(|err| err.to_string())?;
     let mut response = response;
+    let mut total_bytes = 0_u64;
     while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        total_bytes += chunk.len() as u64;
         file.write_all(&chunk).await.map_err(|err| err.to_string())?;
     }
     file.flush().await.map_err(|err| err.to_string())?;
-    Ok(())
+    Ok(total_bytes)
 }
 
 fn unique_path(directory: &Path, name: &str) -> PathBuf {
@@ -473,5 +583,88 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert!(!page.has_more);
         assert_eq!(page.next_offset, 24);
+    }
+
+    #[test]
+    fn viewer_file_name_includes_quality_for_videos_only() {
+        assert_eq!(
+            viewer_file_name("12345", "photo", "https://cdn2.onlyfans.com/img.jpeg?Policy=1", Some("max")),
+            "foto-12345.jpg"
+        );
+        assert_eq!(
+            viewer_file_name("98765", "video", "https://cdn3.onlyfans.com/clip.mp4?Policy=1", Some("720p")),
+            "video-98765-720p.mp4"
+        );
+        assert_eq!(
+            viewer_file_name("98765", "video", "https://cdn3.onlyfans.com/clip.mp4", Some("max")),
+            "video-98765-max.mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_viewer_media_rejects_drm_manifests() {
+        let store = SupabaseStore::new();
+        store.set_session(
+            Some("token".to_owned()),
+            Some("user-1".to_owned()),
+            Some("admin".to_owned()),
+        );
+        let result = download_viewer_media(
+            &store,
+            ViewerDownloadRequest {
+                id: "123".to_owned(),
+                kind: "video".to_owned(),
+                url: "https://cdn3.onlyfans.com/protected/manifest.mpd".to_owned(),
+                quality_label: Some("720p".to_owned()),
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("DRM"));
+    }
+
+    #[tokio::test]
+    async fn download_viewer_media_allows_only_admin_and_owner() {
+        let store = SupabaseStore::new();
+        assert!(ensure_download_allowed(&store).is_err());
+
+        store.set_session(
+            Some("token".to_owned()),
+            Some("user-chatter".to_owned()),
+            Some("chatter".to_owned()),
+        );
+        let chatter_result = download_viewer_media(
+            &store,
+            ViewerDownloadRequest {
+                id: "123".to_owned(),
+                kind: "photo".to_owned(),
+                url: "https://cdn2.onlyfans.com/photo.jpg".to_owned(),
+                quality_label: Some("max".to_owned()),
+            },
+        )
+        .await;
+        assert!(chatter_result.is_err());
+        assert!(chatter_result.unwrap_err().contains("administradores"));
+
+        store.set_session(
+            Some("token".to_owned()),
+            Some("user-dropper".to_owned()),
+            Some("dropper".to_owned()),
+        );
+        assert!(ensure_download_allowed(&store).is_err());
+
+        store.set_session(
+            Some("token".to_owned()),
+            Some("user-admin".to_owned()),
+            Some("admin".to_owned()),
+        );
+        assert!(ensure_download_allowed(&store).is_ok());
+
+        store.set_session(
+            Some("token".to_owned()),
+            Some("user-owner".to_owned()),
+            Some("owner".to_owned()),
+        );
+        assert!(ensure_download_allowed(&store).is_ok());
     }
 }
