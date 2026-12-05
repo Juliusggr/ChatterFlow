@@ -543,8 +543,14 @@ export async function autoCheckoutExpiredShifts(): Promise<number> {
       }
     }
 
-    const windowEnd = scheduledShiftEndForClockIn(activeShift.clock_in as string, days, DEFAULT_TIME_ZONE);
-    if (windowEnd && Date.now() >= windowEnd.getTime()) {
+    // Mirrors private.shift_auto_end: no matching slot -> 8h, never more than 14h.
+    const clockInMs = new Date(activeShift.clock_in as string).getTime();
+    const matchedEnd = scheduledShiftEndForClockIn(activeShift.clock_in as string, days, DEFAULT_TIME_ZONE);
+    const endMs = Math.min(
+      matchedEnd ? matchedEnd.getTime() : clockInMs + 8 * 3_600_000,
+      clockInMs + 14 * 3_600_000,
+    );
+    if (Number.isFinite(endMs) && Date.now() >= endMs) {
       await clockOut();
       return 1;
     }

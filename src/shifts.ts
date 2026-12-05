@@ -9,7 +9,7 @@ export type ShiftPreset = {
 };
 
 export const DROPPER_SHIFTS: ShiftPreset[] = [
-  { start: "09:00", end: "17:00", label: "9:00 a. m. – 5:00 p. m.", group: "Droppers" },
+  { start: "09:00", end: "18:00", label: "9:00 a. m. – 6:00 p. m.", group: "Droppers" },
   { start: "18:00", end: "02:00", label: "6:00 p. m. – 2:00 a. m.", group: "Droppers" },
 ];
 
@@ -30,9 +30,15 @@ export function shiftsForRole(role: string): ShiftPreset[] | null {
   return null;
 }
 
+const LEGACY_SHIFT_LABELS: Record<string, string> = {
+  "09:00-17:00": "9:00 a. m. – 5:00 p. m.",
+};
+
 export function shiftLabel(start: string, end: string): string | null {
-  const match = PRESETS.find((shift) => shift.start === start.slice(0, 5) && shift.end === end.slice(0, 5));
-  return match?.label ?? null;
+  const s = start.slice(0, 5);
+  const e = end.slice(0, 5);
+  const match = PRESETS.find((shift) => shift.start === s && shift.end === e);
+  return match?.label ?? LEGACY_SHIFT_LABELS[`${s}-${e}`] ?? null;
 }
 
 function parseHhMmMinutes(value: string): number | null {
@@ -110,7 +116,8 @@ export function findChatterModelConflicts(params: {
   }>;
   models: Array<{ id: string; display_name: string; username: string }>;
 }): ChatterModelConflict[] {
-  if (params.role !== "chatter" || !params.isActive) return [];
+  // Same-role exclusivity: chatter vs chatter, dropper vs dropper.
+  if ((params.role !== "chatter" && params.role !== "dropper") || !params.isActive) return [];
 
   const candidateSlots = params.days
     .map((day, index) => ({ day, index }))
@@ -128,7 +135,7 @@ export function findChatterModelConflicts(params: {
   }
 
   const otherActiveChatters = params.employees.filter(
-    (emp) => emp.id !== params.candidateUserId && emp.role === "chatter" && emp.is_active,
+    (emp) => emp.id !== params.candidateUserId && emp.role === params.role && emp.is_active,
   );
 
   const conflicts: ChatterModelConflict[] = [];

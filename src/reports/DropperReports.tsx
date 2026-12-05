@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, Trash2 } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Calendar, ChevronDown, Search, Trash2, X } from "lucide-react";
+import { Fragment, useEffect, useId, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { subscribeDropperTables } from "../agency";
 import { errorMessage } from "../api";
@@ -22,8 +22,10 @@ import {
   TRACK,
 } from "./chrome";
 import {
+  currentOperationalDateKey,
   deleteDropperShiftGroup,
   loadDropperReport,
+  loadDropperShiftsForDate,
   type DropperModelBreakdown,
   type DropperReport,
   type DropperShiftGroup,
@@ -106,6 +108,7 @@ export function DropperReports({
     <DropperReportView
       report={report}
       timeZone={timeZone}
+      refreshToken={refresh}
       canDeleteShifts={canDeleteShifts}
       onShiftDeleted={() => setRefresh((current) => current + 1)}
     />
@@ -115,19 +118,83 @@ export function DropperReports({
 function DropperReportView({
   report,
   timeZone,
+  refreshToken = 0,
   canDeleteShifts,
   onShiftDeleted,
 }: {
   report: DropperReport;
   timeZone: string;
+  refreshToken?: number;
   canDeleteShifts: boolean;
   onShiftDeleted: () => void;
 }) {
+  const searchInputId = useId();
+  const dateInputId = useId();
   const [expandedDroppers, setExpandedDroppers] = useState<Set<string>>(() => new Set());
   const [expandedShifts, setExpandedShifts] = useState<Set<string>>(() => new Set());
   const [pendingDeleteShiftId, setPendingDeleteShiftId] = useState<string | null>(null);
   const [deletingShiftId, setDeletingShiftId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [shiftQuery, setShiftQuery] = useState("");
+  const [selectedDate, setSelectedDate] = useState("");
+  const [dateShifts, setDateShifts] = useState<DropperShiftGroup[] | null>(null);
+  const [dateLoading, setDateLoading] = useState(false);
+  const [dateError, setDateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedDate) {
+      setDateShifts(null);
+      setDateError(null);
+      setDateLoading(false);
+      return;
+    }
+    let alive = true;
+    setDateLoading(true);
+    setDateError(null);
+    loadDropperShiftsForDate(selectedDate, timeZone)
+      .then((groups) => {
+        if (!alive) return;
+        setDateShifts(groups);
+      })
+      .catch((caught) => {
+        if (!alive) return;
+        setDateShifts([]);
+        setDateError(errorMessage(caught));
+      })
+      .finally(() => {
+        if (alive) setDateLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedDate, timeZone, refreshToken]);
+
+  const maxOperationalDate = useMemo(() => currentOperationalDateKey(timeZone), [timeZone]);
+  const normalizedQuery = useMemo(() => normalizeSearchText(shiftQuery), [shiftQuery]);
+  const baseShiftGroups = selectedDate ? (dateShifts ?? []) : report.shiftGroups;
+  const filteredShiftGroups = useMemo(() => {
+    if (!normalizedQuery) return baseShiftGroups;
+    return baseShiftGroups.filter((group) => {
+      if (normalizeSearchText(group.dropperName).includes(normalizedQuery)) return true;
+      if (normalizeSearchText(group.scheduleLabel).includes(normalizedQuery)) return true;
+      return group.models.some((model) => normalizeSearchText(model.accountName).includes(normalizedQuery));
+    });
+  }, [baseShiftGroups, normalizedQuery]);
+
+  const filteredShiftSummary = useMemo(() => {
+    let posts = 0;
+    let subs = 0;
+    for (const group of filteredShiftGroups) {
+      posts += group.publicationsCount;
+      subs += group.subscriptionsCount;
+    }
+    return {
+      shifts: filteredShiftGroups.length,
+      posts,
+      subs,
+    };
+  }, [filteredShiftGroups]);
+  const hasActiveFilter = Boolean(selectedDate || normalizedQuery);
 
   async function handleDeleteShift(group: DropperShiftGroup) {
     setDeletingShiftId(group.id);
@@ -305,21 +372,120 @@ function DropperReportView({
 
       <Hairline />
       <section>
-        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-[15px] font-medium" style={{ color: INK }}>
             Registro de turnos
           </h2>
           <span className="text-xs" style={{ color: MUTED }}>
-            Historial guardado por cada turno
+            Historial guardado por cada turno · Jornada operativa hasta las 5:00 a. m.
           </span>
         </div>
-        {deleteError ? (
+
+        <search
+          aria-label="Buscar turnos de droppers"
+          className="mb-4 flex flex-wrap items-end gap-3 rounded-xl p-3"
+          style={{ background: CARD, border: `1px solid ${LINE}` }}
+        >
+          <div className="flex min-w-[210px] flex-1 flex-col gap-1">
+            <label htmlFor={searchInputId} className="text-[11px] font-medium" style={{ color: MUTED }}>
+              Buscar dropper o modelo
+            </label>
+            <div className="relative flex items-center">
+              <Search
+                className="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
+                style={{ color: MUTED }}
+                aria-hidden="true"
+              />
+              <input
+                id={searchInputId}
+                name="dropper_shift_q"
+                type="search"
+                value={shiftQuery}
+                placeholder="Ej. amdres, emilyy, Choco Baby…"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                className="w-full rounded-lg py-1.5 pl-8 pr-3 text-[13px]"
+                style={{
+                  background: "var(--report-control)",
+                  border: `1px solid ${LINE}`,
+                  color: INK,
+                }}
+                onChange={(event) => setShiftQuery(event.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor={dateInputId} className="text-[11px] font-medium" style={{ color: MUTED }}>
+              Elegir día (jornada 5 a. m. – 5 a. m.)
+            </label>
+            <div className="relative flex items-center">
+              <Calendar
+                className="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
+                style={{ color: MUTED }}
+                aria-hidden="true"
+              />
+              <input
+                id={dateInputId}
+                name="dropper_shift_day"
+                type="date"
+                min="2026-11-26"
+                max={maxOperationalDate}
+                value={selectedDate}
+                className="rounded-lg py-1.5 pl-8 pr-2.5 text-[13px] tabular-nums"
+                style={{
+                  background: "var(--report-control)",
+                  border: `1px solid ${LINE}`,
+                  color: INK,
+                }}
+                onChange={(event) => setSelectedDate(event.target.value)}
+              />
+            </div>
+          </div>
+
+          {hasActiveFilter ? (
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+              style={{
+                background: "var(--report-control)",
+                border: `1px solid ${LINE}`,
+                color: INK,
+              }}
+              onClick={() => {
+                setShiftQuery("");
+                setSelectedDate("");
+              }}
+            >
+              <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Limpiar</span>
+            </button>
+          ) : null}
+
+          {hasActiveFilter && !dateLoading ? (
+            <p role="status" className="w-full text-xs tabular-nums" style={{ color: MUTED }}>
+              {selectedDate ? `${formatShiftDayLabel(selectedDate)} · ` : ""}
+              {formatPlural(filteredShiftSummary.shifts, "turno", "turnos")} ·{" "}
+              {formatPlural(filteredShiftSummary.posts, "publicación", "publicaciones")} ·{" "}
+              {formatPlural(filteredShiftSummary.subs, "suscripción", "suscripciones")}
+            </p>
+          ) : null}
+        </search>
+
+        {deleteError || dateError ? (
           <p role="alert" className="mb-3 text-xs font-medium" style={{ color: "var(--danger, #dc2626)" }}>
-            {deleteError}
+            {deleteError ?? dateError}
           </p>
         ) : null}
-        {report.shiftGroups.length === 0 ? (
-          <EmptyNote>No hay turnos registrados en este rango.</EmptyNote>
+        {dateLoading ? (
+          <EmptyNote>Cargando turnos del día seleccionado…</EmptyNote>
+        ) : filteredShiftGroups.length === 0 ? (
+          <EmptyNote>
+            {hasActiveFilter
+              ? "No se encontraron turnos de droppers para ese filtro."
+              : "No hay turnos registrados en este rango."}
+          </EmptyNote>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] table-fixed border-collapse text-left">
@@ -337,7 +503,7 @@ function DropperReportView({
                 </tr>
               </thead>
               <tbody>
-                {report.shiftGroups.map((group) => (
+                {filteredShiftGroups.map((group) => (
                   <ShiftGroupRow
                     key={group.id}
                     group={group}
@@ -680,4 +846,24 @@ function formatZonedTime(iso: string, timeZone: string): string {
     hour: "2-digit",
     minute: "2-digit",
   }).format(date);
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function formatShiftDayLabel(dateKey: string): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  if (!year || !month || !day) return dateKey;
+  const startLabel = new Intl.DateTimeFormat("es", { day: "numeric", month: "short", year: "numeric" }).format(
+    new Date(year, month - 1, day),
+  );
+  const nextLabel = new Intl.DateTimeFormat("es", { day: "numeric", month: "short" }).format(
+    new Date(year, month - 1, day + 1),
+  );
+  return `Jornada ${startLabel} (5:00 a. m. – ${nextLabel} 5:00 a. m.)`;
 }

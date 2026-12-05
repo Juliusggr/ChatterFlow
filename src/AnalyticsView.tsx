@@ -61,7 +61,8 @@ export function AnalyticsView({ canDeleteShifts = false }: { canDeleteShifts?: b
               ))}
             </select>
             <select
-              aria-label="Date range"
+              aria-label="Rango de jornada (5:00 a. m. – 5:00 a. m.)"
+              title="Filtra por jornada operativa de turnos (5:00 a. m. hasta las 5:00 a. m. del día siguiente)"
               className="rounded-lg px-2.5 py-1.5 text-[13px]"
               style={{ background: "var(--report-card)", border: "1px solid var(--report-line)", color: "var(--report-ink)" }}
               value={range}

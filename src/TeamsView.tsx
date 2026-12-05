@@ -255,7 +255,7 @@ export function TeamsView({
   const saving = busy === "save" || (editingId != null && busy === `save:${editingId}`);
   const assignable = draft.role === "chatter" || draft.role === "dropper";
   const conflictByModelId = new Map<string, ChatterModelConflict>(
-    draft.role === "chatter" && (editingId == null || draft.isActive)
+    (draft.role === "chatter" || draft.role === "dropper") && (editingId == null || draft.isActive)
       ? findChatterModelConflicts({
           candidateUserId: editingId,
           role: draft.role,

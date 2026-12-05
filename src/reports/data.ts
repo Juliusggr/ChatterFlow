@@ -136,6 +136,50 @@ type Bucket = { key: string; label: string };
 const REPORT_CACHE_TTL_MS = 8_000;
 
 /**
+ * Operational shift-day boundary:
+ * Every shift day runs from 05:00 a. m. of day D until 05:00 a. m. of day D + 1,
+ * keeping AM shifts, afternoon shifts, and overnight shifts (through 5:00 a. m. madrugada)
+ * unified in the same report day.
+ */
+export const SHIFT_DAY_CUTOFF_HOUR = 5;
+
+export function operationalDayParts(date: Date, timeZone: string): ZonedParts {
+  const local = zonedParts(date, timeZone);
+  if (local.hour < SHIFT_DAY_CUTOFF_HOUR) {
+    const prev = zonedParts(addZonedDays(local, -1, timeZone), timeZone);
+    return { year: prev.year, month: prev.month, day: prev.day, hour: 0, minute: 0, second: 0 };
+  }
+  return { year: local.year, month: local.month, day: local.day, hour: 0, minute: 0, second: 0 };
+}
+
+export function currentOperationalDateKey(timeZone: string, now = new Date()): string {
+  return dayKeyFromParts(operationalDayParts(now, timeZone));
+}
+
+function shiftDayStart(parts: { year: number; month: number; day: number }, timeZone: string): Date {
+  return zonedDate(parts.year, parts.month, parts.day, SHIFT_DAY_CUTOFF_HOUR, 0, 0, timeZone);
+}
+
+function addShiftDays(parts: ZonedParts, days: number, timeZone: string): Date {
+  const target = zonedParts(addZonedDays(parts, days, timeZone), timeZone);
+  return shiftDayStart(target, timeZone);
+}
+
+export function shiftDayWindowForDate(dateKey: string, timeZone: string): { from: string; to: string } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const parts: ZonedParts = { year, month, day, hour: 0, minute: 0, second: 0 };
+  const from = shiftDayStart(parts, timeZone);
+  const to = addShiftDays(parts, 1, timeZone);
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return null;
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+
+/**
  * Hard launch cutoffs:
  * - Droppers: nothing on or before 2026-11-25 (only >= 2026-11-26 00:00:00 in the report timezone).
  * - Chatters: nothing on or before 2026-11-26 (only >= 2026-11-27 00:00:00 in the report timezone).
@@ -244,6 +288,58 @@ export async function deleteChatterShift(group: ChatterShiftGroup): Promise<void
   employeeCache = null;
 }
 
+export async function loadEmployeeShiftsForDate(
+  dateKey: string,
+  basis: EarningsBasis,
+  timeZone: string,
+): Promise<ChatterShiftGroup[]> {
+  const customWindow = shiftDayWindowForDate(dateKey, timeZone);
+  if (!customWindow) return [];
+  const profile = await loadMyProfile();
+  if (!profile) throw new Error("No hay una sesión activa");
+  const manager = isManager(profile.role);
+  const seesAllChatters = manager || profile.role === "chatter";
+  const chatters = seesAllChatters ? await listActiveChatters() : [];
+  const chatterIds = chatters.map((chatter) => chatter.id);
+  const shiftLogUserId = manager ? null : profile.id;
+
+  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] =
+    await Promise.all([
+      listChatterSales(customWindow, timeZone, seesAllChatters ? null : profile.id),
+      listScheduleSlots(chatterIds),
+      listAssignedAccounts(chatterIds),
+      listChatterShifts(chatterIds, customWindow, timeZone),
+      chatterIds.length > 0 ? listModelSaleTransactions(customWindow, timeZone) : Promise.resolve([]),
+      listAccessibleModelNames(),
+    ]);
+
+  const sales = mergeAttributedModelSales({
+    chatters,
+    recordedSales,
+    modelSaleTx,
+    slotsByChatter,
+    accountsByChatter,
+    modelNamesById,
+    shifts: chatterShifts,
+    timeZone,
+  });
+
+  return buildEmployeeReport({
+    range: "today",
+    customWindow,
+    basis,
+    timeZone,
+    chatters,
+    sales,
+    slotsByChatter,
+    accountsByChatter,
+    modelNamesById,
+    shifts: chatterShifts,
+    shiftLogUserId,
+    visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
+  }).shiftGroups;
+}
+
 /**
  * Chatter ranking for an arbitrary window (used by the Dashboard "Empleados" card).
  * Merges recorded public.sales with real model_transactions attributed through
@@ -293,6 +389,7 @@ export async function loadChatterRankings(
 
 export function buildEmployeeReport(input: {
   range: ReportRangeId;
+  customWindow?: { from: string | null; to: string };
   basis: EarningsBasis;
   timeZone: string;
   chatters: { id: string; name: string }[];
@@ -310,9 +407,29 @@ export function buildEmployeeReport(input: {
   const slotsByChatter = input.slotsByChatter ?? new Map<string, ScheduleSlot[]>();
   const accountsByChatter = input.accountsByChatter ?? new Map<string, AssignedAccount[]>();
   const minChatterMs = chatterMinDate(input.timeZone).getTime();
-  const { from, to } = queryWindow(input.range, input.timeZone, now);
+  const { from, to } = input.customWindow ?? queryWindow(input.range, input.timeZone, now);
   const rangeStartMs = Math.max(from ? new Date(from).getTime() : minChatterMs, minChatterMs);
   const rangeEndMs = new Date(to).getTime();
+
+  // Real check-in shifts belonging to this operational shift-day window.
+  const shiftsInRange = (input.shifts ?? [])
+    .map((shift) => {
+      const startMs = new Date(shift.clockIn).getTime();
+      const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
+      return { shift, startMs, endMs: Number.isFinite(endRaw) ? endRaw : nowMs };
+    })
+    .filter(
+      ({ startMs }) =>
+        Number.isFinite(startMs) &&
+        startMs >= minChatterMs &&
+        startMs >= rangeStartMs &&
+        startMs < rangeEndMs,
+    );
+
+  const firstCheckInMs = shiftsInRange.reduce<number | null>(
+    (earliest, item) => (earliest === null || item.startMs < earliest ? item.startMs : earliest),
+    null,
+  );
 
   const salesByChatter = input.sales.filter((sale) => {
     if (sale.role !== "chatter") return false;
@@ -331,7 +448,7 @@ export function buildEmployeeReport(input: {
   const keys = salesByChatter
     .map((sale) => bucketKeyFor(granularity, sale.at, input.timeZone))
     .filter((key): key is string => Boolean(key));
-  const buckets = collectBuckets(input.range, keys, input.timeZone, granularity, now);
+  const buckets = collectBuckets(input.range, keys, input.timeZone, granularity, now, firstCheckInMs);
 
   const modelNames = new Map<string, string>(input.modelNamesById ?? []);
   for (const accounts of accountsByChatter.values()) {
@@ -368,21 +485,13 @@ export function buildEmployeeReport(input: {
   };
   for (const chatter of input.chatters) ensure(chatter.id, chatter.name);
 
-  // Real check-in shifts that overlap the range.
-  const shiftsInRange = (input.shifts ?? [])
-    .map((shift) => {
-      const startMs = new Date(shift.clockIn).getTime();
-      const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
-      return { shift, startMs, endMs: Number.isFinite(endRaw) ? endRaw : nowMs };
-    })
-    .filter(({ startMs, endMs }) => Number.isFinite(startMs) && startMs >= minChatterMs && endMs > rangeStartMs && startMs < rangeEndMs);
-
   type ShiftAgg = {
     shift: DropperShiftRow;
     startMs: number;
     endMs: number;
     windowStart: number | null;
     windowEnd: number | null;
+    saleWindowEnd: number | null;
     scheduleLabel: string;
     sales: number;
     count: number;
@@ -396,6 +505,7 @@ export function buildEmployeeReport(input: {
       endMs,
       windowStart: win?.start ?? null,
       windowEnd: win?.end ?? null,
+      saleWindowEnd: win?.saleEnd ?? win?.end ?? null,
       scheduleLabel: win?.label ?? summarizeSlots(slotsByChatter.get(shift.userId) ?? []),
       sales: 0,
       count: 0,
@@ -433,7 +543,11 @@ export function buildEmployeeReport(input: {
     const target =
       userShifts.find((agg) => saleMs >= agg.startMs - 60_000 && saleMs <= agg.endMs + 60_000) ??
       userShifts.find(
-        (agg) => agg.windowStart !== null && agg.windowEnd !== null && saleMs >= agg.windowStart && saleMs < agg.windowEnd,
+        (agg) =>
+          agg.windowStart !== null &&
+          agg.saleWindowEnd !== null &&
+          saleMs >= agg.windowStart &&
+          saleMs < agg.saleWindowEnd,
       );
     if (target) {
       target.sales = roundMoney(target.sales + amount);
@@ -748,7 +862,7 @@ async function listModelEarnings(
       const at = row.created_at as string;
       const date = new Date(at);
       if (Number.isNaN(date.getTime())) continue;
-      const parts = zonedParts(date, timeZone);
+      const parts = operationalDayParts(date, timeZone);
       rawRows.push({
         modelId: row.model_id as string,
         txId: String(row.of_transaction_id ?? ""),
@@ -777,7 +891,7 @@ async function listModelEarnings(
     }
   }
 
-  const nowParts = zonedParts(new Date(), timeZone);
+  const nowParts = operationalDayParts(new Date(), timeZone);
   const todayKey = dayKeyFromParts(nowParts);
   const yesterdayKey = dayKeyFromParts(zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone));
 
@@ -980,6 +1094,44 @@ export async function deleteDropperShiftGroup(group: DropperShiftGroup): Promise
   }
 }
 
+export async function loadDropperShiftsForDate(dateKey: string, timeZone: string): Promise<DropperShiftGroup[]> {
+  const customWindow = shiftDayWindowForDate(dateKey, timeZone);
+  if (!customWindow) return [];
+  const profile = await loadMyProfile();
+  if (!profile) throw new Error("No hay una sesión activa");
+  const manager = isManager(profile.role);
+  const people = manager || profile.role === "dropper" ? await listActiveByRole("dropper") : [];
+  const ids = people.map((person) => person.id);
+  const shiftLogUserId = manager ? null : profile.id;
+  if (ids.length === 0) return [];
+
+  const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
+    listScheduleSlots(ids),
+    listDropperReportAccounts(ids),
+    listDropperShifts(ids, customWindow, timeZone),
+    listDropperActivity(customWindow, timeZone),
+    listRemoteDropperShiftRecords(ids, customWindow, timeZone),
+    listDismissedDropperShifts(ids),
+  ]);
+
+  return buildDropperReport({
+    range: "today",
+    customWindow,
+    timeZone,
+    people,
+    slotsByPerson,
+    accountsByPerson,
+    shifts,
+    storedRecords: storedRemote,
+    dismissedShifts,
+    activity,
+    shiftLogUserId,
+    visibleModelIds: manager
+      ? null
+      : new Set([...accountsByPerson.values()].flatMap((accounts) => accounts.map((account) => account.modelId))),
+  }).shiftGroups;
+}
+
 export async function syncDropperShiftRecords(
   timeZone = localStorage.getItem("cf-report-tz") || DEFAULT_TIME_ZONE,
 ): Promise<void> {
@@ -992,6 +1144,7 @@ export async function syncDropperShiftRecords(
 
 export function buildDropperReport(input: {
   range: ReportRangeId;
+  customWindow?: { from: string | null; to: string };
   timeZone: string;
   people: { id: string; name: string }[];
   slotsByPerson: Map<string, ScheduleSlot[]>;
@@ -1007,7 +1160,7 @@ export function buildDropperReport(input: {
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
   const minDropperMs = dropperMinDate(input.timeZone).getTime();
-  const { from, to } = queryWindow(input.range, input.timeZone, now);
+  const { from, to } = input.customWindow ?? queryWindow(input.range, input.timeZone, now);
   const rawRangeStartMs = from ? new Date(from).getTime() : null;
   const rangeStartMs =
     rawRangeStartMs === null ? minDropperMs : Math.max(rawRangeStartMs, minDropperMs);
@@ -1123,8 +1276,7 @@ export function buildDropperReport(input: {
     if (!Number.isFinite(startMs) || startMs < minDropperMs) continue;
     const rawEndMs = shift.clockOut ? new Date(shift.clockOut).getTime() : null;
     const endMs = rawEndMs && Number.isFinite(rawEndMs) ? rawEndMs : Math.max(nowMs, startMs);
-    if (startMs >= rangeEndMs) continue;
-    if (shift.status !== "active" && endMs < rangeStartMs) continue;
+    if (startMs < rangeStartMs || startMs >= rangeEndMs) continue;
     if (isShiftDismissed(person.id, shift.id)) continue;
     const slots = input.slotsByPerson.get(person.id) ?? [];
     const slotMatch = findShiftScheduleWindow(startMs, endMs, slots, input.timeZone);
@@ -1284,11 +1436,13 @@ export function buildDropperReport(input: {
     if (isShiftDismissed(person.id, stored.shiftId)) {
       continue;
     }
-    const overlapsRange =
-      startMs < rangeEndMs && (stored.status === "active" || endMs >= rangeStartMs);
-    if (!overlapsRange) continue;
+    if (startMs < rangeStartMs || startMs >= rangeEndMs) continue;
 
     const assignedAccounts = input.accountsByPerson.get(person.id) ?? [];
+    const isCurrentlyAssigned = assignedAccounts.some((account) => account.modelId === stored.modelId);
+    if (!isCurrentlyAssigned && stored.publicationsCount <= 0) {
+      continue;
+    }
     const matchedAccount =
       assignedAccounts.find((account) => account.modelId === stored.modelId) ?? {
         modelId: stored.modelId,
@@ -1490,7 +1644,11 @@ export function buildDropperReport(input: {
     }
   }
 
-  const buckets = collectBuckets(input.range, chartFanKeys, input.timeZone, granularity, now);
+  const firstDropperCheckInMs = orderedShifts.reduce<number | null>(
+    (earliest, entry) => (earliest === null || entry.startMs < earliest ? entry.startMs : earliest),
+    null,
+  );
+  const buckets = collectBuckets(input.range, chartFanKeys, input.timeZone, granularity, now, firstDropperCheckInMs);
   const rankedDroppers = [...dropperSummaries.values()]
     .filter((row) => row.fans > 0 || row.posts > 0)
     .sort((a, b) => b.fans - a.fans || b.posts - a.posts || a.name.localeCompare(b.name, "es"));
@@ -1594,10 +1752,18 @@ function droppersForPublication(
 const NIGHT_DROPPER_START_MINUTES = 18 * 60;
 const NIGHT_DROPPER_END_MINUTES = 2 * 60;
 const NIGHT_DROPPER_FAN_END_MINUTES = 4 * 60;
+const NIGHT_CHATTER_SALE_END_MINUTES = 5 * 60;
 
 function fanEndMinutesForSlot(slot: ScheduleSlot): number {
   if (slot.start === NIGHT_DROPPER_START_MINUTES && slot.end === NIGHT_DROPPER_END_MINUTES) {
     return NIGHT_DROPPER_FAN_END_MINUTES;
+  }
+  return slot.end;
+}
+
+function chatterSaleEndMinutesForSlot(slot: ScheduleSlot): number {
+  if (slot.start > slot.end && slot.end > 0 && slot.end < NIGHT_CHATTER_SALE_END_MINUTES) {
+    return NIGHT_CHATTER_SALE_END_MINUTES;
   }
   return slot.end;
 }
@@ -1607,7 +1773,7 @@ function findShiftScheduleWindow(
   endMs: number,
   slots: ScheduleSlot[],
   timeZone: string,
-): { start: number; end: number; fanEnd: number; label: string } | null {
+): { start: number; end: number; fanEnd: number; saleEnd: number; label: string } | null {
   const atStart = shiftWindow(new Date(startMs), slots, timeZone);
   if (atStart) return atStart;
   const earlyGraceMs = 90 * 60_000;
@@ -1627,8 +1793,8 @@ function shiftWindow(
   when: Date,
   slots: ScheduleSlot[],
   timeZone: string,
-  forFans = false,
-): { start: number; end: number; fanEnd: number; label: string } | null {
+  mode: "default" | "dropperFans" | "chatterSales" = "default",
+): { start: number; end: number; fanEnd: number; saleEnd: number; label: string } | null {
   const parts = zonedParts(when, timeZone);
   const day = (new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay() + 6) % 7;
   const minutes = parts.hour * 60 + parts.minute;
@@ -1637,26 +1803,43 @@ function shiftWindow(
     if (slot.start === slot.end) continue;
     const label = formatSlotLabel(slot);
     const fanEndMinutes = fanEndMinutesForSlot(slot);
-    const matchEndMinutes = forFans ? fanEndMinutes : slot.end;
+    const saleEndMinutes = chatterSaleEndMinutesForSlot(slot);
+    const matchEndMinutes =
+      mode === "dropperFans" ? fanEndMinutes : mode === "chatterSales" ? saleEndMinutes : slot.end;
     if (slot.start < slot.end && slot.day === day && minutes >= slot.start && minutes < matchEndMinutes) {
       const start = atMinutes(parts, slot.start, timeZone).getTime();
       const end = atMinutes(parts, slot.end, timeZone).getTime();
       const fanEnd = atMinutes(parts, fanEndMinutes, timeZone).getTime();
-      return { start, end, fanEnd, label };
+      const saleEnd = atMinutes(parts, saleEndMinutes, timeZone).getTime();
+      return { start, end, fanEnd, saleEnd, label };
     }
     if (slot.start > slot.end && slot.day === day && minutes >= slot.start) {
       const start = atMinutes(parts, slot.start, timeZone);
       const nextDay = zonedParts(addZonedDays(parts, 1, timeZone), timeZone);
       const end = atMinutes(nextDay, slot.end, timeZone);
       const fanEnd = atMinutes(nextDay, fanEndMinutes, timeZone);
-      return { start: start.getTime(), end: end.getTime(), fanEnd: fanEnd.getTime(), label };
+      const saleEnd = atMinutes(nextDay, saleEndMinutes, timeZone);
+      return {
+        start: start.getTime(),
+        end: end.getTime(),
+        fanEnd: fanEnd.getTime(),
+        saleEnd: saleEnd.getTime(),
+        label,
+      };
     }
     if (slot.start > slot.end && slot.day === previous && minutes < matchEndMinutes) {
       const prevDay = zonedParts(addZonedDays(parts, -1, timeZone), timeZone);
       const start = atMinutes(prevDay, slot.start, timeZone);
       const end = atMinutes(parts, slot.end, timeZone);
       const fanEnd = atMinutes(parts, fanEndMinutes, timeZone);
-      return { start: start.getTime(), end: end.getTime(), fanEnd: fanEnd.getTime(), label };
+      const saleEnd = atMinutes(parts, saleEndMinutes, timeZone);
+      return {
+        start: start.getTime(),
+        end: end.getTime(),
+        fanEnd: fanEnd.getTime(),
+        saleEnd: saleEnd.getTime(),
+        label,
+      };
     }
   }
   return null;
@@ -1690,9 +1873,9 @@ function minutesOf(value: string): number {
   return hour * 60 + minute;
 }
 
-async function listDropperActivity(range: ReportRangeId, timeZone: string): Promise<ActivityEvent[]> {
+async function listDropperActivity(range: ReportWindow, timeZone: string): Promise<ActivityEvent[]> {
   const minDropper = dropperMinDate(timeZone);
-  const { from, to } = queryWindow(range, timeZone);
+  const { from, to } = resolveWindow(range, timeZone);
   if (new Date(to).getTime() <= minDropper.getTime()) return [];
   const rawBuffered = from ? new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString() : null;
   const bufferedFrom = clampMinIso(rawBuffered, minDropper);
@@ -1741,22 +1924,20 @@ async function listDropperActivity(range: ReportRangeId, timeZone: string): Prom
 
 async function listDropperShifts(
   ids: string[],
-  range: ReportRangeId,
+  range: ReportWindow,
   timeZone: string,
 ): Promise<DropperShiftRow[]> {
   if (ids.length === 0) return [];
   const minDropper = dropperMinDate(timeZone);
-  const minIso = minDropper.toISOString();
-  const { from, to } = queryWindow(range, timeZone);
+  const { from, to } = resolveWindow(range, timeZone);
   if (new Date(to).getTime() <= minDropper.getTime()) return [];
   const effectiveFrom = clampMinIso(from, minDropper);
   const query = supabase
     .from("shifts")
     .select("id,user_id,clock_in,clock_out,status")
     .in("user_id", ids)
-    .gte("clock_in", minIso)
+    .gte("clock_in", effectiveFrom)
     .lt("clock_in", to)
-    .or(`clock_out.gte.${effectiveFrom},status.eq.active,clock_in.gte.${effectiveFrom}`)
     .order("clock_in", { ascending: false });
   const { data, error } = await query;
   if (error) throw error;
@@ -1771,14 +1952,13 @@ async function listDropperShifts(
 
 async function listRemoteDropperShiftRecords(
   ids: string[],
-  range: ReportRangeId,
+  range: ReportWindow,
   timeZone: string,
 ): Promise<DropperShiftRecord[]> {
   if (ids.length === 0) return [];
   try {
     const minDropper = dropperMinDate(timeZone);
-    const minIso = minDropper.toISOString();
-    const { from, to } = queryWindow(range, timeZone);
+    const { from, to } = resolveWindow(range, timeZone);
     if (new Date(to).getTime() <= minDropper.getTime()) return [];
     const effectiveFrom = clampMinIso(from, minDropper);
     const query = supabase
@@ -1787,9 +1967,8 @@ async function listRemoteDropperShiftRecords(
         "id,shift_id,dropper_user_id,model_id,shift_start,shift_end,schedule_label,status,publications_count,subscriptions_count,updated_at,models(name,handle),profiles(full_name,username)",
       )
       .in("dropper_user_id", ids)
-      .gte("shift_start", minIso)
+      .gte("shift_start", effectiveFrom)
       .lt("shift_start", to)
-      .or(`shift_end.gte.${effectiveFrom},status.eq.active,shift_start.gte.${effectiveFrom}`)
       .order("shift_start", { ascending: false });
     const { data, error } = await query;
     if (error || !data) return [];
@@ -2186,7 +2365,7 @@ function chatterAllowedAt(
     return { allowed: inClockSpan, inClockSpan };
   }
 
-  const win = shiftWindow(new Date(atMs), slots, timeZone);
+  const win = shiftWindow(new Date(atMs), slots, timeZone, "chatterSales");
   if (!win) {
     return { allowed: false, inClockSpan };
   }
@@ -2408,69 +2587,69 @@ function mergeAttributedModelSales(input: {
 }
 
 function queryWindow(range: ReportRangeId, timeZone: string, now = new Date()): { from: string | null; to: string } {
-  const today = zonedParts(now, timeZone);
-  const tomorrow = addZonedDays(today, 1, timeZone).toISOString();
-  const todayStart = zonedDate(today.year, today.month, today.day, 0, 0, 0, timeZone).toISOString();
-  if (range === "all") return { from: null, to: tomorrow };
+  const opToday = operationalDayParts(now, timeZone);
+  const nextShiftDay = addShiftDays(opToday, 1, timeZone).toISOString();
+  const todayShiftStart = shiftDayStart(opToday, timeZone).toISOString();
+  if (range === "all") return { from: null, to: nextShiftDay };
   if (range === "today") {
-    return { from: todayStart, to: tomorrow };
+    return { from: todayShiftStart, to: nextShiftDay };
   }
   if (range === "yesterday") {
-    return { from: addZonedDays(today, -1, timeZone).toISOString(), to: todayStart };
+    return { from: addShiftDays(opToday, -1, timeZone).toISOString(), to: todayShiftStart };
   }
   if (range === "week") {
-    return { from: addZonedDays(today, -daysSinceMonday(today), timeZone).toISOString(), to: tomorrow };
+    return { from: addShiftDays(opToday, -daysSinceMonday(opToday), timeZone).toISOString(), to: nextShiftDay };
   }
   if (range === "month") {
-    return { from: zonedDate(today.year, today.month, 1, 0, 0, 0, timeZone).toISOString(), to: tomorrow };
+    return { from: shiftDayStart({ year: opToday.year, month: opToday.month, day: 1 }, timeZone).toISOString(), to: nextShiftDay };
   }
   if (range === "year") {
     return {
-      from: zonedDate(today.year, 1, 1, 0, 0, 0, timeZone).toISOString(),
-      to: zonedDate(today.year + 1, 1, 1, 0, 0, 0, timeZone).toISOString(),
+      from: shiftDayStart({ year: opToday.year, month: 1, day: 1 }, timeZone).toISOString(),
+      to: shiftDayStart({ year: opToday.year + 1, month: 1, day: 1 }, timeZone).toISOString(),
     };
   }
-  const start = addZonedDays(today, -89, timeZone);
-  return { from: start.toISOString(), to: tomorrow };
+  const start = addShiftDays(opToday, -89, timeZone);
+  return { from: start.toISOString(), to: nextShiftDay };
 }
 
 function daysSinceMonday(parts: ZonedParts): number {
   return (new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay() + 6) % 7;
 }
 
-function previousQueryWindow(range: ReportRangeId, timeZone: string): { from: string; to: string } | null {
+function previousQueryWindow(range: ReportRangeId, timeZone: string, now = new Date()): { from: string; to: string } | null {
   if (range === "all") return null;
-  const today = zonedParts(new Date(), timeZone);
+  const opToday = operationalDayParts(now, timeZone);
   if (range === "yesterday") {
-    const start = addZonedDays(today, -2, timeZone);
-    const end = addZonedDays(today, -1, timeZone);
+    const start = addShiftDays(opToday, -2, timeZone);
+    const end = addShiftDays(opToday, -1, timeZone);
     return { from: start.toISOString(), to: end.toISOString() };
   }
   if (range === "week") {
-    const monday = -daysSinceMonday(today);
-    const start = addZonedDays(today, monday - 7, timeZone);
-    const end = addZonedDays(today, monday, timeZone);
+    const monday = -daysSinceMonday(opToday);
+    const start = addShiftDays(opToday, monday - 7, timeZone);
+    const end = addShiftDays(opToday, monday, timeZone);
     return { from: start.toISOString(), to: end.toISOString() };
   }
   if (range === "today") {
-    const start = addZonedDays(today, -1, timeZone);
-    const end = zonedDate(today.year, today.month, today.day, 0, 0, 0, timeZone);
+    const start = addShiftDays(opToday, -1, timeZone);
+    const end = shiftDayStart(opToday, timeZone);
     return { from: start.toISOString(), to: end.toISOString() };
   }
   if (range === "month") {
-    const prevYear = today.month === 1 ? today.year - 1 : today.year;
-    const prevMonth = today.month === 1 ? 12 : today.month - 1;
-    const start = zonedDate(prevYear, prevMonth, 1, 0, 0, 0, timeZone);
-    const end = zonedDate(today.year, today.month, 1, 0, 0, 0, timeZone);
+    const prevYear = opToday.month === 1 ? opToday.year - 1 : opToday.year;
+    const prevMonth = opToday.month === 1 ? 12 : opToday.month - 1;
+    const start = shiftDayStart({ year: prevYear, month: prevMonth, day: 1 }, timeZone);
+    const end = shiftDayStart({ year: opToday.year, month: opToday.month, day: 1 }, timeZone);
     return { from: start.toISOString(), to: end.toISOString() };
   }
   if (range === "year") {
-    const start = zonedDate(today.year - 1, 1, 1, 0, 0, 0, timeZone);
-    const end = zonedDate(today.year, 1, 1, 0, 0, 0, timeZone);
+    const start = shiftDayStart({ year: opToday.year - 1, month: 1, day: 1 }, timeZone);
+    const end = shiftDayStart({ year: opToday.year, month: 1, day: 1 }, timeZone);
     return { from: start.toISOString(), to: end.toISOString() };
   }
-  const start = addZonedDays(today, -179, timeZone);
-  const end = addZonedDays(today, -89, timeZone);
+  const start = addShiftDays(opToday, -179, timeZone);
+  const end = addShiftDays(opToday, -89, timeZone);
   return { from: start.toISOString(), to: end.toISOString() };
 }
 
@@ -2495,7 +2674,7 @@ function resolveBucketGranularity(
     if (!Number.isFinite(ms)) continue;
     if (ms < minMs) minMs = ms;
     if (ms > maxMs) maxMs = ms;
-    distinctDays.add(dayKeyFromParts(zonedParts(date, timeZone)));
+    distinctDays.add(dayKeyFromParts(operationalDayParts(date, timeZone)));
   }
   if (!Number.isFinite(minMs)) return "month";
   const spanHours = (maxMs - minMs) / 3_600_000;
@@ -2510,11 +2689,12 @@ function collectBuckets(
   timeZone: string,
   granularity?: BucketGranularity,
   now = new Date(),
+  firstCheckInMs: number | null = null,
 ): Bucket[] {
   const effective: BucketGranularity =
     granularity ??
     (range === "today" || range === "yesterday" ? "hour" : range === "month" || range === "week" ? "day" : "month");
-  const keys = new Set(baseKeys(range, timeZone, effective, now));
+  const keys = new Set(baseKeys(range, timeZone, effective, now, firstCheckInMs));
   for (const key of saleKeys) keys.add(key);
   const filled = fillBucketGaps([...keys].sort(), effective, timeZone);
   const withYear = new Set(filled.map((key) => key.slice(0, 4))).size > 1;
@@ -2585,51 +2765,76 @@ function parseHourKeyMs(key: string, timeZone: string): number | null {
   ).getTime();
 }
 
+function floorToZonedHourMs(ms: number, timeZone: string): number {
+  const parts = zonedParts(new Date(ms), timeZone);
+  return zonedDate(parts.year, parts.month, parts.day, parts.hour, 0, 0, timeZone).getTime();
+}
+
+function buildHourlyShiftKeys(startMs: number, endExclusiveMs: number, timeZone: string): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (let ms = startMs, guard = 0; ms < endExclusiveMs && guard < 36; ms += 3_600_000, guard += 1) {
+    const key = hourKeyFromParts(zonedParts(new Date(ms), timeZone));
+    if (!seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
 function baseKeys(
   range: ReportRangeId,
   timeZone: string,
   granularity: BucketGranularity,
   now = new Date(),
+  firstCheckInMs: number | null = null,
 ): string[] {
-  const today = zonedParts(now, timeZone);
+  const opToday = operationalDayParts(now, timeZone);
   if (range === "all") return [];
   if (range === "yesterday") {
-    const yesterday = zonedParts(addZonedDays(today, -1, timeZone), timeZone);
-    const keys: string[] = [];
-    for (let hour = 0; hour <= 23; hour += 1) {
-      keys.push(hourKeyFromParts({ ...yesterday, hour }));
-    }
-    return keys;
+    const shiftStartMs = addShiftDays(opToday, -1, timeZone).getTime();
+    const shiftEndMs = shiftDayStart(opToday, timeZone).getTime();
+    const startMs =
+      firstCheckInMs !== null && firstCheckInMs >= shiftStartMs && firstCheckInMs < shiftEndMs
+        ? floorToZonedHourMs(firstCheckInMs, timeZone)
+        : shiftStartMs;
+    return buildHourlyShiftKeys(startMs, shiftEndMs, timeZone);
   }
   if (range === "week") {
     const keys: string[] = [];
-    const back = daysSinceMonday(today);
+    const back = daysSinceMonday(opToday);
     for (let offset = -back; offset <= 0; offset += 1) {
-      keys.push(dayKeyFromParts(zonedParts(addZonedDays(today, offset, timeZone), timeZone)));
+      keys.push(dayKeyFromParts(zonedParts(addZonedDays(opToday, offset, timeZone), timeZone)));
     }
     return keys;
   }
   if (range === "today" || granularity === "hour") {
-    const maxHour = Math.min(23, Math.max(today.hour, 1));
-    const keys: string[] = [];
-    for (let hour = 0; hour <= maxHour; hour += 1) {
-      keys.push(hourKeyFromParts({ ...today, hour }));
-    }
-    return keys;
+    const shiftStartMs = shiftDayStart(opToday, timeZone).getTime();
+    const shiftEndMs = addShiftDays(opToday, 1, timeZone).getTime();
+    const startMs =
+      firstCheckInMs !== null && firstCheckInMs >= shiftStartMs && firstCheckInMs < shiftEndMs
+        ? floorToZonedHourMs(firstCheckInMs, timeZone)
+        : shiftStartMs;
+    const currentEndExclusive = Math.min(
+      shiftEndMs,
+      Math.max(floorToZonedHourMs(now.getTime(), timeZone) + 3_600_000, startMs + 2 * 3_600_000),
+    );
+    return buildHourlyShiftKeys(startMs, currentEndExclusive, timeZone);
   }
   if (range === "month") {
     const keys: string[] = [];
-    for (let day = 1; day <= today.day && keys.length < 40; day += 1) {
-      keys.push(dayKeyFromParts({ ...today, day }));
+    for (let day = 1; day <= opToday.day && keys.length < 40; day += 1) {
+      keys.push(dayKeyFromParts({ ...opToday, day }));
     }
     return keys;
   }
   const keys: string[] = [];
-  const startMonth = range === "year" ? 1 : zonedParts(addZonedDays(today, -89, timeZone), timeZone).month;
-  const startYear = range === "year" ? today.year : zonedParts(addZonedDays(today, -89, timeZone), timeZone).year;
+  const startMonth = range === "year" ? 1 : zonedParts(addZonedDays(opToday, -89, timeZone), timeZone).month;
+  const startYear = range === "year" ? opToday.year : zonedParts(addZonedDays(opToday, -89, timeZone), timeZone).year;
   let year = startYear;
   let month = startMonth;
-  while ((year < today.year || (year === today.year && month <= today.month)) && keys.length < 48) {
+  while ((year < opToday.year || (year === opToday.year && month <= opToday.month)) && keys.length < 48) {
     keys.push(`${year}-${String(month).padStart(2, "0")}`);
     month += 1;
     if (month === 13) {
@@ -2643,10 +2848,10 @@ function baseKeys(
 function bucketKeyFor(granularity: BucketGranularity, iso: string, timeZone: string): string | null {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return null;
-  const parts = zonedParts(date, timeZone);
-  if (granularity === "hour") return hourKeyFromParts(parts);
-  if (granularity === "day") return dayKeyFromParts(parts);
-  return `${parts.year}-${String(parts.month).padStart(2, "0")}`;
+  if (granularity === "hour") return hourKeyFromParts(zonedParts(date, timeZone));
+  const opParts = operationalDayParts(date, timeZone);
+  if (granularity === "day") return dayKeyFromParts(opParts);
+  return `${opParts.year}-${String(opParts.month).padStart(2, "0")}`;
 }
 
 function hourKeyFromParts(parts: ZonedParts): string {
