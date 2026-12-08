@@ -1,6 +1,6 @@
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, State};
 
-use crate::notifications::{AppNotification, NotificationBus};
+use crate::notifications::{IncomingNotifEvent, NotifEngine, NotifSource};
 use crate::of_api;
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
 use crate::supabase::{ScriptFolder, ScriptItem, ScriptMediaItem, ScriptsBundle, SupabaseStore};
@@ -13,7 +13,7 @@ use crate::vault::{
 pub fn set_supabase_session(
     app: AppHandle,
     store: State<'_, SupabaseStore>,
-    notifications: State<'_, NotificationBus>,
+    notif_engine: State<'_, NotifEngine>,
     access_token: Option<String>,
     user_id: Option<String>,
     role: Option<String>,
@@ -24,7 +24,7 @@ pub fn set_supabase_session(
         .is_some_and(|token| !token.trim().is_empty());
     let user_changed = store.set_session(access_token, user_id, role);
     if user_changed {
-        notifications.reset_caches();
+        notif_engine.reset_all_states();
     }
     if has_next && (!had_session || user_changed) {
         sessions::start_background_monitors(app);
@@ -109,48 +109,45 @@ pub async fn set_insights_open(
 }
 
 #[tauri::command]
-pub async fn get_recent_notifications(
-    store: State<'_, SupabaseStore>,
-    notifications: State<'_, NotificationBus>,
-) -> Result<Vec<AppNotification>, String> {
-    notifications.recent(&store).await
-}
-
-#[tauri::command]
-pub async fn clear_notifications(
-    store: State<'_, SupabaseStore>,
-    notifications: State<'_, NotificationBus>,
-) -> Result<(), String> {
-    notifications.clear_history(&store).await
-}
-
-#[tauri::command]
-pub async fn dismiss_notification(
-    store: State<'_, SupabaseStore>,
-    notifications: State<'_, NotificationBus>,
-    id: String,
-) -> Result<(), String> {
-    notifications.dismiss(&store, &id).await
-}
-
-#[tauri::command]
-pub async fn open_incoming_chat(
+pub fn ingest_of_notification_batch(
     app: AppHandle,
-    store: State<'_, SupabaseStore>,
+    notif_engine: State<'_, NotifEngine>,
     model_id: String,
-    of_fan_id: String,
-) -> Result<(), String> {
-    sessions::open_incoming_chat(&app, &store, &model_id, &of_fan_id).await
+    source: NotifSource,
+    items: Option<Vec<IncomingNotifEvent>>,
+    events: Option<Vec<IncomingNotifEvent>>,
+) -> Result<usize, String> {
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    let batch = items.or(events).unwrap_or_default();
+    Ok(notif_engine.process_incoming_batch(&app, &effective_model_id, source, batch))
 }
 
 #[tauri::command]
-pub fn set_notification_delivery(
-    notifications: State<'_, NotificationBus>,
-    messages_enabled: bool,
-    sales_enabled: bool,
-    os_push_enabled: bool,
+pub fn toggle_mute_fan(
+    notif_engine: State<'_, NotifEngine>,
+    model_id: String,
+    fan_id: String,
+) -> Result<bool, String> {
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    notif_engine.toggle_mute_fan(&effective_model_id, &fan_id)
+}
+
+#[tauri::command]
+pub fn get_muted_fans(
+    notif_engine: State<'_, NotifEngine>,
+    model_id: String,
+) -> Result<Vec<String>, String> {
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    Ok(notif_engine.get_muted_fans(&effective_model_id))
+}
+
+#[tauri::command]
+pub fn reset_model_notif_state(
+    notif_engine: State<'_, NotifEngine>,
+    model_id: String,
 ) -> Result<(), String> {
-    notifications.set_delivery(messages_enabled, sales_enabled, os_push_enabled);
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    notif_engine.reset_model_state(&effective_model_id);
     Ok(())
 }
 
@@ -193,7 +190,6 @@ pub async fn sync_model_data(
 
 #[tauri::command]
 pub fn fan_selected(app: AppHandle, model_id: String, of_fan_id: String) -> Result<(), String> {
-    sessions::note_viewing_fan(&model_id, &of_fan_id);
     app.emit(
         "fan-selected",
         serde_json::json!({ "modelId": model_id, "ofFanId": of_fan_id }),
@@ -232,30 +228,6 @@ pub async fn download_viewer_media(
     file: ViewerDownloadRequest,
 ) -> Result<ViewerDownloadResult, String> {
     vault::download_viewer_media(&store, file).await
-}
-
-#[tauri::command]
-pub async fn ingest_of_response(
-    window: WebviewWindow,
-    app: AppHandle,
-    store: State<'_, SupabaseStore>,
-    bus: State<'_, SyncBus>,
-    model_id: String,
-    url: String,
-    status: u16,
-    body: String,
-) -> Result<(), String> {
-    sessions::record_capture(
-        &app,
-        &store,
-        &bus,
-        window.label(),
-        &model_id,
-        &url,
-        status,
-        &body,
-    )
-    .await
 }
 
 #[tauri::command]

@@ -13,15 +13,13 @@ import {
   Users,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { isPermissionGranted, onAction, requestPermission } from "@tauri-apps/plugin-notification";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   errorMessage,
   getMessageTabs,
   getModels,
   refreshModels,
   setAppTheme,
-  openIncomingChat,
   openMessages,
   openModelSession,
   setMessageBarPlacement,
@@ -29,18 +27,12 @@ import {
   type MessageTabsState,
 } from "./api";
 import { autoCheckoutExpiredShifts, isManager, signOut, subscribeMyAssignments, type AgencyProfile } from "./agency";
-import { startSaleRecording } from "./saleRecording";
 import { AuthGate } from "./AuthGate";
 import { AnalyticsView } from "./AnalyticsView";
 import { DashboardView } from "./DashboardView";
 import { FanInsightsPanel } from "./FanInsights";
 import { MessagesTabBar } from "./MessagesTabBar";
 import { ModelsView } from "./ModelsView";
-import {
-  NotificationBellPopover,
-  NotificationToastStack,
-  type ToastBanner,
-} from "./Notifications";
 import { TeamsView } from "./TeamsView";
 import {
   AppUpdaterProvider,
@@ -160,18 +152,13 @@ function AppShell({
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [barPlacement, setBarPlacement] = useState<MessageBarPlacement>("top");
-  const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
-  const [loginBanners, setLoginBanners] = useState<ToastBanner[]>([]);
   const [startupSync, setStartupSync] = useState<{ syncing: boolean; completed: number; total: number } | null>(null);
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
 
   const reload = useCallback(async () => {
     try {
       const [visible, tabsState] = await Promise.all([getModels(), getMessageTabs()]);
       setModels(visible);
       setBarPlacement(tabsState.barPlacement ?? "top");
-      setUnreadCounts(tabsState.unreadCounts ?? {});
       setSelectedModelId((current) =>
         current != null && visible.some((model) => model.id === current) ? current : null,
       );
@@ -252,20 +239,6 @@ function AppShell({
   }, [profile.role, canManage]);
 
   useEffect(() => {
-    if (profile.role === "dropper") return;
-    let alive = true;
-    let stop = () => {};
-    void startSaleRecording(() => modelsRef.current).then((unlisten) => {
-      if (alive) stop = unlisten;
-      else unlisten();
-    });
-    return () => {
-      alive = false;
-      stop();
-    };
-  }, [profile.role]);
-
-  useEffect(() => {
     void setAppTheme(dark);
   }, [dark]);
 
@@ -299,19 +272,6 @@ function AppShell({
       if (event.payload.barPlacement) {
         setBarPlacement(event.payload.barPlacement);
       }
-      if (event.payload.unreadCounts) {
-        setUnreadCounts(event.payload.unreadCounts);
-      }
-    })
-      .then((stop) => {
-        if (alive) stops.push(stop);
-        else stop();
-      })
-      .catch(() => undefined);
-
-    void listen<Record<string, number>>("unread-counts-changed", (event) => {
-      if (!alive || !event.payload) return;
-      setUnreadCounts(event.payload);
     })
       .then((stop) => {
         if (alive) stops.push(stop);
@@ -322,24 +282,6 @@ function AppShell({
     void listen<Model>("model-login-completed", (event) => {
       if (!alive || !event.payload) return;
       void reload();
-      const connected = event.payload;
-      const label = modelLabel(connected);
-      const id = `login-${connected.id}-${Date.now()}`;
-      setLoginBanners((prev) => [
-        {
-          id,
-          title: `Sesión iniciada · ${label}`,
-          subtitle: connected.username
-            ? `Cuenta @${connected.username} lista y sincronizando balance.`
-            : "Cuenta conectada correctamente.",
-          tone: "green",
-          modelId: connected.id,
-        },
-        ...prev.slice(0, 2),
-      ]);
-      window.setTimeout(() => {
-        setLoginBanners((prev) => prev.filter((item) => item.id !== id));
-      }, 7000);
     })
       .then((stop) => {
         if (alive) stops.push(stop);
@@ -360,47 +302,6 @@ function AppShell({
     void openMessages(modelId).catch((caught) => setError(errorMessage(caught)));
   }, [canOpenMessages]);
 
-  const handleOpenChat = useCallback((modelId: string, ofFanId: string) => {
-    if (!canOpenMessages) return;
-    setSelectedModelId(modelId);
-    setSection("messages");
-    void openIncomingChat(modelId, ofFanId).catch((caught) => setError(errorMessage(caught)));
-  }, [canOpenMessages]);
-
-  useEffect(() => {
-    let alive = true;
-    let stop: { unregister: () => Promise<void> } | undefined;
-    void (async () => {
-      try {
-        if (!(await isPermissionGranted())) {
-          await requestPermission();
-        }
-      } catch {
-        // The desktop shell may already be allowed to show toasts.
-      }
-      try {
-        const unlisten = await onAction((event) => {
-          const extra = event.notification?.extra ?? {};
-          const modelId = typeof extra.modelId === "string" ? extra.modelId.trim() : "";
-          const ofFanId = typeof extra.ofFanId === "string" ? extra.ofFanId : "";
-          if (canOpenMessages && modelId) {
-            setSelectedModelId(modelId);
-            setSection("messages");
-            void openIncomingChat(modelId, ofFanId);
-          }
-        });
-        if (alive) stop = unlisten;
-        else void unlisten.unregister();
-      } catch {
-        // Notification actions are only available inside the Tauri shell.
-      }
-    })();
-    return () => {
-      alive = false;
-      void stop?.unregister();
-    };
-  }, [canOpenMessages]);
-
   const handleChangeBarPlacement = useCallback((next: MessageBarPlacement) => {
     setBarPlacement(next);
     void setMessageBarPlacement(next)
@@ -415,21 +316,10 @@ function AppShell({
       className="flex h-full w-full min-h-0 overflow-hidden"
       style={{ background: "var(--bg)", color: "var(--text-primary)" }}
     >
-      <NotificationToastStack
-        enableSystemEffects
-        onOpenModel={handleOpenModelChat}
-        onOpenChat={handleOpenChat}
-        extraBanners={loginBanners}
-        onDismissBanner={(id) =>
-          setLoginBanners((prev) => prev.filter((item) => item.id !== id))
-        }
-      />
-
       {/* Model Rail */}
       <ModelRail
         models={models}
         selectedModelId={selectedModelId}
-        unreadCounts={unreadCounts}
         onOpenModels={() => setSection("models")}
         onSelect={(id) => {
           setSelectedModelId(id);
@@ -521,7 +411,7 @@ function AppShell({
           })}
         </nav>
 
-        {/* Notifications & Dark mode controls at bottom */}
+        {/* Session & Dark mode controls at bottom */}
         <div
           className={`flex flex-col gap-1.5 p-2 pb-4 ${navOpen ? "px-3" : "items-center"}`}
           style={{ borderTop: "1px solid var(--nav-border)" }}
@@ -550,7 +440,6 @@ function AppShell({
             {navOpen ? <span className="truncate">{profile.username}</span> : null}
             <span className="text-xs">Salir</span>
           </button>
-          <NotificationBellPopover navOpen={navOpen} onOpenChat={handleOpenChat} />
           <div className={`flex items-center ${navOpen ? "px-1" : "justify-center"}`}>
             <button
               type="button"
@@ -640,7 +529,6 @@ function AppShell({
               models={models}
               canManageScripts={canOpenMessages}
               barPlacement={barPlacement}
-              unreadCounts={unreadCounts}
               onChangePlacement={handleChangeBarPlacement}
               onOpen={handleOpenModelChat}
             />
@@ -657,14 +545,12 @@ function MessagesSection({
   models,
   canManageScripts,
   barPlacement,
-  unreadCounts,
   onChangePlacement,
   onOpen,
 }: {
   models: Model[];
   canManageScripts: boolean;
   barPlacement: MessageBarPlacement;
-  unreadCounts: Record<string, number>;
   onChangePlacement: (placement: MessageBarPlacement) => void;
   onOpen: (modelId: string) => void;
 }) {
@@ -799,7 +685,6 @@ function MessagesSection({
         <ul className="grid gap-3 sm:grid-cols-2">
           {models.map((model) => {
             const label = modelLabel(model);
-            const unread = unreadCounts[model.id] ?? 0;
             return (
               <li key={model.id}>
                 <button
@@ -821,14 +706,6 @@ function MessagesSection({
                       {model.username ? `@${model.username}` : "Sin username"}
                     </span>
                   </span>
-                  {unread > 0 ? (
-                    <span
-                      className="flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-bold text-white"
-                      style={{ background: "var(--brand-600)" }}
-                    >
-                      {unread > 99 ? "99+" : unread}
-                    </span>
-                  ) : null}
                   <MessageSquare size={16} strokeWidth={2} style={{ color: "var(--brand-500)" }} />
                 </button>
               </li>
@@ -844,13 +721,11 @@ function MessagesSection({
 function ModelRail({
   models,
   selectedModelId,
-  unreadCounts,
   onOpenModels,
   onSelect,
 }: {
   models: Model[];
   selectedModelId: string | null;
-  unreadCounts: Record<string, number>;
   onOpenModels: () => void;
   onSelect: (id: string) => void;
 }) {
@@ -866,7 +741,6 @@ function ModelRail({
         {models.map((model) => {
           const label = modelLabel(model);
           const selected = model.id === selectedModelId;
-          const unread = unreadCounts[model.id] ?? 0;
           return (
             <div key={model.id} className="relative">
               <button
@@ -886,14 +760,6 @@ function ModelRail({
               >
                 <AvatarFace model={model} label={label} />
               </button>
-              {unread > 0 ? (
-                <span
-                  className="pointer-events-none absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white"
-                  style={{ background: "var(--brand-600)" }}
-                >
-                  {unread > 9 ? "9+" : unread}
-                </span>
-              ) : null}
             </div>
           );
         })}

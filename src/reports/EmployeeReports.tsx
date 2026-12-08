@@ -1,4 +1,3 @@
-import { listen } from "@tauri-apps/api/event";
 import { Calendar, ChevronDown, Search, Trash2, X } from "lucide-react";
 import { Fragment, useEffect, useId, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
@@ -61,7 +60,6 @@ export function EmployeeReports({
   useEffect(() => {
     let alive = true;
     let timer: number | undefined;
-    const stops: Array<() => void> = [];
     const bump = () => {
       if (!alive) return;
       if (timer !== undefined) window.clearTimeout(timer);
@@ -71,17 +69,11 @@ export function EmployeeReports({
         setRefresh((current) => current + 1);
       }, 400);
     };
-    void listen("cf-notification", bump)
-      .then((stop) => {
-        if (alive) stops.push(stop);
-        else stop();
-      })
-      .catch(() => undefined);
-    stops.push(subscribeActiveShifts(bump));
+    const stopShifts = subscribeActiveShifts(bump);
     return () => {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
-      stops.forEach((stop) => stop());
+      stopShifts();
     };
   }, []);
 

@@ -166,7 +166,7 @@ export function ModelsView({
         </button> : null}
       </header>
 
-      {/* Notifications */}
+      {/* Feedback banners */}
       {formError ? (
         <div
           role="alert"

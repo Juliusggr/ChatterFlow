@@ -75,24 +75,6 @@ export type MessageTabsState = {
   activeModelId: string | null;
   barPlacement: MessageBarPlacement;
   insightsOpen: boolean;
-  unreadCounts: Record<string, number>;
-};
-
-export type NotificationKind = "message" | "ppv" | "tip";
-
-export type AppNotification = {
-  id: string;
-  kind: NotificationKind;
-  modelId: string;
-  modelName: string;
-  modelUsername: string;
-  modelAvatar: string | null;
-  ofFanId: string;
-  fanName: string;
-  amount: number | null;
-  netAmount: number | null;
-  preview: string;
-  createdAt: string;
 };
 
 export function openMessages(modelId: string): Promise<void> {
@@ -117,30 +99,6 @@ export function selectMessageTab(modelId: string): Promise<void> {
 
 export function closeMessageTab(modelId: string): Promise<void> {
   return invoke("close_message_tab", { modelId });
-}
-
-export function getRecentNotifications(): Promise<AppNotification[]> {
-  return invoke("get_recent_notifications");
-}
-
-export function clearNotificationsHistory(): Promise<void> {
-  return invoke("clear_notifications");
-}
-
-export function dismissNotificationItem(id: string): Promise<void> {
-  return invoke("dismiss_notification", { id });
-}
-
-export function openIncomingChat(modelId: string, ofFanId: string): Promise<void> {
-  return invoke("open_incoming_chat", { modelId, ofFanId });
-}
-
-export function setNotificationDelivery(
-  messagesEnabled: boolean,
-  salesEnabled: boolean,
-  osPushEnabled: boolean,
-): Promise<void> {
-  return invoke("set_notification_delivery", { messagesEnabled, salesEnabled, osPushEnabled });
 }
 
 export function fanSelected(modelId: string, ofFanId: string): Promise<void> {

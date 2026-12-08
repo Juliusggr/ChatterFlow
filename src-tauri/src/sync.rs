@@ -1,9 +1,6 @@
 use chrono::TimeZone;
 use serde_json::Value;
 
-use crate::notifications::{
-    extract_user_ref, parse_numeric_id, BatchSource, CandidateEvent, NotificationBatch, SaleKind,
-};
 use crate::supabase::{
     normalize_timestamp_rfc3339, DbError, EarningDraft, EarningStats, FanListItem, FanUpsertOwned,
     SupabaseStore, TransactionType, ONLYFANS_NET_RATIO,
@@ -15,10 +12,8 @@ pub enum CaptureKind {
     Balances,
     Transactions,
     Chat,
-    ChatMute,
     Subscriber,
-    Notifications,
-    LiveEvent,
+    SubscriptionFeed,
     Publication,
     CreatorPosts,
 }
@@ -29,7 +24,6 @@ pub struct IngestOutcome {
     pub unauthorized: bool,
     pub earnings: Option<EarningStats>,
     pub fan_id: Option<String>,
-    pub notifications: NotificationBatch,
     pub dropper_activity_changed: bool,
     pub model_data_changed: bool,
 }
@@ -42,9 +36,6 @@ pub fn classify_url(url: &str) -> Option<CaptureKind> {
         return None;
     }
     let path = parsed.path();
-    if path == "/api2/v2/__cf_live_event" {
-        return Some(CaptureKind::LiveEvent);
-    }
     if path == "/api2/v2/users/me" {
         return Some(CaptureKind::Profile);
     }
@@ -66,21 +57,12 @@ pub fn classify_url(url: &str) -> Option<CaptureKind> {
     if path == "/api2/v2/users/notifications"
         || path.starts_with("/api2/v2/users/notifications/")
     {
-        return Some(CaptureKind::Notifications);
+        return Some(CaptureKind::SubscriptionFeed);
     }
     if path.contains("/api2/v2/chats/") && path.contains("/messages") {
         return Some(CaptureKind::Chat);
     }
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if segments.len() == 5
-        && segments[0] == "api2"
-        && segments[1] == "v2"
-        && (segments[2] == "chats" || segments[2] == "users")
-        && numeric_id(segments[3]).is_some()
-        && (segments[4].eq_ignore_ascii_case("mute") || segments[4].eq_ignore_ascii_case("unmute"))
-    {
-        return Some(CaptureKind::ChatMute);
-    }
     if segments.len() == 4
         && segments[0] == "api2"
         && segments[1] == "v2"
@@ -132,29 +114,6 @@ pub async fn ingest_body(
             unauthorized: kind == CaptureKind::Profile,
             earnings: None,
             fan_id: None,
-            notifications: NotificationBatch::empty(),
-            dropper_activity_changed: false,
-            model_data_changed: false,
-        }));
-    }
-    if kind == CaptureKind::ChatMute {
-        if !(200..300).contains(&status) {
-            return Ok(None);
-        }
-        let fan_id = mute_target_fan_id(url);
-        if let Some(ref fid) = fan_id {
-            let body_mute = serde_json::from_str::<Value>(body)
-                .ok()
-                .and_then(|v| v.as_object().and_then(extract_mute_flag));
-            let muted = body_mute.unwrap_or_else(|| infer_mute_from_url(url));
-            store.set_fan_muted_state(model_id, fid, muted).await;
-        }
-        return Ok(Some(IngestOutcome {
-            kind,
-            unauthorized: false,
-            earnings: None,
-            fan_id,
-            notifications: NotificationBatch::empty(),
             dropper_activity_changed: false,
             model_data_changed: false,
         }));
@@ -172,7 +131,6 @@ pub async fn ingest_body(
             unauthorized: false,
             earnings: None,
             fan_id: None,
-            notifications: NotificationBatch::empty(),
             dropper_activity_changed: changed,
             model_data_changed: false,
         }));
@@ -189,38 +147,7 @@ pub async fn ingest_body(
             unauthorized: false,
             earnings: None,
             fan_id: None,
-            notifications: NotificationBatch::empty(),
             dropper_activity_changed: changed,
-            model_data_changed: false,
-        }));
-    }
-    if kind == CaptureKind::LiveEvent {
-        let creator_of_id = store
-            .get_model(model_id)
-            .await
-            .ok()
-            .and_then(|model| model.of_user_id);
-        let candidates =
-            crate::notifications::parse_live_ws_payload(creator_of_id.as_deref(), body);
-        let ws_sub_arrivals = extract_live_ws_sub_arrivals(creator_of_id.as_deref(), body);
-        let arrival_added = if ws_sub_arrivals.is_empty() {
-            false
-        } else {
-            store
-                .record_fan_arrivals_batch(model_id, &ws_sub_arrivals)
-                .await
-                .unwrap_or(false)
-        };
-        return Ok(Some(IngestOutcome {
-            kind,
-            unauthorized: false,
-            earnings: None,
-            fan_id: None,
-            notifications: NotificationBatch {
-                source: BatchSource::WebSocket,
-                candidates,
-            },
-            dropper_activity_changed: arrival_added,
             model_data_changed: false,
         }));
     }
@@ -234,7 +161,6 @@ pub async fn ingest_body(
                 unauthorized: false,
                 earnings: None,
                 fan_id: None,
-                notifications: NotificationBatch::empty(),
                 dropper_activity_changed: false,
                 model_data_changed,
             }
@@ -246,7 +172,6 @@ pub async fn ingest_body(
                 unauthorized: false,
                 earnings: None,
                 fan_id: None,
-                notifications: NotificationBatch::empty(),
                 dropper_activity_changed: false,
                 model_data_changed,
             }
@@ -258,9 +183,7 @@ pub async fn ingest_body(
                 Some(rows) => rows,
                 None => earnings_from_payload(&value),
             };
-            let (stats, newly_inserted) =
-                store.upsert_earnings_with_new(model_id, &earnings).await?;
-            let sub_arrival_added = false;
+            let (stats, _) = store.upsert_earnings_with_new(model_id, &earnings).await?;
             let model_data_changed = stats.linked > 0;
             if is_payout_tx && store.active_chatter_id().is_some() {
                 if let Ok(model) = store.get_model(model_id).await {
@@ -301,127 +224,31 @@ pub async fn ingest_body(
                     }
                 }
             }
-            let notifications = if is_payout_tx {
-                let candidates = newly_inserted
-                    .into_iter()
-                    .filter(|item| !item.of_transaction_id.starts_with("chart:") && item.gross_amount > 0.0)
-                    .filter_map(|item| {
-                        let sale_kind = match item.kind {
-                            TransactionType::Message => SaleKind::Ppv,
-                            TransactionType::Tip => SaleKind::Tip,
-                            _ => return None,
-                        };
-                        let preview = match sale_kind {
-                            SaleKind::Ppv => format!("PPV vendido (${:.2})", item.gross_amount),
-                            SaleKind::Tip => {
-                                format!("Propina recibida (${:.2})", item.gross_amount)
-                            }
-                        };
-                        Some(CandidateEvent::Sale {
-                            sale_kind,
-                            of_event_id: item.of_transaction_id,
-                            of_fan_id: item.fan_of_id.unwrap_or_default(),
-                            fan_name: if item.fan_username.trim().is_empty() {
-                                String::new()
-                            } else {
-                                format!("@{}", item.fan_username.trim())
-                            },
-                            gross_amount: item.gross_amount,
-                            net_amount: item.net_amount,
-                            preview,
-                            created_at: item.created_at,
-                            live_transition: false,
-                        })
-                    })
-                    .collect();
-                NotificationBatch {
-                    source: BatchSource::Transactions,
-                    candidates,
-                }
-            } else {
-                NotificationBatch::empty()
-            };
             IngestOutcome {
                 kind,
                 unauthorized: false,
                 earnings: Some(stats),
                 fan_id: None,
-                notifications,
-                dropper_activity_changed: sub_arrival_added,
+                dropper_activity_changed: false,
                 model_data_changed,
             }
         }
         CaptureKind::Chat => {
             let is_backfill = url.contains("_cf_backfill=1");
             let fan_id = chat_fan_id(url);
-            let mut fan_name = String::new();
             let mut arrival_added = false;
-            let chat_mute = value
-                .as_object()
-                .and_then(extract_mute_flag)
-                .or_else(|| {
-                    value
-                        .get("withUser")
-                        .and_then(Value::as_object)
-                        .and_then(extract_mute_flag)
-                });
-            if let (Some(fid), Some(muted)) = (fan_id.as_deref(), chat_mute) {
-                store.set_fan_muted_state(model_id, fid, muted).await;
-            }
             if let Some(user) = value.get("withUser") {
-                if let Some(obj) = user.as_object() {
-                    fan_name = user_display_hint(obj);
-                }
-                let (_, added) =
-                    apply_subscribers_batch(store, model_id, &[(user, chat_mute)]).await?;
+                let (_, added) = apply_subscribers_batch(store, model_id, &[user]).await?;
                 arrival_added = added;
             }
-            let notifications = if let Some(fan_id_str) = fan_id.as_deref() {
-                let mut candidates = store_chat_ppvs(
-                    store,
-                    model_id,
-                    fan_id_str,
-                    &fan_name,
-                    &value,
-                    is_backfill,
-                )
-                .await?;
-                if !is_backfill {
-                    let is_muted = chat_mute == Some(true)
-                        || store.is_fan_muted(model_id, fan_id_str).await;
-                    let max_msg_id = if is_muted {
-                        0
-                    } else {
-                        let creator_of_id = store
-                            .get_model(model_id)
-                            .await
-                            .ok()
-                            .and_then(|model| model.of_user_id);
-                        let (max_id, thread_msgs) = extract_thread_messages(
-                            creator_of_id.as_deref(),
-                            fan_id_str,
-                            &fan_name,
-                            &value,
-                        );
-                        candidates.extend(thread_msgs);
-                        max_id
-                    };
-                    NotificationBatch {
-                        source: BatchSource::ChatThread { max_msg_id },
-                        candidates,
-                    }
-                } else {
-                    NotificationBatch::empty()
-                }
-            } else {
-                NotificationBatch::empty()
-            };
+            if let Some(fan_id_str) = fan_id.as_deref() {
+                store_chat_ppvs(store, model_id, fan_id_str, &value, is_backfill).await?;
+            }
             IngestOutcome {
                 kind,
                 unauthorized: false,
                 earnings: None,
                 fan_id,
-                notifications,
                 dropper_activity_changed: arrival_added,
                 model_data_changed: false,
             }
@@ -429,57 +256,28 @@ pub async fn ingest_body(
         CaptureKind::Subscriber => {
             let (fan_id, arrival_added) =
                 apply_subscriber_payload(store, model_id, url, &value).await?;
-            let notifications = if is_chats_inbox_url(url) {
-                let creator_of_id = store
-                    .get_model(model_id)
-                    .await
-                    .ok()
-                    .and_then(|model| model.of_user_id);
-                let (max_msg_id, candidates) =
-                    extract_inbox_events(creator_of_id.as_deref(), &value);
-                NotificationBatch {
-                    source: BatchSource::Inbox { max_msg_id },
-                    candidates,
-                }
-            } else {
-                NotificationBatch::empty()
-            };
             IngestOutcome {
                 kind,
                 unauthorized: false,
                 earnings: None,
                 fan_id,
-                notifications,
                 dropper_activity_changed: arrival_added,
                 model_data_changed: false,
             }
         }
-        CaptureKind::Notifications => {
+        CaptureKind::SubscriptionFeed => {
             let arrival_added =
                 save_subscription_notifications(store, model_id, url, &value).await?;
-            let sale_candidates = crate::notifications::extract_sales_from_notifications_payload(&value);
-            let notifications = if sale_candidates.is_empty() {
-                NotificationBatch::empty()
-            } else {
-                NotificationBatch {
-                    source: BatchSource::WebSocket,
-                    candidates: sale_candidates,
-                }
-            };
             IngestOutcome {
                 kind,
                 unauthorized: false,
                 earnings: None,
                 fan_id: None,
-                notifications,
                 dropper_activity_changed: arrival_added,
                 model_data_changed: false,
             }
         }
-        CaptureKind::Publication
-        | CaptureKind::CreatorPosts
-        | CaptureKind::LiveEvent
-        | CaptureKind::ChatMute => {
+        CaptureKind::Publication | CaptureKind::CreatorPosts => {
             unreachable!()
         }
     };
@@ -532,7 +330,6 @@ async fn apply_subscriber_payload(
     url: &str,
     value: &Value,
 ) -> Result<(Option<String>, bool), DbError> {
-    let from_muted_filter = url.contains("_cf_muted_list=1");
     if let Some(list) = value
         .get("list")
         .or_else(|| value.get("users"))
@@ -540,12 +337,8 @@ async fn apply_subscriber_payload(
         .and_then(Value::as_array)
         .or_else(|| value.as_array())
     {
-        let mut items: Vec<(&Value, Option<bool>)> = Vec::with_capacity(list.len());
+        let mut items: Vec<&Value> = Vec::with_capacity(list.len());
         for item in list {
-            let item_mute = item
-                .as_object()
-                .and_then(extract_mute_flag)
-                .or(if from_muted_filter { Some(true) } else { None });
             let fan = item
                 .get("withUser")
                 .filter(|user| user.is_object())
@@ -562,20 +355,18 @@ async fn apply_subscriber_payload(
                     }
                 });
             if let Some(fan) = fan {
-                items.push((fan, item_mute));
+                items.push(fan);
             }
         }
         return apply_subscribers_batch(store, model_id, &items).await;
     }
     if value.get("id").is_some() {
-        let mute = value.as_object().and_then(extract_mute_flag);
-        return apply_subscribers_batch(store, model_id, &[(value, mute)]).await;
+        return apply_subscribers_batch(store, model_id, &[value]).await;
     }
     if let Some(object) = value.as_object() {
-        let items: Vec<(&Value, Option<bool>)> = object
+        let items: Vec<&Value> = object
             .values()
             .filter(|item| item.get("id").is_some())
-            .map(|item| (item, item.as_object().and_then(extract_mute_flag)))
             .collect();
         if !items.is_empty() {
             let (last, added) = apply_subscribers_batch(store, model_id, &items).await?;
@@ -590,7 +381,7 @@ async fn apply_subscriber_payload(
 async fn apply_subscribers_batch(
     store: &SupabaseStore,
     model_id: &str,
-    values: &[(&Value, Option<bool>)],
+    values: &[&Value],
 ) -> Result<(Option<String>, bool), DbError> {
     let mut fans = Vec::with_capacity(values.len());
     let mut arrivals = Vec::new();
@@ -604,13 +395,10 @@ async fn apply_subscribers_batch(
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty());
 
-    for (value, outer_mute) in values {
-        let Some((mut fan, arrived)) = extract_subscriber_upsert(value) else {
+    for value in values {
+        let Some((fan, arrived)) = extract_subscriber_upsert(value) else {
             continue;
         };
-        if outer_mute.is_some() {
-            fan.is_muted = *outer_mute;
-        }
         if let Some(arrived_at) = arrived {
             if creator_of_id.as_deref() != Some(fan.of_fan_id.as_str()) {
                 arrivals.push((fan.of_fan_id.clone(), arrived_at));
@@ -726,95 +514,26 @@ fn extract_subscriber_upsert(value: &Value) -> Option<(FanUpsertOwned, Option<St
             highest_spend: data.and_then(|item| {
                 first_number(item, &["highestSumm", "maxSumm", "biggestSumm", "highestPurchase"])
             }),
-            is_muted: extract_mute_flag(object),
         },
         arrived,
     ))
-}
-
-pub(crate) fn extract_mute_flag(object: &serde_json::Map<String, Value>) -> Option<bool> {
-    for key in [
-        "isMutedNotifications",
-        "isMuted",
-        "is_muted",
-        "muteNotifications",
-        "notificationsMuted",
-        "isChatMuted",
-    ] {
-        if let Some(flag) = object.get(key).and_then(bool_value) {
-            return Some(flag);
-        }
-    }
-    if let Some(states) = object.get("listsStates").and_then(Value::as_array) {
-        for state in states {
-            let Some(name) = state.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let norm = name.trim().to_lowercase();
-            let is_mute_list = matches!(
-                norm.as_str(),
-                "muted"
-                    | "mute"
-                    | "silenciados"
-                    | "silenciado"
-                    | "silenciadas"
-                    | "muted notifications"
-            );
-            if is_mute_list && state.get("hasUser").and_then(bool_value) == Some(true) {
-                return Some(true);
-            }
-        }
-    }
-    None
-}
-
-fn mute_target_fan_id(url: &str) -> Option<String> {
-    let parsed = tauri::Url::parse(url).ok()?;
-    let segments: Vec<&str> = parsed.path().split('/').filter(|part| !part.is_empty()).collect();
-    if segments.len() >= 5
-        && segments[0] == "api2"
-        && segments[1] == "v2"
-        && (segments[2] == "chats" || segments[2] == "users")
-    {
-        return numeric_id(segments[3]);
-    }
-    None
-}
-
-fn infer_mute_from_url(url: &str) -> bool {
-    let Ok(parsed) = tauri::Url::parse(url) else {
-        return true;
-    };
-    let path_lower = parsed.path().to_ascii_lowercase();
-    if path_lower.ends_with("/unmute") {
-        return false;
-    }
-    if let Some(method) = query_value(url, "_cf_method") {
-        if method.eq_ignore_ascii_case("DELETE") {
-            return false;
-        }
-    }
-    true
 }
 
 async fn store_chat_ppvs(
     store: &SupabaseStore,
     model_id: &str,
     fan_id: &str,
-    fan_name: &str,
     value: &Value,
     is_backfill: bool,
-) -> Result<Vec<CandidateEvent>, DbError> {
+) -> Result<(), DbError> {
     let Some(list) = value.get("list").and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
 
     struct PendingTip {
         msg_id: String,
         amount: f64,
         created_at: String,
-        text: String,
-        sender_hint: String,
     }
     struct PendingPpv {
         msg_id: String,
@@ -836,19 +555,7 @@ async fn store_chat_ppvs(
             let Some(of_message_id) = object.get("id").and_then(value_id) else {
                 continue;
             };
-            let created_at = message_created_at(object).to_owned();
-            let text = object
-                .get("text")
-                .or_else(|| object.get("tipText"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let sender_hint = object
-                .get("fromUser")
-                .and_then(Value::as_object)
-                .map(user_display_hint)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| fan_name.to_owned());
+            let created_at = message_created_at(object);
             tip_db_rows.push((
                 fan_id.to_owned(),
                 of_message_id.clone(),
@@ -859,8 +566,6 @@ async fn store_chat_ppvs(
                 msg_id: of_message_id,
                 amount,
                 created_at,
-                text,
-                sender_hint,
             });
             continue;
         }
@@ -874,7 +579,7 @@ async fn store_chat_ppvs(
             continue;
         };
         let purchased = object.get("isOpened").and_then(bool_value) == Some(true);
-        let created_at = message_created_at(object).to_owned();
+        let created_at = message_created_at(object);
         ppv_db_rows.push((
             fan_id.to_owned(),
             of_message_id.clone(),
@@ -897,231 +602,87 @@ async fn store_chat_ppvs(
     let inserted_tips = inserted_tips_res.unwrap_or_default();
     let ppv_states = ppv_res.unwrap_or_default();
 
-    let mut events = Vec::new();
-    if !is_backfill {
-        for tip in pending_tips {
-            if inserted_tips.contains(&tip.msg_id) {
-                events.push(CandidateEvent::Sale {
-                    sale_kind: SaleKind::Tip,
-                    of_event_id: tip.msg_id,
-                    of_fan_id: fan_id.to_owned(),
-                    fan_name: tip.sender_hint,
-                    gross_amount: tip.amount,
-                    net_amount: net_from_gross(tip.amount),
-                    preview: tip.text,
-                    created_at: tip.created_at,
-                    live_transition: false,
-                });
-            }
-        }
-        for ppv in pending_ppvs {
-            let Some(res) = ppv_states.get(&ppv.msg_id) else {
-                continue;
+    if !is_backfill && store.active_chatter_id().is_some() {
+        if let Ok(model) = store.get_model(model_id).await {
+            let external_key = if model.partition_id.trim().is_empty() {
+                String::new()
+            } else {
+                format!("partition:{}", model.partition_id.trim())
             };
-            if res.existed {
-                if !res.prev_purchased && ppv.purchased {
-                    events.push(CandidateEvent::Sale {
-                        sale_kind: SaleKind::Ppv,
-                        of_event_id: ppv.msg_id,
-                        of_fan_id: fan_id.to_owned(),
-                        fan_name: fan_name.to_owned(),
-                        gross_amount: ppv.price,
-                        net_amount: net_from_gross(ppv.price),
-                        preview: format!("PPV desbloqueado (${:.2})", ppv.price),
-                        created_at: ppv.created_at,
-                        live_transition: true,
-                    });
+            if !external_key.is_empty() {
+                let now_iso = crate::supabase::utc_now();
+                for tip in pending_tips {
+                    if inserted_tips.contains(&tip.msg_id) {
+                        let recorded_at = if tip.created_at.trim().is_empty() {
+                            &now_iso
+                        } else {
+                            &tip.created_at
+                        };
+                        let source_id = format!("sale:tip:{model_id}:{}", tip.msg_id);
+                        let _ = store
+                            .record_employee_sale(
+                                &external_key,
+                                fan_id,
+                                tip.amount,
+                                net_from_gross(tip.amount),
+                                "tip",
+                                recorded_at,
+                                &source_id,
+                                "America/Caracas",
+                            )
+                            .await;
+                    }
                 }
-            } else if ppv.purchased {
-                events.push(CandidateEvent::Sale {
-                    sale_kind: SaleKind::Ppv,
-                    of_event_id: ppv.msg_id,
-                    of_fan_id: fan_id.to_owned(),
-                    fan_name: fan_name.to_owned(),
-                    gross_amount: ppv.price,
-                    net_amount: net_from_gross(ppv.price),
-                    preview: format!("PPV comprado (${:.2})", ppv.price),
-                    created_at: ppv.created_at,
-                    live_transition: false,
-                });
+                for ppv in pending_ppvs {
+                    let Some(res) = ppv_states.get(&ppv.msg_id) else {
+                        continue;
+                    };
+                    let should_record = if res.existed {
+                        !res.prev_purchased && ppv.purchased
+                    } else {
+                        ppv.purchased
+                    };
+                    if should_record {
+                        let recorded_at = if res.existed || ppv.created_at.trim().is_empty() {
+                            &now_iso
+                        } else {
+                            &ppv.created_at
+                        };
+                        let source_id = format!("sale:ppv:{model_id}:{}", ppv.msg_id);
+                        let _ = store
+                            .record_employee_sale(
+                                &external_key,
+                                fan_id,
+                                ppv.price,
+                                net_from_gross(ppv.price),
+                                "ppv",
+                                recorded_at,
+                                &source_id,
+                                "America/Caracas",
+                            )
+                            .await;
+                    }
+                }
             }
         }
     }
-    Ok(events)
+    Ok(())
 }
 
-fn is_chats_inbox_url(url: &str) -> bool {
-    if url.contains("_cf_muted_list=1") {
-        return false;
-    }
-    tauri::Url::parse(url)
-        .map(|parsed| parsed.path() == "/api2/v2/chats")
-        .unwrap_or(false)
-}
-
-fn user_display_hint(user: &serde_json::Map<String, Value>) -> String {
-    if let Some(name) = user
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return name.to_owned();
-    }
-    if let Some(username) = user
-        .get("username")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return format!("@{username}");
-    }
-    String::new()
-}
-
-fn extract_thread_messages(
-    creator_of_id: Option<&str>,
-    fan_id: &str,
-    fan_name: &str,
-    value: &Value,
-) -> (u64, Vec<CandidateEvent>) {
-    let Some(list) = value.get("list").and_then(Value::as_array) else {
-        return (0, Vec::new());
-    };
-    let creator_id = creator_of_id.map(str::trim).filter(|s| !s.is_empty());
-    let mut max_msg_id = 0_u64;
-    let mut out = Vec::new();
-    for item in list {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(of_message_id) = obj.get("id").and_then(value_id) else {
-            continue;
-        };
-        if let Some(n) = parse_numeric_id(&of_message_id) {
-            max_msg_id = max_msg_id.max(n);
-        }
-        if chat_tip_amount(obj).is_some() {
-            continue;
-        }
-        if obj.get("price").and_then(number_value).unwrap_or(0.0) > 0.0 {
-            continue;
-        }
-        let (from_id, from_label) = extract_user_ref(obj.get("fromUser"));
-        let Some(from_id) = from_id else {
-            continue;
-        };
-        if let Some(cid) = creator_id {
-            if cid == from_id {
-                continue;
-            }
-        } else if from_id != fan_id {
-            continue;
-        }
-        let sender_name = if !from_label.is_empty() {
-            from_label
-        } else {
-            fan_name.to_owned()
-        };
-        let text = obj
-            .get("text")
-            .or_else(|| obj.get("rawText"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let created_at = message_created_at(obj).to_owned();
-        out.push(CandidateEvent::IncomingMessage {
-            of_message_id,
-            of_fan_id: fan_id.to_owned(),
-            fan_name: sender_name,
-            preview: text.to_owned(),
-            created_at,
-        });
-    }
-    (max_msg_id, out)
-}
-
-fn extract_inbox_events(creator_of_id: Option<&str>, value: &Value) -> (u64, Vec<CandidateEvent>) {
-    let Some(list) = value.get("list").and_then(Value::as_array) else {
-        return (0, Vec::new());
-    };
-    let creator_id = creator_of_id.map(str::trim).filter(|s| !s.is_empty());
-    let mut max_msg_id = 0_u64;
-    let mut out = Vec::new();
-    for chat in list {
-        let Some(chat_obj) = chat.as_object() else {
-            continue;
-        };
-        let (with_id, with_label) = extract_user_ref(chat_obj.get("withUser"));
-        let fan_id = with_id.unwrap_or_default();
-        let chat_muted = extract_mute_flag(chat_obj) == Some(true)
-            || chat_obj
-                .get("withUser")
-                .and_then(Value::as_object)
-                .and_then(extract_mute_flag)
-                == Some(true);
-        let Some(last_msg) = chat_obj.get("lastMessage").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(of_message_id) = last_msg.get("id").and_then(value_id) else {
-            continue;
-        };
-        if !chat_muted {
-            if let Some(n) = parse_numeric_id(&of_message_id) {
-                max_msg_id = max_msg_id.max(n);
-            }
-        }
-        let (from_id, from_label) = extract_user_ref(last_msg.get("fromUser"));
-        let fan_name = if !with_label.is_empty() {
-            with_label
-        } else {
-            from_label
-        };
-        let from_is_creator = match (creator_id, from_id.as_deref()) {
-            (Some(cid), Some(fid)) => cid == fid,
-            (None, Some(fid)) if !fan_id.is_empty() => fid != fan_id,
-            _ => last_msg.get("isFromQueue").and_then(bool_value) == Some(true),
-        };
-        if from_is_creator {
-            continue;
-        }
-        let created_at = message_created_at(last_msg).to_owned();
-        let text = last_msg
-            .get("text")
-            .or_else(|| last_msg.get("rawText"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if let Some(amount) = chat_tip_amount(last_msg) {
-            out.push(CandidateEvent::Sale {
-                sale_kind: SaleKind::Tip,
-                of_event_id: of_message_id,
-                of_fan_id: fan_id,
-                fan_name,
-                gross_amount: amount,
-                net_amount: net_from_gross(amount),
-                preview: text.to_owned(),
-                created_at,
-                live_transition: false,
-            });
-        } else if !chat_muted && from_id.is_some() {
-            out.push(CandidateEvent::IncomingMessage {
-                of_message_id,
-                of_fan_id: fan_id,
-                fan_name,
-                preview: text.to_owned(),
-                created_at,
-            });
-        }
-    }
-    (max_msg_id, out)
-}
-
-fn message_created_at(object: &serde_json::Map<String, Value>) -> &str {
+fn message_created_at(object: &serde_json::Map<String, Value>) -> String {
     object
         .get("createdAt")
         .or_else(|| object.get("created_at"))
-        .and_then(Value::as_str)
-        .filter(|stamp| !stamp.is_empty())
-        .unwrap_or("1970-01-01T00:00:00Z")
+        .and_then(timestamp_text)
+        .unwrap_or_default()
+}
+
+fn timestamp_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn chat_tip_amount(object: &serde_json::Map<String, Value>) -> Option<f64> {
@@ -1294,6 +855,24 @@ fn fan_arrived_at(object: &serde_json::Map<String, Value>) -> Option<String> {
     None
 }
 
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
 fn is_subscription_notification(
     item: &serde_json::Map<String, Value>,
     subscribed_tab: bool,
@@ -1314,7 +893,7 @@ fn is_subscription_notification(
         .or_else(|| item.get("description"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let text_str = crate::notifications::strip_html_preview(raw_text).to_lowercase();
+    let text_str = strip_html_tags(raw_text).to_lowercase();
 
     let is_negative = kind_str.contains("unsubscrib")
         || kind_str.contains("expir")
@@ -1461,61 +1040,6 @@ async fn save_subscription_notifications(
     );
     let _ = fan_res;
     Ok(arrival_res.unwrap_or(false))
-}
-
-fn extract_live_ws_sub_arrivals(
-    creator_of_id: Option<&str>,
-    body: &str,
-) -> Vec<(String, String)> {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
-    let Some(root) = value.as_object() else {
-        return Vec::new();
-    };
-    let creator_id = creator_of_id.map(str::trim).filter(|id| !id.is_empty());
-    let mut out = Vec::new();
-    let inspect = |obj: &serde_json::Map<String, Value>, force_sub: bool| -> Option<(String, String)> {
-        if !force_sub && !is_subscription_notification(obj, false) {
-            return None;
-        }
-        let fan_id = notification_fan_id(obj).or_else(|| {
-            if force_sub {
-                obj.get("id")
-                    .and_then(value_id)
-                    .map(|id| numeric_id(&id).unwrap_or(id))
-            } else {
-                None
-            }
-        })?;
-        if creator_id == Some(fan_id.as_str()) {
-            return None;
-        }
-        let arrived_at =
-            notification_arrived_at(obj).unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-        Some((fan_id, arrived_at))
-    };
-
-    for key in ["new_notification", "notification", "toast"] {
-        if let Some(obj) = root.get(key).and_then(Value::as_object) {
-            if let Some(found) = inspect(obj, false) {
-                out.push(found);
-            }
-        }
-    }
-    for key in ["new_subscriber", "subscribed"] {
-        if let Some(obj) = root.get(key).and_then(Value::as_object) {
-            if let Some(found) = inspect(obj, true) {
-                out.push(found);
-            }
-        }
-    }
-    if out.is_empty() && is_subscription_notification(root, false) {
-        if let Some(found) = inspect(root, false) {
-            out.push(found);
-        }
-    }
-    out
 }
 
 fn spend_stamp(
@@ -2108,7 +1632,6 @@ pub async fn ingest_observation(
                     official_spend: official,
                     last_spend_at: profile.last_spend_at.clone(),
                     highest_spend: profile.highest_spend,
-                    is_muted: None,
                 }],
             )
             .await?;
@@ -2448,10 +1971,10 @@ mod tests {
     }
 
     #[test]
-    fn classifies_and_extracts_subscription_notifications_and_ws_events() {
+    fn classifies_and_extracts_subscription_arrivals() {
         assert_eq!(
             classify_url("https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed"),
-            Some(CaptureKind::Notifications)
+            Some(CaptureKind::SubscriptionFeed)
         );
         let payload = json!({
             "list": [
@@ -2498,21 +2021,6 @@ mod tests {
         assert_eq!(arrivals[1].1, "2026-11-27T00:15:00+00:00");
         assert_eq!(fans.len(), 1);
         assert_eq!(fans[0].of_fan_id, "404982216");
-
-        let ws_body = json!({
-            "new_notification": {
-                "id": "900099",
-                "type": "subscribed",
-                "text": "subscribed to your profile!",
-                "createdAt": "2026-11-27T04:31:00+00:00",
-                "user": { "id": 404982216, "username": "u404982216" }
-            }
-        })
-        .to_string();
-        let ws_arrivals = extract_live_ws_sub_arrivals(Some("100"), &ws_body);
-        assert_eq!(ws_arrivals.len(), 1);
-        assert_eq!(ws_arrivals[0].0, "404982216");
-        assert_eq!(ws_arrivals[0].1, "2026-11-27T04:31:00+00:00");
     }
 
     #[test]
@@ -2548,78 +2056,5 @@ mod tests {
             }
         });
         assert_eq!(fan_arrived_at(outgoing_only.as_object().unwrap()), None);
-    }
-
-    #[test]
-    fn suppresses_inbox_messages_for_muted_fans_and_classifies_mute_urls() {
-        assert_eq!(
-            classify_url("https://onlyfans.com/api2/v2/chats/884422/mute?_cf_method=POST"),
-            Some(CaptureKind::ChatMute)
-        );
-        assert_eq!(
-            classify_url("https://onlyfans.com/api2/v2/chats/884422/unmute?_cf_method=POST"),
-            Some(CaptureKind::ChatMute)
-        );
-        assert!(infer_mute_from_url(
-            "https://onlyfans.com/api2/v2/chats/884422/mute?_cf_method=POST"
-        ));
-        assert!(!infer_mute_from_url(
-            "https://onlyfans.com/api2/v2/chats/884422/mute?_cf_method=DELETE"
-        ));
-        assert!(!infer_mute_from_url(
-            "https://onlyfans.com/api2/v2/chats/884422/unmute?_cf_method=POST"
-        ));
-
-        let inbox = json!({
-            "list": [
-                {
-                    "isMutedNotifications": true,
-                    "withUser": { "id": 884422, "name": "Muted Fan", "username": "mutedfan" },
-                    "lastMessage": {
-                        "id": 9001,
-                        "text": "hola",
-                        "createdAt": "2026-11-27T20:00:00+00:00",
-                        "fromUser": { "id": 884422, "username": "mutedfan" }
-                    }
-                },
-                {
-                    "isMutedNotifications": false,
-                    "withUser": {
-                        "id": 884423,
-                        "name": "Silenciado Lista",
-                        "username": "listmuted",
-                        "listsStates": [
-                            { "name": "Silenciados", "hasUser": true }
-                        ]
-                    },
-                    "lastMessage": {
-                        "id": 9002,
-                        "text": "mensaje silenciado por lista",
-                        "createdAt": "2026-11-27T20:01:00+00:00",
-                        "fromUser": { "id": 884423, "username": "listmuted" }
-                    }
-                },
-                {
-                    "isMutedNotifications": false,
-                    "withUser": { "id": 884424, "name": "Active Fan", "username": "activefan" },
-                    "lastMessage": {
-                        "id": 9003,
-                        "text": "hola activa",
-                        "createdAt": "2026-11-27T20:02:00+00:00",
-                        "fromUser": { "id": 884424, "username": "activefan" }
-                    }
-                }
-            ]
-        });
-        // Note: chat 2 has explicit isMutedNotifications=false on chat_obj, while withUser has listsStates Silenciados=true!
-        let (max_id, events) = extract_inbox_events(Some("100"), &inbox);
-        assert_eq!(max_id, 9003);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            CandidateEvent::IncomingMessage { of_fan_id, .. } => {
-                assert_eq!(of_fan_id, "884424");
-            }
-            _ => panic!("expected incoming message from active fan only"),
-        }
     }
 }

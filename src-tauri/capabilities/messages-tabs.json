@@ -13,6 +13,10 @@
     "allow-set-insights-open",
     "allow-open-messages",
     "allow-select-message-tab",
-    "allow-close-message-tab"
+    "allow-close-message-tab",
+    "allow-ingest-of-notification-batch",
+    "allow-reset-model-notif-state",
+    "allow-toggle-mute-fan",
+    "allow-get-muted-fans"
   ]
 }

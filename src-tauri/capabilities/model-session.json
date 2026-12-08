@@ -8,7 +8,8 @@
     "urls": ["https://onlyfans.com/*", "https://*.onlyfans.com/*"]
   },
   "permissions": [
-    "allow-ingest-of-response",
+    "allow-ingest-of-notification-batch",
+    "allow-reset-model-notif-state",
     "allow-fan-selected",
     "allow-download-vault-media",
     "allow-list-vault-media",

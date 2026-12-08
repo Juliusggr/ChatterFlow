@@ -10,10 +10,9 @@
     "allow-get-models",
     "allow-open-messages",
     "allow-select-message-tab",
-    "allow-get-recent-notifications",
-    "allow-clear-notifications",
-    "allow-dismiss-notification",
-    "allow-open-incoming-chat",
-    "allow-set-insights-open"
+    "allow-set-insights-open",
+    "allow-ingest-of-notification-batch",
+    "allow-toggle-mute-fan",
+    "allow-get-muted-fans"
   ]
 }

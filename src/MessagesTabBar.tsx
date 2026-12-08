@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
-import { DollarSign, PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   closeMessageTab,
   getMessageTabs,
@@ -9,28 +9,22 @@ import {
   selectMessageTab,
   setInsightsOpen,
   setMessageBarPlacement,
-  type AppNotification,
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
-import { startSaleRecording } from "./saleRecording";
-import { avatarColor, formatMoney, initials, modelLabel, type Model } from "./types";
+import { avatarColor, initials, modelLabel, type Model } from "./types";
 
 const EMPTY_TABS: MessageTabsState = {
   openModelIds: [],
   activeModelId: null,
   barPlacement: "top",
   insightsOpen: true,
-  unreadCounts: {},
 };
 
 export function MessagesTabBar() {
   const [models, setModels] = useState<Model[]>([]);
   const [tabs, setTabs] = useState<MessageTabsState>(EMPTY_TABS);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [recentSales, setRecentSales] = useState<Record<string, number>>({});
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
 
   const reload = useCallback(async () => {
     try {
@@ -48,21 +42,7 @@ export function MessagesTabBar() {
 
   useEffect(() => {
     let alive = true;
-    let stop = () => {};
-    void startSaleRecording(() => modelsRef.current).then((unlisten) => {
-      if (alive) stop = unlisten;
-      else unlisten();
-    });
-    return () => {
-      alive = false;
-      stop();
-    };
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
     const stops: Array<() => void> = [];
-    const saleTimers = new Map<string, number>();
 
     void listen<MessageTabsState>("message-tabs-changed", (event) => {
       if (!alive) return;
@@ -72,44 +52,9 @@ export function MessagesTabBar() {
           activeModelId: event.payload.activeModelId ?? null,
           barPlacement: event.payload.barPlacement ?? "top",
           insightsOpen: event.payload.insightsOpen ?? true,
-          unreadCounts: event.payload.unreadCounts ?? {},
         });
       } else {
         void reload();
-      }
-    }).then((stop) => {
-      if (alive) stops.push(stop);
-      else stop();
-    });
-
-    void listen<Record<string, number>>("unread-counts-changed", (event) => {
-      if (!alive || !event.payload) return;
-      setTabs((prev) => ({ ...prev, unreadCounts: event.payload }));
-    }).then((stop) => {
-      if (alive) stops.push(stop);
-      else stop();
-    });
-
-    void listen<AppNotification>("cf-notification", (event) => {
-      if (!alive || !event.payload) return;
-      const item = event.payload;
-      if ((item.kind === "ppv" || item.kind === "tip") && item.amount != null) {
-        const modelId = item.modelId;
-        const amount = item.amount;
-        setRecentSales((prev) => ({ ...prev, [modelId]: amount }));
-        const prevTimer = saleTimers.get(modelId);
-        if (prevTimer) window.clearTimeout(prevTimer);
-        const timer = window.setTimeout(() => {
-          saleTimers.delete(modelId);
-          if (alive) {
-            setRecentSales((prev) => {
-              const copy = { ...prev };
-              delete copy[modelId];
-              return copy;
-            });
-          }
-        }, 9000);
-        saleTimers.set(modelId, timer);
       }
     }).then((stop) => {
       if (alive) stops.push(stop);
@@ -126,8 +71,6 @@ export function MessagesTabBar() {
     return () => {
       alive = false;
       stops.forEach((stop) => stop());
-      saleTimers.forEach((t) => window.clearTimeout(t));
-      saleTimers.clear();
     };
   }, [reload]);
 
@@ -187,8 +130,6 @@ export function MessagesTabBar() {
             const model = modelById.get(id);
             const label = model ? modelLabel(model) : `Modelo #${id}`;
             const active = tabs.activeModelId === id;
-            const unread = tabs.unreadCounts?.[id] ?? 0;
-            const saleFlash = recentSales[id];
             const tip = model?.username ? `${label} (@${model.username})` : label;
             return (
               <div key={id} className="group relative">
@@ -204,19 +145,6 @@ export function MessagesTabBar() {
                   }}
                 >
                   <TabAvatar model={model} id={id} label={label} size={40} />
-                  {saleFlash != null ? (
-                    <span
-                      className="absolute -bottom-1 left-1/2 -translate-x-1/2 rounded-full px-1 text-[9px] font-bold"
-                      style={{ background: "var(--success)", color: "#fff" }}
-                    >
-                      <DollarSign size={8} className="inline" />
-                      {formatMoney(saleFlash).replace("$", "")}
-                    </span>
-                  ) : unread > 0 ? (
-                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white" style={{ background: "var(--brand-500)" }}>
-                      {unread > 99 ? "99+" : unread}
-                    </span>
-                  ) : null}
                 </button>
                 <button
                   type="button"
@@ -299,8 +227,6 @@ export function MessagesTabBar() {
         const model = modelById.get(id);
         const label = model ? modelLabel(model) : `Modelo #${id}`;
         const active = tabs.activeModelId === id;
-        const unread = tabs.unreadCounts?.[id] ?? 0;
-        const saleFlash = recentSales[id];
 
         return (
           <div
@@ -320,9 +246,7 @@ export function MessagesTabBar() {
             style={{
               background: active ? "var(--nav-active-bg)" : "transparent",
               color: active ? "#fff" : "var(--nav-muted)",
-              borderTop: saleFlash != null
-                ? "2px solid var(--success)"
-                : active
+              borderTop: active
                 ? "2px solid var(--brand-500)"
                 : "2px solid transparent",
               borderLeft: active ? "1px solid var(--nav-border)" : "1px solid transparent",
@@ -331,19 +255,6 @@ export function MessagesTabBar() {
           >
             <TabAvatar model={model} id={id} label={label} />
             <span className="truncate">{label}</span>
-
-            {saleFlash != null ? (
-              <span
-                className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-bold"
-                style={{ background: "var(--success)", color: "#fff" }}
-              >
-                +{formatMoney(saleFlash)}
-              </span>
-            ) : unread > 0 ? (
-              <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-bold text-white" style={{ background: "var(--brand-500)" }}>
-                {unread > 99 ? "99+" : unread}
-              </span>
-            ) : null}
 
             <button
               type="button"

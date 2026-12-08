@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-muted-fans"
+description = "Enables the get_muted_fans command without any pre-configured scope."
+commands.allow = ["get_muted_fans"]
+
+[[permission]]
+identifier = "deny-get-muted-fans"
+description = "Denies the get_muted_fans command without any pre-configured scope."
+commands.deny = ["get_muted_fans"]

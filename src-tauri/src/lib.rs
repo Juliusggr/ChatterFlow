@@ -1,4 +1,5 @@
 mod commands;
+mod notif_logger;
 mod notifications;
 mod of_api;
 mod sessions;
@@ -14,10 +15,13 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            let app_log_dir = app.path().app_log_dir()?;
             app.manage(supabase::SupabaseStore::new());
             app.manage(sessions::SyncBus::new());
-            app.manage(notifications::NotificationBus::new());
+            app.manage(notifications::NotifEngine::new(app_data_dir, app_log_dir));
             sessions::warm_session_environment(app.handle());
+            notifications::start_notification_poller(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -39,15 +43,13 @@ pub fn run() {
             commands::set_insights_open,
             commands::select_message_tab,
             commands::close_message_tab,
-            commands::get_recent_notifications,
-            commands::clear_notifications,
-            commands::dismiss_notification,
-            commands::open_incoming_chat,
-            commands::set_notification_delivery,
+            commands::ingest_of_notification_batch,
+            commands::toggle_mute_fan,
+            commands::get_muted_fans,
+            commands::reset_model_notif_state,
             commands::fan_selected,
             commands::delete_model,
             commands::sync_model_data,
-            commands::ingest_of_response,
             of_api::of_api_bridge_reply,
             commands::list_vault_media,
             commands::download_vault_media,

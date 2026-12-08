@@ -18,7 +18,6 @@ pub const ONLYFANS_NET_RATIO: f64 = 0.8;
 
 const MODELS_LIST_TTL: Duration = Duration::from_secs(5);
 const BALANCE_TOUCH_INTERVAL: Duration = Duration::from_secs(45);
-const PRUNE_INTERVAL_SECS: u64 = 1800;
 
 static PARTITION_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -207,34 +206,6 @@ pub struct FanUpsertOwned {
     pub official_spend: bool,
     pub last_spend_at: Option<String>,
     pub highest_spend: Option<f64>,
-    pub is_muted: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NotifyStateRow {
-    pub last_seen_message_id: String,
-    pub last_message_timestamp: Option<String>,
-    pub unread_count: i64,
-    pub inbox_seeded: bool,
-    pub transactions_seeded: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotificationRow {
-    pub id: String,
-    pub model_id: String,
-    pub kind: String,
-    pub model_name: String,
-    pub model_username: String,
-    pub model_avatar: Option<String>,
-    pub of_fan_id: String,
-    pub fan_name: String,
-    #[serde(default, deserialize_with = "de_opt_f64")]
-    pub amount: Option<f64>,
-    #[serde(default, deserialize_with = "de_opt_f64")]
-    pub net_amount: Option<f64>,
-    pub preview: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -381,11 +352,7 @@ pub struct SupabaseStore {
     models_cache: RwLock<ModelsCache>,
     seen_publications: Mutex<HashSet<(String, String, bool)>>,
     seen_arrivals: Mutex<HashSet<(String, String)>>,
-    fan_labels: RwLock<HashMap<(String, String), (String, String)>>,
-    muted_fans: RwLock<HashMap<String, HashSet<String>>>,
-    muted_loaded: Mutex<HashSet<String>>,
     recorded_sale_keys: Mutex<HashSet<String>>,
-    last_prune_epoch: AtomicU64,
 }
 
 impl SupabaseStore {
@@ -405,11 +372,7 @@ impl SupabaseStore {
             models_cache: RwLock::new(ModelsCache::default()),
             seen_publications: Mutex::new(HashSet::new()),
             seen_arrivals: Mutex::new(HashSet::new()),
-            fan_labels: RwLock::new(HashMap::new()),
-            muted_fans: RwLock::new(HashMap::new()),
-            muted_loaded: Mutex::new(HashSet::new()),
             recorded_sale_keys: Mutex::new(HashSet::new()),
-            last_prune_epoch: AtomicU64::new(0),
         }
     }
 
@@ -464,18 +427,6 @@ impl SupabaseStore {
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
         self.seen_arrivals
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-        self.fan_labels
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-        self.muted_fans
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-        self.muted_loaded
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
@@ -626,17 +577,19 @@ impl SupabaseStore {
     }
 
     pub async fn get_model(&self, id: &str) -> Result<Model, DbError> {
-        if let Some(cached) = self
-            .models_cache
+        if let Some(cached) = self.cached_model(id) {
+            return Ok(cached);
+        }
+        self.fetch_model_uncached(id).await
+    }
+
+    pub fn cached_model(&self, id: &str) -> Option<Model> {
+        self.models_cache
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
             .by_id
             .get(id)
             .cloned()
-        {
-            return Ok(cached);
-        }
-        self.fetch_model_uncached(id).await
     }
 
     pub async fn fetch_model_uncached(&self, id: &str) -> Result<Model, DbError> {
@@ -1209,28 +1162,6 @@ impl SupabaseStore {
             return Ok(());
         }
 
-        // Update in-memory fan username & muted caches so notifications resolve in 0ms.
-        {
-            let mut labels = self
-                .fan_labels
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            for (fan_id, fan) in &by_id {
-                let uname = fan.username.trim();
-                if !uname.is_empty() {
-                    let entry = labels
-                        .entry((model_id.to_owned(), fan_id.clone()))
-                        .or_insert_with(|| (String::new(), String::new()));
-                    entry.1 = uname.to_owned();
-                }
-            }
-        }
-        for (fan_id, fan) in &by_id {
-            if let Some(muted) = fan.is_muted {
-                self.apply_muted_fan_in_memory(model_id, fan_id, muted);
-            }
-        }
-
         let rpc_items: Vec<Value> = by_id
             .iter()
             .map(|(of_fan_id, fan)| {
@@ -1256,7 +1187,6 @@ impl SupabaseStore {
                     "last_spend_at": fan.last_spend_at.as_deref().and_then(normalize_timestamp_rfc3339),
                     "highest_spend": fan.highest_spend.filter(|v| v.is_finite()).map(round2),
                     "lists_json": lists_json,
-                    "is_muted": fan.is_muted,
                 })
             })
             .collect();
@@ -1374,7 +1304,7 @@ impl SupabaseStore {
             return Ok((EarningStats { upserted: 0, linked: 0 }, Vec::new()));
         }
 
-        // Chart synthetic rows never emit sale notifications, so skip the pre-check SELECT for pure chart batches!
+        // Skip the pre-check SELECT for pure chart batches.
         let has_non_chart = unique
             .iter()
             .any(|item| !item.of_transaction_id.starts_with("chart:"));
@@ -1448,136 +1378,6 @@ impl SupabaseStore {
             },
             newly_inserted,
         ))
-    }
-
-    pub async fn lookup_fan_label(
-        &self,
-        model_id: &str,
-        of_fan_id: &str,
-    ) -> Result<Option<(String, String)>, DbError> {
-        let key = (model_id.to_owned(), of_fan_id.to_owned());
-        if let Some(cached) = self
-            .fan_labels
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return Ok(Some(cached));
-        }
-
-        let req = self.request(Method::GET, "fans")?.query(&[
-            ("select", "nickname,username".to_owned()),
-            ("model_id", format!("eq.{model_id}")),
-            ("of_fan_id", format!("eq.{of_fan_id}")),
-            ("limit", "1".to_owned()),
-        ]);
-        let rows: Vec<Value> = self.send_json(req).await?;
-        let found = rows.first().map(|row| {
-            (
-                row.get("nickname").and_then(Value::as_str).unwrap_or("").to_owned(),
-                row.get("username").and_then(Value::as_str).unwrap_or("").to_owned(),
-            )
-        });
-        if let Some(label) = &found {
-            self.fan_labels
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(key, label.clone());
-        }
-        Ok(found)
-    }
-
-    pub fn apply_muted_fan_in_memory(&self, model_id: &str, of_fan_id: &str, muted: bool) {
-        let clean = of_fan_id.trim().trim_start_matches(['u', 'U']);
-        if model_id.trim().is_empty() || clean.is_empty() {
-            return;
-        }
-        let mut map = self
-            .muted_fans
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if muted {
-            map.entry(model_id.to_owned())
-                .or_default()
-                .insert(clean.to_owned());
-        } else if let Some(set) = map.get_mut(model_id) {
-            set.remove(clean);
-        }
-    }
-
-    pub async fn set_fan_muted_state(&self, model_id: &str, of_fan_id: &str, muted: bool) {
-        let clean = of_fan_id.trim().trim_start_matches(['u', 'U']).to_owned();
-        if model_id.trim().is_empty() || clean.is_empty() {
-            return;
-        }
-        self.apply_muted_fan_in_memory(model_id, &clean, muted);
-        if let Ok(req) = self.request(Method::POST, "rpc/set_fan_muted") {
-            let req = req.json(&json!({
-                "p_model_id": model_id,
-                "p_of_fan_id": clean,
-                "p_muted": muted,
-            }));
-            let _ = self.send_empty(req).await;
-        }
-    }
-
-    async fn ensure_muted_fans_loaded(&self, model_id: &str) {
-        if model_id.trim().is_empty() {
-            return;
-        }
-        {
-            let loaded = self
-                .muted_loaded
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if loaded.contains(model_id) {
-                return;
-            }
-        }
-        if !self.has_session() {
-            return;
-        }
-        let model_eq = format!("eq.{model_id}");
-        if let Ok(req) = self.request(Method::GET, "fans") {
-            let req = req.query(&[
-                ("select", "of_fan_id"),
-                ("model_id", model_eq.as_str()),
-                ("is_muted", "eq.true"),
-            ]);
-            if let Ok(rows) = self.send_json::<Vec<Value>>(req).await {
-                let mut map = self
-                    .muted_fans
-                    .write()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                let set = map.entry(model_id.to_owned()).or_default();
-                for row in rows {
-                    if let Some(id) = row.get("of_fan_id").and_then(Value::as_str) {
-                        let clean = id.trim().trim_start_matches(['u', 'U']);
-                        if !clean.is_empty() {
-                            set.insert(clean.to_owned());
-                        }
-                    }
-                }
-            }
-            self.muted_loaded
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(model_id.to_owned());
-        }
-    }
-
-    pub async fn is_fan_muted(&self, model_id: &str, of_fan_id: &str) -> bool {
-        let clean = of_fan_id.trim().trim_start_matches(['u', 'U']);
-        if model_id.trim().is_empty() || clean.is_empty() {
-            return false;
-        }
-        self.ensure_muted_fans_loaded(model_id).await;
-        self.muted_fans
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(model_id)
-            .is_some_and(|set| set.contains(clean))
     }
 
     pub async fn insert_chat_tips_batch(
@@ -1697,224 +1497,6 @@ impl SupabaseStore {
         let _ = self.refresh_fan_spend_peaks(model_id).await;
 
         Ok(results)
-    }
-
-    pub async fn load_notify_state(&self, model_id: &str) -> Result<NotifyStateRow, DbError> {
-        let req = self.request(Method::GET, "account_notify_state")?.query(&[
-            (
-                "select",
-                "last_seen_message_id,last_message_timestamp,unread_count,inbox_seeded,transactions_seeded".to_owned(),
-            ),
-            ("model_id", format!("eq.{model_id}")),
-            ("limit", "1".to_owned()),
-        ]);
-        let rows: Vec<Value> = self.send_json(req).await?;
-        let Some(row) = rows.first() else {
-            return Ok(NotifyStateRow::default());
-        };
-        Ok(NotifyStateRow {
-            last_seen_message_id: row
-                .get("last_seen_message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            last_message_timestamp: row
-                .get("last_message_timestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            unread_count: row.get("unread_count").and_then(Value::as_i64).unwrap_or(0),
-            inbox_seeded: row
-                .get("inbox_seeded")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            transactions_seeded: row
-                .get("transactions_seeded")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
-    }
-
-    pub async fn save_notify_state(
-        &self,
-        model_id: &str,
-        row: &NotifyStateRow,
-    ) -> Result<(), DbError> {
-        let req = self
-            .request(Method::POST, "account_notify_state")?
-            .header("Prefer", "resolution=merge-duplicates,return=minimal")
-            .query(&[("on_conflict", "model_id")])
-            .json(&json!({
-                "model_id": model_id,
-                "last_seen_message_id": row.last_seen_message_id,
-                "last_message_timestamp": row.last_message_timestamp,
-                "unread_count": row.unread_count,
-                "inbox_seeded": row.inbox_seeded,
-                "transactions_seeded": row.transactions_seeded,
-            }));
-        self.send_empty(req).await
-    }
-
-    pub async fn claim_notified_event(
-        &self,
-        model_id: &str,
-        event_key: &str,
-        now_iso: &str,
-    ) -> Result<bool, DbError> {
-        if event_key.trim().is_empty() {
-            return Ok(false);
-        }
-        let req = self
-            .request(Method::POST, "notified_events")?
-            .header("Prefer", "resolution=ignore-duplicates,return=representation")
-            .query(&[("on_conflict", "model_id,event_key"), ("select", "event_key")])
-            .json(&json!({
-                "model_id": model_id,
-                "event_key": event_key,
-                "notified_at": now_iso,
-            }));
-        let rows: Vec<Value> = self.send_json(req).await?;
-        Ok(!rows.is_empty())
-    }
-
-    pub async fn notified_event_exists(&self, model_id: &str, event_key: &str) -> Result<bool, DbError> {
-        let key = event_key.trim();
-        if key.is_empty() {
-            return Ok(false);
-        }
-        let req = self.request(Method::GET, "notified_events")?.query(&[
-            ("select", "event_key"),
-            ("model_id", &format!("eq.{model_id}")),
-            ("event_key", &format!("eq.{key}")),
-            ("limit", "1"),
-        ]);
-        let rows: Vec<Value> = self.send_json(req).await?;
-        Ok(!rows.is_empty())
-    }
-
-    pub async fn claim_notified_events_batch(
-        &self,
-        model_id: &str,
-        event_keys: &[String],
-        now_iso: &str,
-    ) -> Result<(), DbError> {
-        let mut unique = HashSet::new();
-        let mut payload = Vec::new();
-        for key in event_keys {
-            let clean = key.trim();
-            if !clean.is_empty() && unique.insert(clean.to_owned()) {
-                payload.push(json!({
-                    "model_id": model_id,
-                    "event_key": clean,
-                    "notified_at": now_iso,
-                }));
-            }
-        }
-        if payload.is_empty() {
-            return Ok(());
-        }
-        for chunk in payload.chunks(250) {
-            let req = self
-                .request(Method::POST, "notified_events")?
-                .header("Prefer", "resolution=ignore-duplicates,return=minimal")
-                .query(&[("on_conflict", "model_id,event_key")])
-                .json(&chunk);
-            let _ = self.send_empty(req).await;
-        }
-        Ok(())
-    }
-
-    pub async fn prune_notified_events_throttled(&self, cutoff_iso: &str) {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let prev = self.last_prune_epoch.load(Ordering::Relaxed);
-        if now_secs.saturating_sub(prev) < PRUNE_INTERVAL_SECS {
-            return;
-        }
-        self.last_prune_epoch.store(now_secs, Ordering::Relaxed);
-        if let Ok(req) = self.request(Method::DELETE, "notified_events") {
-            let req = req.query(&[("notified_at", format!("lt.{cutoff_iso}"))]);
-            let _ = self.send_empty(req).await;
-        }
-    }
-
-    pub async fn insert_notification_history_batch(
-        &self,
-        items: &[NotificationRow],
-    ) -> Result<(), DbError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let req = self
-            .request(Method::POST, "notification_history")?
-            .header("Prefer", "resolution=merge-duplicates,return=minimal")
-            .query(&[("on_conflict", "id")])
-            .json(items);
-        self.send_empty(req).await
-    }
-
-    pub async fn list_recent_notifications(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<NotificationRow>, DbError> {
-        let req = self.request(Method::GET, "notification_history")?.query(&[
-            (
-                "select",
-                "id,model_id,kind,model_name,model_username,model_avatar,of_fan_id,fan_name,amount,net_amount,preview,created_at".to_owned(),
-            ),
-            ("order", "created_at.desc,id.desc".to_owned()),
-            ("limit", limit.to_string()),
-        ]);
-        self.send_json(req).await
-    }
-
-    pub async fn clear_notification_history(&self) -> Result<(), DbError> {
-        let req = self
-            .request(Method::DELETE, "notification_history")?
-            .query(&[("id", "neq.")]);
-        self.send_empty(req).await
-    }
-
-    pub async fn dismiss_notification(&self, id: &str) -> Result<(), DbError> {
-        let req = self
-            .request(Method::DELETE, "notification_history")?
-            .query(&[("id", format!("eq.{id}"))]);
-        self.send_empty(req).await
-    }
-
-    pub async fn unread_counts(&self) -> Result<HashMap<String, u32>, DbError> {
-        let req = self.request(Method::GET, "account_notify_state")?.query(&[
-            ("select", "model_id,unread_count".to_owned()),
-            ("unread_count", "gt.0".to_owned()),
-        ]);
-        let rows: Vec<Value> = self.send_json(req).await?;
-        let mut out = HashMap::new();
-        for row in rows {
-            if let (Some(id), Some(count)) = (
-                row.get("model_id").and_then(Value::as_str),
-                row.get("unread_count").and_then(Value::as_i64),
-            ) {
-                if count > 0 {
-                    out.insert(id.to_owned(), count as u32);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn clear_unread(&self, model_id: &str) -> Result<bool, DbError> {
-        let req = self
-            .request(Method::PATCH, "account_notify_state")?
-            .header("Prefer", "return=representation")
-            .query(&[
-                ("model_id", format!("eq.{model_id}")),
-                ("unread_count", "gt.0".to_owned()),
-                ("select", "model_id".to_owned()),
-            ])
-            .json(&json!({ "unread_count": 0 }));
-        let rows: Vec<Value> = self.send_json(req).await?;
-        Ok(!rows.is_empty())
     }
 
     pub async fn record_employee_sale(
@@ -2433,19 +2015,6 @@ where
         Value::Number(num) => num.as_f64().unwrap_or(0.0),
         Value::String(text) => text.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,
-    })
-}
-
-fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::Null => None,
-        Value::Number(num) => num.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
     })
 }
 

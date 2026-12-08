@@ -37,7 +37,6 @@ pub struct MessageTabsState {
     pub active_model_id: Option<String>,
     pub bar_placement: MessageBarPlacement,
     pub insights_open: bool,
-    pub unread_counts: HashMap<String, u32>,
 }
 
 impl Default for MessageTabsState {
@@ -47,7 +46,6 @@ impl Default for MessageTabsState {
             active_model_id: None,
             bar_placement: MessageBarPlacement::default(),
             insights_open: true,
-            unread_counts: HashMap::new(),
         }
     }
 }
@@ -109,43 +107,6 @@ fn forget_model_id(model_id: &str) {
         .remove(model_id);
 }
 
-fn viewing_fans() -> &'static Mutex<HashMap<String, String>> {
-    static FANS: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
-    FANS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn note_viewing_fan(model_id: &str, of_fan_id: &str) {
-    let fan = of_fan_id.trim().trim_start_matches(['u', 'U']);
-    if fan.is_empty() || model_id.trim().is_empty() {
-        return;
-    }
-    viewing_fans()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(model_id.to_owned(), fan.to_owned());
-}
-
-fn current_live_focus() -> Option<crate::notifications::LiveFocus> {
-    if !HUB_VISIBLE.load(Ordering::SeqCst) {
-        return None;
-    }
-    let active = messages_hub_state()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .active_model_id
-        .clone()?;
-    let fan = viewing_fans()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&active)
-        .cloned()
-        .unwrap_or_default();
-    Some(crate::notifications::LiveFocus {
-        model_id: active,
-        of_fan_id: fan,
-    })
-}
-
 fn place_webview(view: &tauri::Webview, x: f64, y: f64, width: f64, height: f64) {
     let _ = view.set_position(tauri::LogicalPosition::new(x, y));
     let _ = view.set_size(tauri::LogicalSize::new(width, height));
@@ -153,7 +114,7 @@ fn place_webview(view: &tauri::Webview, x: f64, y: f64, width: f64, height: f64)
 }
 
 fn park_of_webview(view: &tauri::Webview) {
-    place_webview(view, 0.0, 0.0, 1100.0, 760.0);
+    place_webview(view, -1400.0, 0.0, 1100.0, 760.0);
 }
 
 fn park_every_of_webview(app: &AppHandle) {
@@ -186,6 +147,7 @@ fn park_messages_hub(window: &tauri::Window) {
         let mut rest = hub_rest().lock().unwrap_or_else(|poison| poison.into_inner());
         rest.parked = true;
     }
+    let _ = window.unminimize();
     let _ = window.set_skip_taskbar(true);
     let _ = window.set_position(tauri::PhysicalPosition::new(-32000, -32000));
     let _ = window.show();
@@ -197,17 +159,18 @@ fn reveal_messages_hub(window: &tauri::Window) {
         let _ = window.set_position(tauri::PhysicalPosition::new(rest.x, rest.y));
         rest.parked = false;
     }
+    let _ = window.unminimize();
     let _ = window.set_skip_taskbar(false);
     let _ = window.show();
 }
 
 #[cfg(target_os = "windows")]
 const FAST_WEBVIEW_ARGS: &str =
-    "--no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=TranslateUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion";
+    "--no-first-run --no-default-browser-check --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,TranslateUI,msSmartScreenProtection --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling";
 
 #[cfg(target_os = "windows")]
 const APP_WEBVIEW_ARGS: &str =
-    "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+    "--autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling";
 
 fn messages_hub_state() -> &'static Mutex<MessageTabsState> {
     static STATE: std::sync::OnceLock<Mutex<MessageTabsState>> = std::sync::OnceLock::new();
@@ -229,13 +192,97 @@ fn register_model_alias(from_id: &str, to_id: &str) {
         .insert(from_id.to_owned(), to_id.to_owned());
 }
 
-fn resolve_model_alias(model_id: &str) -> String {
+pub(crate) fn resolve_model_alias(model_id: &str) -> String {
     model_aliases()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .get(model_id)
         .cloned()
         .unwrap_or_else(|| model_id.to_owned())
+}
+
+pub(crate) fn is_app_quitting() -> bool {
+    APP_QUITTING.load(Ordering::SeqCst)
+}
+
+pub(crate) fn active_authenticated_model_webviews(app: &AppHandle) -> Vec<(String, tauri::Webview)> {
+    let mut candidate_ids: Vec<String> = known_model_ids()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for id in &messages_hub_state()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .open_model_ids
+    {
+        if !candidate_ids.contains(id) {
+            candidate_ids.push(id.clone());
+        }
+    }
+    let store = app.try_state::<SupabaseStore>();
+    if let Some(ref s) = store {
+        for id in s.cached_model_ids() {
+            if !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        }
+    }
+    for label in app.webviews().keys() {
+        if let Some(id) = label
+            .strip_prefix("messages-")
+            .and_then(|rest| rest.strip_suffix("-of"))
+        {
+            if !candidate_ids.iter().any(|existing| existing == id) {
+                candidate_ids.push(id.to_owned());
+            }
+        } else if let Some(id) = label.strip_prefix("model-") {
+            if !candidate_ids.iter().any(|existing| existing == id) {
+                candidate_ids.push(id.to_owned());
+            }
+        }
+    }
+
+    let mut seen_effective = HashSet::new();
+    let mut out = Vec::new();
+    for raw_id in candidate_ids {
+        let effective_id = resolve_model_alias(&raw_id);
+        if !seen_effective.insert(effective_id.clone()) {
+            continue;
+        }
+        let auth = is_model_auth_verified(&effective_id)
+            || is_model_auth_verified(&raw_id)
+            || store
+                .as_ref()
+                .and_then(|s| s.cached_model(&effective_id))
+                .and_then(|m| m.of_user_id)
+                .is_some();
+        if !auth {
+            continue;
+        }
+        let webview = app
+            .get_webview(&messages_of_label(&effective_id))
+            .or_else(|| app.get_webview(&messages_of_label(&raw_id)))
+            .or_else(|| app.get_webview(&window_label(&effective_id)))
+            .or_else(|| app.get_webview(&window_label(&raw_id)));
+        if let Some(view) = webview {
+            out.push((effective_id, view));
+        }
+    }
+    out
+}
+
+fn trigger_immediate_notif_poll(app: &AppHandle, label: &str) {
+    if APP_QUITTING.load(Ordering::SeqCst) || label.is_empty() {
+        return;
+    }
+    const POLL_SCRIPT: &str = "window.__cfPollNotifications?.()";
+    if let Some(webview) = app.get_webview(label) {
+        let _ = webview.eval(POLL_SCRIPT);
+    } else if let Some(window) = app.get_webview_window(label) {
+        let _ = window.eval(POLL_SCRIPT);
+    }
 }
 
 fn verified_auth_models() -> &'static Mutex<HashSet<String>> {
@@ -553,6 +600,9 @@ pub async fn delete_model_session(
     }
     store.delete_model(model_id).await.map_err(|err| err.to_string())?;
     forget_model_id(model_id);
+    if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
+        engine.reset_model_state(model_id);
+    }
     if let Ok(directory) = partition_dir(app, &model.partition_id) {
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -566,6 +616,9 @@ pub async fn revoke_model_access(app: &AppHandle, model_id: &str) {
         let _ = window.destroy();
     }
     forget_model_id(model_id);
+    if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
+        engine.reset_model_state(model_id);
+    }
 }
 
 pub fn start_background_monitors(app: AppHandle) {
@@ -938,6 +991,16 @@ fn ensure_background_monitor_on_main(
     .initialization_script(init_script)
     .on_navigation(move |url| navigation_allowed(&nav_model_id, url))
     .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+    .on_page_load(|webview, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            && payload
+                .url()
+                .host_str()
+                .is_some_and(|h| h == "onlyfans.com" || h.ends_with(".onlyfans.com"))
+        {
+            let _ = webview.eval("window.__cfPollNotifications?.()");
+        }
+    })
     .focused(false);
     let builder = if let Some(ua) = remote_session
         .map(|s| s.user_agent.trim())
@@ -1210,31 +1273,6 @@ async fn pull_model_api(
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
-
-    for notif_type in ["purchases", "tips"] {
-        let page = match crate::of_api::list_user_notifications(app, model_id, notif_type, 50, None).await
-        {
-            Ok(page) => page,
-            Err(err) if crate::of_api::stop_sync(&err) => return Err(err),
-            Err(_) => continue,
-        };
-        let body = serde_json::to_string(&page).map_err(|err| err.to_string())?;
-        let url = format!(
-            "https://onlyfans.com/api2/v2/users/notifications?limit=50&type={notif_type}"
-        );
-        record_capture(
-            app,
-            store,
-            bus,
-            capture_label,
-            model_id,
-            &url,
-            200,
-            &body,
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
     Ok(())
 }
 
@@ -1289,6 +1327,9 @@ pub async fn record_capture(
     if outcome.kind == crate::sync::CaptureKind::Profile {
         if outcome.unauthorized {
             mark_model_auth_verified(&effective_model_id, false);
+            if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
+                engine.reset_model_state(&effective_model_id);
+            }
             schedule_forced_session_restore(
                 app,
                 effective_model_id.clone(),
@@ -1296,6 +1337,7 @@ pub async fn record_capture(
             );
         } else {
             mark_model_auth_verified(&effective_model_id, true);
+            trigger_immediate_notif_poll(app, window_label_value);
             schedule_session_sync(
                 app,
                 effective_model_id.clone(),
@@ -1311,38 +1353,18 @@ pub async fn record_capture(
         }
     }
 
-    if outcome.notifications.source != crate::notifications::BatchSource::None {
-        if let Some(notif_bus) = app.try_state::<crate::notifications::NotificationBus>() {
-            let focus = current_live_focus();
-            let emitted = notif_bus
-                .process_batch(
-                    Some(app),
-                    store,
-                    &effective_model_id,
-                    outcome.notifications,
-                    focus.as_ref(),
-                )
-                .await;
-            if !emitted.is_empty() {
-                emit_tabs_changed(app).await;
-            }
-        }
-    }
-
     if !outcome.unauthorized {
         if outcome.dropper_activity_changed {
             let _ = app.emit("dropper-activity-changed", effective_model_id.clone());
         }
-        if outcome.kind != crate::sync::CaptureKind::LiveEvent {
-            if outcome.model_data_changed {
-                let _ = app.emit("models-changed", ());
-            }
-            if let Some(fan_id) = &outcome.fan_id {
-                let _ = app.emit(
-                    "fan-insights-changed",
-                    serde_json::json!({ "modelId": effective_model_id, "ofFanId": fan_id }),
-                );
-            }
+        if outcome.model_data_changed {
+            let _ = app.emit("models-changed", ());
+        }
+        if let Some(fan_id) = &outcome.fan_id {
+            let _ = app.emit(
+                "fan-insights-changed",
+                serde_json::json!({ "modelId": effective_model_id, "ofFanId": fan_id }),
+            );
         }
     }
     Ok(())
@@ -1374,6 +1396,8 @@ fn on_model_first_authenticated(app: &AppHandle, raw_window_model_id: &str, upda
         let _ = win.eval(&banner_js);
     }
     let _ = app.emit("model-login-completed", account(app, updated.clone()));
+    trigger_immediate_notif_poll(app, &messages_of_label(&updated.id));
+    trigger_immediate_notif_poll(app, &window_label(raw_window_model_id));
     schedule_session_sync(app, updated.id.clone(), messages_of_label(&updated.id));
     schedule_session_sync(app, updated.id.clone(), window_label(raw_window_model_id));
     schedule_background_monitor(app, updated.id.clone());
@@ -1459,31 +1483,16 @@ fn note(bus: &SyncBus, model_id: &str, outcome: &IngestOutcome) {
             }
         }
         crate::sync::CaptureKind::Subscriber
-        | crate::sync::CaptureKind::ChatMute
-        | crate::sync::CaptureKind::Notifications
-        | crate::sync::CaptureKind::LiveEvent
+        | crate::sync::CaptureKind::SubscriptionFeed
         | crate::sync::CaptureKind::Publication
         | crate::sync::CaptureKind::CreatorPosts => {}
     }
 }
 
 pub async fn get_message_tabs(app: &AppHandle) -> MessageTabsState {
-    let unread_counts = if let (Some(bus), Some(store)) = (
-        app.try_state::<crate::notifications::NotificationBus>(),
-        app.try_state::<SupabaseStore>(),
-    ) {
-        if store.has_session() {
-            bus.unread_counts(&store).await
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
-    };
     let mut state = messages_hub_state()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    state.unread_counts = unread_counts;
     if app.get_window(MESSAGES_WINDOW_LABEL).is_none() || !HUB_VISIBLE.load(Ordering::SeqCst) {
         state.open_model_ids.clear();
         state.active_model_id = None;
@@ -1524,12 +1533,6 @@ pub async fn select_message_tab(
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         state.active_model_id = Some(model_id.to_owned());
-    }
-    if let Some(nb) = app.try_state::<crate::notifications::NotificationBus>() {
-        if nb.clear_unread(store, model_id).await {
-            let counts = nb.unread_counts(store).await;
-            let _ = app.emit("unread-counts-changed", counts);
-        }
     }
     update_hub_title(app, store, Some(model_id)).await;
     layout_messages_hub(app);
@@ -1782,6 +1785,16 @@ pub async fn open_messages(
                 .initialization_script(init_script.clone())
                 .on_navigation(move |url| navigation_allowed(&nav_id, url))
                 .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                .on_page_load(|webview, payload| {
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                        && payload
+                            .url()
+                            .host_str()
+                            .is_some_and(|h| h == "onlyfans.com" || h.ends_with(".onlyfans.com"))
+                    {
+                        let _ = webview.eval("window.__cfPollNotifications?.()");
+                    }
+                })
                 .focused(true);
                 let builder = if let Some(ua) = remote_ua {
                     builder.user_agent(ua)
@@ -1849,13 +1862,6 @@ pub async fn open_messages(
         focus_window(&window)?;
     }
 
-    if let Some(nb) = app.try_state::<crate::notifications::NotificationBus>() {
-        if nb.clear_unread(store, model_id).await {
-            let counts = nb.unread_counts(store).await;
-            let _ = app.emit("unread-counts-changed", counts);
-        }
-    }
-
     update_hub_title(app, store, Some(model_id)).await;
     layout_messages_hub(app);
     spawn_reader(app.clone(), of_label.clone(), model_id.to_owned());
@@ -1865,35 +1871,6 @@ pub async fn open_messages(
     }
     emit_tabs_changed(app).await;
     let _ = app.emit("models-changed", ());
-    Ok(())
-}
-
-pub async fn open_incoming_chat(
-    app: &AppHandle,
-    store: &SupabaseStore,
-    model_id: &str,
-    of_fan_id: &str,
-) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-    }
-    open_messages(app, store, model_id).await?;
-    let fan = of_fan_id.trim().trim_start_matches(['u', 'U']).to_owned();
-    if fan.is_empty() {
-        return Ok(());
-    }
-    note_viewing_fan(model_id, &fan);
-    let app_nav = app.clone();
-    let label = messages_of_label(model_id);
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        let Some(view) = app_nav.get_webview(&label) else {
-            return;
-        };
-        let url = format!("https://onlyfans.com/my/chats/chat/{fan}");
-        let _ = view.eval(&format!("location.assign({});", js_string(&url)));
-    });
     Ok(())
 }
 
@@ -1955,7 +1932,17 @@ fn open_or_focus(
             .focused(true)
             .background_color(tauri::window::Color(15, 23, 42, 255))
             .data_directory(directory.clone())
-            .initialization_script(init_script.clone());
+            .initialization_script(init_script.clone())
+            .on_page_load(|window, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && payload
+                        .url()
+                        .host_str()
+                        .is_some_and(|h| h == "onlyfans.com" || h.ends_with(".onlyfans.com"))
+                {
+                    let _ = window.eval("window.__cfPollNotifications?.()");
+                }
+            });
         let builder = if let Some(ua) = remote_ua {
             builder.user_agent(ua)
         } else {
@@ -2973,9 +2960,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       if (path.indexOf("/api2/v2/payouts/") === 0) return true;
       if (path === "/api2/v2/chats") return true;
       if (path === "/api2/v2/users/list") return true;
-      if (path === "/api2/v2/users/notifications" || path.indexOf("/api2/v2/users/notifications/") === 0) return true;
       if (path.indexOf("/api2/v2/chats/") !== -1 && path.indexOf("/messages") !== -1) return true;
-      if (/^\/api2\/v2\/(chats|users)\/u?\d+\/(mute|unmute)\b/i.test(path)) return true;
       if (/^\/api2\/v2\/chats\/\d+$/.test(path)) return true;
       if (path.indexOf("/api2/v2/subscriptions") === 0) return true;
       if (path.indexOf("/api2/v2/vault/") === 0) return true;
@@ -3018,7 +3003,12 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       if (data && data.id != null) {{
         const hadCreator = !!window.__CF_CREATOR_ID;
         window.__CF_CREATOR_ID = String(data.id);
-        if (!hadCreator) hydrateInitialBalances();
+        if (!hadCreator) {{
+          hydrateInitialBalances();
+          if (typeof window.__cfPollNotifications === "function") {{
+            void window.__cfPollNotifications();
+          }}
+        }}
       }}
       const joined = data && (data.joinDate || data.createdAt || data.joinDateTime);
       if (joined) window.__CF_JOIN = String(joined).slice(0, 10);
@@ -3365,39 +3355,19 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       window.__CF_CHART_RECEIVED = true;
     }}
     if (text.length < 800000) {{
-      const inbox = String(url).indexOf("/api2/v2/chats") !== -1 && String(url).indexOf("/messages") === -1;
-      if (queue.length >= 20) {{
-        const dropAt = inbox ? 0 : queue.findIndex((entry) => String(entry.url).indexOf("/api2/v2/chats") === -1 || String(entry.url).indexOf("/messages") !== -1);
-        if (dropAt >= 0) queue.splice(dropAt, 1);
+      if (queue.length >= 64) {{
+        queue.shift();
       }}
-      if (queue.length < 20) queue.push({{ url: absolute(url), status: status, body: text }});
+      queue.push({{ url: absolute(url), status: status, body: text }});
     }}
-    let payload = {{ modelId: modelId, url: absolute(url), status: status, body: text }};
     try {{
       const p = new URL(url, location.href).pathname;
-      if (p === "/api2/v2/chats" && String(url).indexOf("_cf_muted_list=1") !== -1) {{
-        window.__CF_LAST_MUTED_CHATS_AT = Date.now();
-      }} else if (p === "/api2/v2/chats" && String(url).indexOf("_cf_backfill") === -1) {{
-        window.__CF_LAST_INBOX_AT = Date.now();
-      }} else if (p === "/api2/v2/payouts/transactions") {{
+      if (p === "/api2/v2/payouts/transactions") {{
         window.__CF_LAST_TX_AT = Date.now();
       }} else if (p.indexOf("/api2/v2/subscriptions") === 0) {{
         window.__CF_LAST_SUBS_AT = Date.now();
-      }} else if (p === "/api2/v2/users/notifications" && String(url).indexOf("type=subscribed") !== -1) {{
-        window.__CF_LAST_SUB_NOTIFS_AT = Date.now();
-      }} else if (p === "/api2/v2/users/notifications" && (String(url).indexOf("type=purchases") !== -1 || String(url).indexOf("type=tips") !== -1)) {{
-        window.__CF_LAST_SALE_NOTIFS_AT = Date.now();
       }}
     }} catch (e) {{}}
-    const send = () => {{
-      const internals = window.__TAURI_INTERNALS__;
-      if (!internals || typeof internals.invoke !== "function") {{
-        setTimeout(send, 50);
-        return;
-      }}
-      internals.invoke("ingest_of_response", payload).catch(() => {{}});
-    }};
-    send();
   }}
   let emitFan = (id) => {{
     if (!id) return;
@@ -3461,48 +3431,17 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   }});
   fanFromUrl();
   let bgPollBusy = false;
-  let inboxPollBusy = false;
-  let lastWsRefreshAt = 0;
-  async function pollInbox(force) {{
-    if (inboxPollBusy || isLoginOrAuthSurface()) return;
-    const now = Date.now();
-    if (!force && now - (window.__CF_LAST_INBOX_AT || 0) < 1500) return;
-    const client = findSignedClient();
-    if (!client) return;
-    inboxPollBusy = true;
-    window.__CF_LAST_INBOX_AT = now;
-    try {{
-      const chatUrl = "https://onlyfans.com/api2/v2/chats?limit=10&offset=0&order=recent";
-      const res = await client.get(chatUrl, {{ timeout: 10000 }});
-      if (res && res.data) {{
-        const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
-        deliver(chatUrl, res.status || 200, text);
-      }}
-    }} catch (e) {{
-    }} finally {{
-      inboxPollBusy = false;
-    }}
-  }}
-  // Inbox delivery must not wait for history sync or the native capture queue.
-  setInterval(() => void pollInbox(false), 2000);
-  async function runBgPoll(forceInbox, forceSubNotifs) {{
-    void pollInbox(forceInbox);
+  async function runBgPoll() {{
     if (bgPollBusy || isLoginOrAuthSurface()) return;
     if (/statements|statistics/i.test(location.pathname)) return;
     const client = findSignedClient();
     if (!client) return;
     const now = Date.now();
-    const lastMutedChats = window.__CF_LAST_MUTED_CHATS_AT || 0;
     const lastTx = window.__CF_LAST_TX_AT || 0;
     const lastSubs = window.__CF_LAST_SUBS_AT || 0;
-    const lastSubNotifs = window.__CF_LAST_SUB_NOTIFS_AT || 0;
-    const lastSaleNotifs = window.__CF_LAST_SALE_NOTIFS_AT || 0;
-    const needMutedChats = (now - lastMutedChats >= 90000);
     const needTx = (now - lastTx >= 14000);
     const needSubs = (now - lastSubs >= 30000);
-    const needSubNotifs = forceSubNotifs || (now - lastSubNotifs >= 15000);
-    const needSaleNotifs = (now - lastSaleNotifs >= 12000);
-    if (!needMutedChats && !needTx && !needSubs && !needSubNotifs && !needSaleNotifs) return;
+    if (!needTx && !needSubs) return;
     bgPollBusy = true;
     try {{
       if (!window.__CF_CREATOR_ID) {{
@@ -3511,64 +3450,6 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
           if (meRes && meRes.data) {{
             const meText = typeof meRes.data === "string" ? meRes.data : JSON.stringify(meRes.data);
             deliver("https://onlyfans.com/api2/v2/users/me", meRes.status || 200, meText);
-          }}
-        }} catch (e) {{}}
-      }}
-      if (needMutedChats) {{
-        window.__CF_LAST_MUTED_CHATS_AT = Date.now();
-        try {{
-          const mutedUrl = "https://onlyfans.com/api2/v2/chats?limit=50&offset=0&filter=muted&_cf_muted_list=1";
-          const res = await client.get(mutedUrl);
-          if (res && res.data) {{
-            const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
-            deliver(mutedUrl, res.status || 200, text);
-          }}
-        }} catch (e) {{}}
-      }}
-      if (needSubNotifs) {{
-        window.__CF_LAST_SUB_NOTIFS_AT = Date.now();
-        try {{
-          const maxPages = window.__CF_SUB_NOTIFS_BACKFILLED ? 1 : 5;
-          const cutoffMs = Date.now() - 36 * 3600 * 1000;
-          let fromId = "";
-          let fetchedAny = false;
-          for (let page = 0; page < maxPages; page += 1) {{
-            const notifUrl = fromId
-              ? "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed&fromId=" + encodeURIComponent(fromId)
-              : "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed";
-            const res = await client.get(notifUrl);
-            if (!res || !res.data) break;
-            fetchedAny = true;
-            const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-            const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
-            deliver(notifUrl, res.status || 200, text);
-            const list = Array.isArray(data) ? data : ((data && (data.list || data.items || data.notifications)) || []);
-            const hasMore = !!(data && data.hasMore);
-            if (!hasMore || !Array.isArray(list) || list.length === 0) break;
-            const lastItem = list[list.length - 1];
-            const lastStamp = lastItem && (lastItem.createdAt || lastItem.created_at || lastItem.date);
-            const lastMs = lastStamp ? Date.parse(String(lastStamp)) : NaN;
-            if (Number.isFinite(lastMs) && lastMs < cutoffMs) break;
-            const nextId = lastItem && lastItem.id != null ? String(lastItem.id) : "";
-            if (!nextId || nextId === fromId) break;
-            fromId = nextId;
-            if (page + 1 < maxPages) {{
-              await new Promise((resolve) => setTimeout(resolve, 300));
-            }}
-          }}
-          if (fetchedAny) window.__CF_SUB_NOTIFS_BACKFILLED = true;
-        }} catch (e) {{}}
-      }}
-      if (needSaleNotifs) {{
-        window.__CF_LAST_SALE_NOTIFS_AT = Date.now();
-        try {{
-          for (const saleType of ["purchases", "tips"]) {{
-            const saleUrl = "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=" + saleType;
-            const res = await client.get(saleUrl);
-            if (res && res.data) {{
-              const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
-              deliver(saleUrl, res.status || 200, text);
-            }}
           }}
         }} catch (e) {{}}
       }}
@@ -3620,73 +3501,6 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       bgPollBusy = false;
     }}
   }}
-  function forwardLiveWsFrame(rawText) {{
-    if (!rawText || typeof rawText !== "string" || rawText.length < 4 || rawText.length > 400000) return;
-    const trimmed = rawText.trim();
-    if (trimmed === "pong" || trimmed === "ping" || trimmed.indexOf('"connected":true') !== -1) return;
-    if (
-      rawText.indexOf("message") !== -1 ||
-      rawText.indexOf("chat") !== -1 ||
-      rawText.indexOf("unread") !== -1 ||
-      rawText.indexOf("pay") !== -1 ||
-      rawText.indexOf("purchas") !== -1 ||
-      rawText.indexOf("Tip") !== -1 ||
-      rawText.indexOf("tip") !== -1 ||
-      rawText.indexOf("isOpened") !== -1 ||
-      rawText.indexOf("notification") !== -1 ||
-      rawText.indexOf("toast") !== -1 ||
-      rawText.indexOf("subscrib") !== -1
-    ) {{
-      const payload = {{
-        modelId: modelId,
-        url: "https://onlyfans.com/api2/v2/__cf_live_event",
-        status: 200,
-        body: rawText
-      }};
-      const sendLive = () => {{
-        const internals = window.__TAURI_INTERNALS__;
-        if (!internals || typeof internals.invoke !== "function") {{
-          setTimeout(sendLive, 80);
-          return;
-        }}
-        internals.invoke("ingest_of_response", payload).catch(() => {{}});
-      }};
-      sendLive();
-      const isSubSignal =
-        rawText.indexOf("subscrib") !== -1 ||
-        rawText.indexOf("notification") !== -1 ||
-        rawText.indexOf("toast") !== -1;
-      const now = Date.now();
-      if (now - lastWsRefreshAt >= 1200) {{
-        lastWsRefreshAt = now;
-        void runBgPoll(true, isSubSignal);
-      }}
-    }}
-  }}
-  if (typeof window.WebSocket === "function" && !window.__CF_WS_HOOKED) {{
-    window.__CF_WS_HOOKED = true;
-    try {{
-      window.WebSocket = new Proxy(window.WebSocket, {{
-        construct(Target, args, newTarget) {{
-          const ws = Reflect.construct(Target, args, newTarget);
-          try {{
-            const wsUrl = String((args && args[0]) || "");
-            if (!wsUrl || wsUrl.indexOf("onlyfans.com") !== -1) {{
-              ws.addEventListener("message", (event) => {{
-                if (!event || !event.data) return;
-                if (typeof event.data === "string") {{
-                  forwardLiveWsFrame(event.data);
-                }} else if (typeof Blob !== "undefined" && event.data instanceof Blob) {{
-                  event.data.text().then(forwardLiveWsFrame).catch(() => {{}});
-                }}
-              }});
-            }}
-          }} catch (err) {{}}
-          return ws;
-        }}
-      }});
-    }} catch (err) {{}}
-  }}
   window.__CF_LOGIN_READY = (nameLabel) => {{
     try {{
       if (!document.body) return;
@@ -3703,21 +3517,6 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       }}, 4200);
     }} catch (e) {{}}
   }};
-  function isMuteToggle(url) {{
-    try {{
-      const parsed = new URL(url, location.href);
-      if (parsed.hostname !== "onlyfans.com" && !parsed.hostname.endsWith(".onlyfans.com")) return false;
-      const path = parsed.pathname.replace(/\/+$/, "");
-      return /^\/api2\/v2\/(chats|users)\/u?\d+\/(mute|unmute)$/i.test(path);
-    }} catch (error) {{
-      return false;
-    }}
-  }}
-  function muteToggleUrl(method, url) {{
-    const absoluteUrl = absolute(url);
-    const verb = encodeURIComponent(String(method || "POST").toUpperCase());
-    return absoluteUrl + (absoluteUrl.indexOf("?") === -1 ? "?" : "&") + "_cf_method=" + verb;
-  }}
   function patchPendingChatMessageBody(method, url, rawBody) {{
     try {{
       const pending = window.__CF_PENDING_SEND;
@@ -3781,12 +3580,11 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
         pending = originalFetch.apply(this, arguments);
       }}
       const publish = isPublish(method, url);
-      const muteToggle = isMuteToggle(url);
-      if (!watched(url) && !publish && !muteToggle) {{
+      if (!watched(url) && !publish) {{
         return pending;
       }}
       return pending.then((response) => {{
-        const target = publish ? publishUrl(url) : muteToggle ? muteToggleUrl(method, url) : url;
+        const target = publish ? publishUrl(url) : url;
         response.clone().text().then((body) => deliver(target, response.status, body)).catch(() => {{}});
         return response;
       }});
@@ -3817,8 +3615,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     this.addEventListener("load", function () {{
       const url = this.__cfUrl || "";
       const publish = isPublish(this.__cfMethod, url);
-      const muteToggle = isMuteToggle(url);
-      if (!watched(url) && !publish && !muteToggle) {{
+      if (!watched(url) && !publish) {{
         return;
       }}
       let body = "";
@@ -3831,7 +3628,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       }} catch (error) {{
         body = "";
       }}
-      const target = publish ? publishUrl(url) : muteToggle ? muteToggleUrl(this.__cfMethod, url) : url;
+      const target = publish ? publishUrl(url) : url;
       deliver(target, this.status, body);
     }});
     if (typeof arguments[0] === "string") {{
@@ -4023,6 +3820,431 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     if (best) window.__CF_HTTP = best;
     return best;
   }}
+  function invokeNotifBatch(source, items, retry) {{
+    try {{
+      const internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.invoke !== "function") {{
+        if (!retry) {{
+          setTimeout(() => invokeNotifBatch(source, items, true), 250);
+        }}
+        return;
+      }}
+      internals
+        .invoke("ingest_of_notification_batch", {{
+          modelId: modelId,
+          source: source,
+          items: Array.isArray(items) ? items : []
+        }})
+        .catch(() => {{}});
+    }} catch (error) {{}}
+  }}
+  function notifToUnix(raw) {{
+    if (typeof raw === "number" && Number.isFinite(raw)) {{
+      return raw > 1000000000000 ? Math.floor(raw / 1000) : Math.floor(raw);
+    }}
+    if (typeof raw === "string") {{
+      const trimmed = raw.trim();
+      if (/^\d+$/.test(trimmed)) {{
+        const num = Number(trimmed);
+        if (Number.isFinite(num)) return num > 1000000000000 ? Math.floor(num / 1000) : Math.floor(num);
+      }}
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) return Math.floor(parsed / 1000);
+    }}
+    return Math.floor(Date.now() / 1000);
+  }}
+  function notifStripHtml(raw) {{
+    return String(raw || "")
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<\/p>/gi, " ")
+      .replace(/<[^>]*>/g, "")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, "\"")
+      .replace(/&#39;/gi, "'")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 500);
+  }}
+  function notifParseMoney(raw) {{
+    const match = String(raw || "").match(/\$\s*(\d+(?:[.,]\d{{1,2}})?)/);
+    if (!match || !match[1]) return null;
+    const val = Number(match[1].replace(",", "."));
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }}
+  function notifExtractUser(obj) {{
+    if (!obj || typeof obj !== "object") return null;
+    const idRaw = obj.id != null ? obj.id : obj.userId != null ? obj.userId : obj.user_id;
+    if (idRaw == null) return null;
+    const id = String(idRaw).trim();
+    if (!id) return null;
+    const name = String(obj.name || obj.username || obj.displayName || "Fan").trim() || "Fan";
+    return {{ id: id, name: name }};
+  }}
+  function notifExtractLinkedId(obj) {{
+    if (!obj || typeof obj !== "object") return "";
+    if (obj.messageId != null) return String(obj.messageId);
+    if (obj.message_id != null) return String(obj.message_id);
+    const bag = [];
+    if (obj.text) bag.push(String(obj.text));
+    if (obj.subText) bag.push(String(obj.subText));
+    if (obj.url) bag.push(String(obj.url));
+    if (obj.replacePairs && typeof obj.replacePairs === "object") {{
+      Object.values(obj.replacePairs).forEach((v) => {{
+        if (v != null) bag.push(typeof v === "string" ? v : JSON.stringify(v));
+      }});
+    }}
+    const joined = bag.join(" ");
+    const firstIdMatch = joined.match(/firstId=(\d+)/i);
+    if (firstIdMatch && firstIdMatch[1]) return firstIdMatch[1];
+    return "";
+  }}
+  function notifMapChatMessage(msg, fallbackFan) {{
+    if (!msg || typeof msg !== "object" || msg.id == null) return null;
+    const creatorId = String(window.__CF_CREATOR_ID || "");
+    const fromUser = notifExtractUser(msg.fromUser || msg.user || msg.author || msg.sender);
+    const toUser = notifExtractUser(msg.toUser || msg.recipient || msg.withUser);
+    const fromId = fromUser ? fromUser.id : "";
+    const toId = toUser ? toUser.id : "";
+    const fallbackId = fallbackFan ? fallbackFan.id : "";
+    const isFromCreator = Boolean(
+      (creatorId && fromId && fromId === creatorId) ||
+      (fallbackId && fromId && fromId !== fallbackId) ||
+      msg.isFromQueue
+    );
+    const fanUser = isFromCreator
+      ? (toUser || fallbackFan || (msg.chatUserId != null ? {{ id: String(msg.chatUserId), name: "Fan" }} : null))
+      : (fromUser || fallbackFan || (msg.chatUserId != null ? {{ id: String(msg.chatUserId), name: "Fan" }} : null));
+    const fanId = fanUser && fanUser.id ? fanUser.id : (isFromCreator ? toId : (msg.chatUserId != null ? String(msg.chatUserId) : ""));
+    if (!fanId || (creatorId && fanId === creatorId)) return null;
+    const text = notifStripHtml(msg.text || msg.message || "");
+    const tipVal = Number(msg.tipAmount || msg.tipSumm || 0);
+    const priceVal = Number(msg.price || 0);
+    const isTip = Boolean(msg.isTip) || (Number.isFinite(tipVal) && tipVal > 0);
+    const isOpenedPurchase = Number.isFinite(priceVal) && priceVal > 0 && Boolean(msg.isOpened);
+    const eventType = isTip ? "tip" : isOpenedPurchase ? "purchase" : "message";
+    const amount = isTip
+      ? (Number.isFinite(tipVal) && tipVal > 0 ? tipVal : notifParseMoney(text))
+      : isOpenedPurchase
+        ? priceVal
+        : null;
+    const rawId = String(msg.id).trim();
+    if (!rawId) return null;
+    return {{
+      fan_id: fanId,
+      fan_name: (fanUser && fanUser.name) || "Fan",
+      msg_id: eventType === "purchase" ? "ppv:" + rawId : rawId,
+      event_type: eventType,
+      text: text,
+      created_at_unix: notifToUnix(msg.createdAt || msg.created_at),
+      is_from_creator: isFromCreator,
+      amount: amount
+    }};
+  }}
+  function notifMapPurchaseObject(obj) {{
+    if (!obj || typeof obj !== "object") return null;
+    const linked = notifExtractLinkedId(obj);
+    const rawId = linked || (obj.id != null ? String(obj.id).trim() : "");
+    if (!rawId) return null;
+    const fanUser = notifExtractUser(obj.fromUser || obj.user || obj.buyer || obj.sender || obj.toUser);
+    const fanId = fanUser ? fanUser.id : (obj.userId != null ? String(obj.userId) : "");
+    if (!fanId) return null;
+    const text = notifStripHtml(obj.text || obj.subText || "");
+    const numPrice = Number(obj.price != null ? obj.price : (obj.amount != null ? obj.amount : obj.gross));
+    const amount = Number.isFinite(numPrice) && numPrice > 0 ? numPrice : notifParseMoney(text);
+    return {{
+      fan_id: fanId,
+      fan_name: (fanUser && fanUser.name) || "Fan",
+      msg_id: "ppv:" + rawId,
+      event_type: "purchase",
+      text: text,
+      created_at_unix: notifToUnix(obj.createdAt || obj.created_at),
+      is_from_creator: false,
+      amount: amount
+    }};
+  }}
+  function notifFromApiNotification(entry, forcedType) {{
+    if (!entry || typeof entry !== "object") return null;
+    const kindHint = String(entry.subType || entry.type || entry.category || "").toLowerCase();
+    const rawText = String(entry.text || "") + " " + String(entry.subText || "");
+    const cleanText = notifStripHtml(rawText);
+    const lowerText = cleanText.toLowerCase();
+    let eventType = forcedType || "";
+    if (!eventType) {{
+      if (kindHint.indexOf("tip") !== -1 || /\b(sent you a tip|tipped you|propina)\b/i.test(lowerText)) {{
+        eventType = "tip";
+      }} else if (
+        kindHint.indexOf("paided_message") !== -1 ||
+        kindHint.indexOf("pay_message") !== -1 ||
+        kindHint.indexOf("message_purchas") !== -1 ||
+        kindHint.indexOf("ppv") !== -1 ||
+        ((kindHint.indexOf("purchas") !== -1 || kindHint.indexOf("paid") !== -1 || /\b(purchased|bought|unlocked|compr[oó])\b/i.test(lowerText)) &&
+          (lowerText.indexOf("message") !== -1 || lowerText.indexOf("mensaje") !== -1 || !!notifExtractLinkedId(entry)))
+      ) {{
+        eventType = "purchase";
+      }} else {{
+        return null;
+      }}
+    }}
+    const fanUser = notifExtractUser(entry.user || entry.fromUser || entry.sender || entry.buyer);
+    const fanId = fanUser ? fanUser.id : "";
+    if (!fanId) return null;
+    const linked = notifExtractLinkedId(entry);
+    const fallbackId = entry.id != null ? String(entry.id).trim() : "";
+    const msgId = eventType === "purchase"
+      ? (linked || fallbackId ? "ppv:" + (linked || fallbackId) : "")
+      : (fallbackId ? "tip_notif:" + fallbackId : "");
+    if (!msgId) return null;
+    const rawAmount = Number(entry.tipAmount != null ? entry.tipAmount : (entry.price != null ? entry.price : entry.amount));
+    const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : notifParseMoney(cleanText);
+    return {{
+      fan_id: fanId,
+      fan_name: (fanUser && fanUser.name) || "Fan",
+      msg_id: msgId,
+      event_type: eventType,
+      text: cleanText,
+      created_at_unix: notifToUnix(entry.createdAt || entry.created_at),
+      is_from_creator: false,
+      amount: amount
+    }};
+  }}
+  function notifStripSocketPrefix(raw) {{
+    const s = String(raw || "").trimStart();
+    let i = 0;
+    while (i < s.length && i < 6 && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) i += 1;
+    const rest = s.slice(i).trimStart();
+    if (rest.charAt(0) === "{{" || rest.charAt(0) === "[") return rest;
+    return s;
+  }}
+  function extractWsNotifItems(rawText) {{
+    const cleaned = notifStripSocketPrefix(rawText);
+    const first = cleaned.charAt(0);
+    if (first !== "{{" && first !== "[") return [];
+    let parsed;
+    try {{
+      parsed = JSON.parse(cleaned);
+    }} catch (e) {{
+      return [];
+    }}
+    const items = [];
+    const seenFrameKeys = {{}};
+    const pushItem = (ev) => {{
+      if (!ev || !ev.msg_id) return;
+      const key = ev.event_type + ":" + ev.msg_id;
+      if (seenFrameKeys[key]) return;
+      seenFrameKeys[key] = true;
+      items.push(ev);
+    }};
+    const walk = (node, hint, depth) => {{
+      if (!node || typeof node !== "object" || depth > 6) return;
+      if (Array.isArray(node)) {{
+        if (node.length >= 2 && typeof node[0] === "string") {{
+          const eventHint = node[0].toLowerCase();
+          walk(node[1], eventHint, depth + 1);
+          for (let i = 2; i < node.length; i += 1) walk(node[i], eventHint, depth + 1);
+          return;
+        }}
+        for (let i = 0; i < node.length; i += 1) walk(node[i], hint, depth + 1);
+        return;
+      }}
+      const h = String(hint || "");
+      if (
+        h === "api2_chat_message" ||
+        h === "chat_message" ||
+        h === "new_message" ||
+        h === "message"
+      ) {{
+        const mapped = notifMapChatMessage(node, null);
+        if (mapped) {{
+          pushItem(mapped);
+          return;
+        }}
+      }}
+      if (
+        h === "pay_message" ||
+        h === "message_purchased" ||
+        h === "ppv_purchased" ||
+        h === "purchased_message" ||
+        h === "chat_message_purchased"
+      ) {{
+        const mapped = notifMapPurchaseObject(node);
+        if (mapped) {{
+          pushItem(mapped);
+          return;
+        }}
+      }}
+      if (h === "new_notification" || h === "notification" || h === "toast") {{
+        const mapped = notifFromApiNotification(node, "");
+        if (mapped) {{
+          pushItem(mapped);
+          return;
+        }}
+      }}
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i += 1) {{
+        const k = keys[i];
+        const lower = k.toLowerCase();
+        const val = node[k];
+        if (
+          lower === "api2_chat_message" ||
+          lower === "chat_message" ||
+          lower === "new_message" ||
+          lower === "message" ||
+          lower === "pay_message" ||
+          lower === "message_purchased" ||
+          lower === "ppv_purchased" ||
+          lower === "purchased_message" ||
+          lower === "chat_message_purchased" ||
+          lower === "new_notification" ||
+          lower === "notification" ||
+          lower === "toast"
+        ) {{
+          walk(val, lower, depth + 1);
+        }}
+      }}
+    }};
+    walk(parsed, "", 0);
+    return items;
+  }}
+  if (typeof window.WebSocket === "function" && !window.__cfNotifWsHooked) {{
+    window.__cfNotifWsHooked = true;
+    const OrigWebSocket = window.WebSocket;
+    window.WebSocket = new Proxy(OrigWebSocket, {{
+      construct(Target, args, newTarget) {{
+        const ws = Reflect.construct(Target, args, newTarget);
+        try {{
+          const wsUrl = String((args && args[0]) || "").toLowerCase();
+          if (!wsUrl || wsUrl.indexOf("onlyfans.com") !== -1) {{
+            ws.addEventListener("message", (event) => {{
+              try {{
+                const raw = event && event.data;
+                if (typeof raw === "string") {{
+                  const items = extractWsNotifItems(raw);
+                  if (items.length) invokeNotifBatch("ws", items, false);
+                }} else if (typeof Blob !== "undefined" && raw instanceof Blob) {{
+                  raw.text().then((txt) => {{
+                    const items = extractWsNotifItems(txt);
+                    if (items.length) invokeNotifBatch("ws", items, false);
+                  }}).catch(() => {{}});
+                }} else if (raw instanceof ArrayBuffer) {{
+                  const txt = new TextDecoder().decode(raw);
+                  const items = extractWsNotifItems(txt);
+                  if (items.length) invokeNotifBatch("ws", items, false);
+                }}
+              }} catch (e) {{}}
+            }});
+          }}
+        }} catch (e) {{}}
+        return ws;
+      }}
+    }});
+  }}
+  let notifPollSeq = 0;
+  window.__cfPollNotifications = async function () {{
+    if (window.__cfNotifPollInFlight) return;
+    if (isLoginOrAuthSurface()) return;
+    const client = findSignedClient();
+    if (!client) return;
+    window.__cfNotifPollInFlight = true;
+    const safetyTimer = setTimeout(() => {{
+      window.__cfNotifPollInFlight = false;
+    }}, 8000);
+    try {{
+      if (!window.__CF_CREATOR_ID) {{
+        const meRes = await client.get("https://onlyfans.com/api2/v2/users/me", {{ timeout: 6000 }});
+        const meStatus = (meRes && meRes.status) || 200;
+        const meRaw = meRes && meRes.data;
+        const meData = typeof meRaw === "string" ? JSON.parse(meRaw) : meRaw;
+        if (meStatus >= 400 || !meData || meData.id == null) return;
+        deliver(
+          "https://onlyfans.com/api2/v2/users/me",
+          meStatus,
+          typeof meRaw === "string" ? meRaw : JSON.stringify(meData)
+        );
+      }}
+      const seq = notifPollSeq++;
+      const requests = [
+        client.get("https://onlyfans.com/api2/v2/chats?limit=15&offset=0&order=recent", {{ timeout: 7000 }})
+      ];
+      const checkPurchases = seq === 0 || seq % 2 === 1;
+      const checkTips = seq === 0;
+      if (checkPurchases) {{
+        requests.push(
+          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=purchases", {{ timeout: 7000 }})
+        );
+      }}
+      if (checkTips) {{
+        requests.push(
+          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=tips", {{ timeout: 7000 }})
+        );
+      }}
+      const settled = await Promise.allSettled(requests);
+      const chatsSettled = settled[0];
+      if (!chatsSettled || chatsSettled.status !== "fulfilled") return;
+      const chatsRes = chatsSettled.value;
+      if (!chatsRes || (chatsRes.status && chatsRes.status >= 400)) return;
+      const chatsBody = typeof chatsRes.data === "string" ? JSON.parse(chatsRes.data) : chatsRes.data;
+      const chatList = Array.isArray(chatsBody)
+        ? chatsBody
+        : (chatsBody && (chatsBody.list || chatsBody.chats || chatsBody.items)) || [];
+      if (!Array.isArray(chatList)) return;
+
+      const items = [];
+      for (let i = 0; i < chatList.length; i += 1) {{
+        const chat = chatList[i];
+        if (!chat || typeof chat !== "object") continue;
+        const lastMsg = chat.lastMessage || chat.last_message;
+        if (!lastMsg || typeof lastMsg !== "object") continue;
+        const fanUser = notifExtractUser(chat.withUser || chat.user) || (
+          chat.id != null ? {{ id: String(chat.id), name: "Fan" }} : null
+        );
+        const mapped = notifMapChatMessage(lastMsg, fanUser);
+        if (mapped) items.push(mapped);
+      }}
+
+      let extraIdx = 1;
+      if (checkPurchases) {{
+        const pSettled = settled[extraIdx++];
+        if (pSettled && pSettled.status === "fulfilled") {{
+          const pRes = pSettled.value;
+          if (pRes && (!pRes.status || pRes.status < 400)) {{
+            const pBody = typeof pRes.data === "string" ? JSON.parse(pRes.data) : pRes.data;
+            const pList = Array.isArray(pBody) ? pBody : (pBody && (pBody.list || pBody.items)) || [];
+            if (Array.isArray(pList)) {{
+              for (let j = 0; j < pList.length; j += 1) {{
+                const ev = notifFromApiNotification(pList[j], "purchase");
+                if (ev) items.push(ev);
+              }}
+            }}
+          }}
+        }}
+      }}
+      if (checkTips) {{
+        const tSettled = settled[extraIdx];
+        if (tSettled && tSettled.status === "fulfilled") {{
+          const tRes = tSettled.value;
+          if (tRes && (!tRes.status || tRes.status < 400)) {{
+            const tBody = typeof tRes.data === "string" ? JSON.parse(tRes.data) : tRes.data;
+            const tList = Array.isArray(tBody) ? tBody : (tBody && (tBody.list || tBody.items)) || [];
+            if (Array.isArray(tList)) {{
+              for (let j = 0; j < tList.length; j += 1) {{
+                const ev = notifFromApiNotification(tList[j], "tip");
+                if (ev) items.push(ev);
+              }}
+            }}
+          }}
+        }}
+      }}
+
+      invokeNotifBatch("poll", items, false);
+    }} catch (error) {{
+    }} finally {{
+      clearTimeout(safetyTimer);
+      window.__cfNotifPollInFlight = false;
+    }}
+  }};
   function installChatLayoutStyles() {{
     if (document.getElementById("cf-chat-layout")) return;
     const style = document.createElement("style");
@@ -4047,7 +4269,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     const authReady = !!window.__CF_CREATOR_ID;
     if (authReady && !onChat) cleanComposerButtons();
     if (!onEarnings) {{
-      void runBgPoll(false);
+      void runBgPoll();
     }}
     return {{ fanId: onChat ? fanId : null, widened: widened, active: (onChat || onEarnings), creator: !!window.__CF_CREATOR_ID, ready: !!window.__CF_CREATOR_ID && !!window.__CF_HTTP, api: api, profile: null }};
   }};
@@ -4915,8 +5137,16 @@ mod tests {
         assert!(!script.contains("observeMessages"));
         assert!(!script.contains("cf-msg-tools"));
         assert!(script.contains("/api2/v2/chats/"));
-        assert!(script.contains("/api2/v2/users/notifications"));
-        assert!(script.contains("type=subscribed"));
+        assert!(!script.contains("ingest_of_response"));
+        assert!(!script.contains("__CF_POLL_INBOX"));
+        assert!(!script.contains("__CF_WS_HOOKED"));
+        assert!(script.contains("__cfNotifWsHooked"));
+        assert!(script.contains("window.__cfPollNotifications"));
+        assert!(script.contains("__cfNotifPollInFlight"));
+        assert!(script.contains("ingest_of_notification_batch"));
+        assert!(script.contains("/api2/v2/chats?limit=15&offset=0&order=recent"));
+        assert!(script.contains("/api2/v2/users/notifications?limit=15&type=purchases"));
+        assert!(!script.contains("setInterval(() => window.__cfPollNotifications"));
         assert!(script.contains("isHourglassButton"));
         assert!(script.contains("executeAutoExpiry"));
         assert!(script.contains("monitorPublishStatus"));
@@ -5061,5 +5291,17 @@ mod tests {
             .and_then(|c| c.get("value").and_then(|v| v.as_str()));
         assert_eq!(st, Some("newer-st"));
         assert_eq!(fp, Some("newer-fp"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn webview_args_include_anti_occlusion_flags() {
+        for args in [super::FAST_WEBVIEW_ARGS, super::APP_WEBVIEW_ARGS] {
+            assert!(args.contains("CalculateNativeWinOcclusion"));
+            assert!(args.contains("IntensiveWakeUpThrottling"));
+            assert!(args.contains("--disable-backgrounding-occluded-windows"));
+            assert!(args.contains("--disable-renderer-backgrounding"));
+            assert!(args.contains("--disable-background-timer-throttling"));
+        }
     }
 }

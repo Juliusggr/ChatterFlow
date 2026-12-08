@@ -1,8 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { FileText, PanelRightClose, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
-import { errorMessage, openIncomingChat, setInsightsOpen } from "./api";
-import { NotificationToastStack } from "./Notifications";
+import { errorMessage, setInsightsOpen } from "./api";
 import { loadFanNote, loadFanSpend, saveFanNote, subscribeFanNote, type FanSpendBreakdown } from "./agency";
 
 export function FanInsightsPanel({ modelId }: { modelId: string }) {
@@ -96,12 +95,6 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
         fontFamily: "var(--font-ui)",
       }}
     >
-      <NotificationToastStack
-        enableSystemEffects={false}
-        onOpenChat={(targetModelId, targetFanId) => {
-          void openIncomingChat(targetModelId, targetFanId);
-        }}
-      />
       <header
         className="flex items-center justify-between px-4 py-3.5"
         style={{

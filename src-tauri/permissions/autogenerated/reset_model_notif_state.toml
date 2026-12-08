@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reset-model-notif-state"
+description = "Enables the reset_model_notif_state command without any pre-configured scope."
+commands.allow = ["reset_model_notif_state"]
+
+[[permission]]
+identifier = "deny-reset-model-notif-state"
+description = "Denies the reset_model_notif_state command without any pre-configured scope."
+commands.deny = ["reset_model_notif_state"]
