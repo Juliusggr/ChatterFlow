@@ -79,6 +79,8 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
   useEffect(() => {
     let alive = true;
     let stopModels = () => {};
+    let stopNotifs = () => {};
+    let stopDropper = () => {};
     let timer: number | undefined;
     const scheduleRefresh = () => {
       if (timer !== undefined) window.clearTimeout(timer);
@@ -90,11 +92,21 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
       if (alive) stopModels = unlisten;
       else unlisten();
     });
+    void listen("cf-notification", scheduleRefresh).then((unlisten) => {
+      if (alive) stopNotifs = unlisten;
+      else unlisten();
+    });
+    void listen("dropper-activity-changed", scheduleRefresh).then((unlisten) => {
+      if (alive) stopDropper = unlisten;
+      else unlisten();
+    });
     const stopShifts = subscribeActiveShifts(scheduleRefresh);
     return () => {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
       stopModels();
+      stopNotifs();
+      stopDropper();
       stopShifts();
     };
   }, []);

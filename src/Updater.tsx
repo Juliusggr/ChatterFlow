@@ -630,6 +630,22 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.6.8": {
+    headline: "Novedades en CreatorFloww v0.6.8",
+    subtitle: "Corrección crítica en el conteo de suscripciones de Droppers y ventas instantáneas de Chatters durante sus turnos.",
+    items: [
+      {
+        title: "Conteo de suscripciones de Droppers restaurado",
+        description:
+          "Se reactivó la captura y polling de notificaciones de suscripción (type=subscribed) para registrar al instante cada nuevo fan que llega durante el turno del dropper.",
+      },
+      {
+        title: "Registro instantáneo de ventas y refresco en vivo",
+        description:
+          "Las propinas y compras PPV capturadas por las notificaciones en tiempo real vuelven a registrarse al instante en los turnos de chatters y actualizan en vivo el Dashboard y Reportes.",
+      },
+    ],
+  },
   "0.6.7": {
     headline: "Novedades en CreatorFloww v0.6.7",
     subtitle: "Notificaciones pulidas: cero avisos de tus propios mensajes y contadores que se limpian automáticamente al abrir o responder cada chat.",

@@ -3068,6 +3068,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       if (path.indexOf("/api2/v2/payouts/") === 0) return true;
       if (path === "/api2/v2/chats") return true;
       if (path === "/api2/v2/users/list") return true;
+      if (path === "/api2/v2/users/notifications" || path.indexOf("/api2/v2/users/notifications/") === 0) return true;
       if (path.indexOf("/api2/v2/chats/") !== -1 && path.indexOf("/messages") !== -1) return true;
       if (/^\/api2\/v2\/chats\/\d+$/.test(path)) return true;
       if (path.indexOf("/api2/v2/subscriptions") === 0) return true;
@@ -3474,6 +3475,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         window.__CF_LAST_TX_AT = Date.now();
       }} else if (p.indexOf("/api2/v2/subscriptions") === 0) {{
         window.__CF_LAST_SUBS_AT = Date.now();
+      }} else if (p === "/api2/v2/users/notifications" && String(url).indexOf("type=subscribed") !== -1) {{
+        window.__CF_LAST_SUB_NOTIFS_AT = Date.now();
       }}
     }} catch (e) {{}}
   }}
@@ -3548,9 +3551,11 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     const now = Date.now();
     const lastTx = window.__CF_LAST_TX_AT || 0;
     const lastSubs = window.__CF_LAST_SUBS_AT || 0;
+    const lastSubNotifs = window.__CF_LAST_SUB_NOTIFS_AT || 0;
     const needTx = (now - lastTx >= 14000);
     const needSubs = (now - lastSubs >= 30000);
-    if (!needTx && !needSubs) return;
+    const needSubNotifs = (now - lastSubNotifs >= 15000);
+    if (!needTx && !needSubs && !needSubNotifs) return;
     bgPollBusy = true;
     try {{
       if (!window.__CF_CREATOR_ID) {{
@@ -3560,6 +3565,40 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
             const meText = typeof meRes.data === "string" ? meRes.data : JSON.stringify(meRes.data);
             deliver("https://onlyfans.com/api2/v2/users/me", meRes.status || 200, meText);
           }}
+        }} catch (e) {{}}
+      }}
+      if (needSubNotifs) {{
+        window.__CF_LAST_SUB_NOTIFS_AT = Date.now();
+        try {{
+          const maxPages = window.__CF_SUB_NOTIFS_BACKFILLED ? 1 : 5;
+          const cutoffMs = Date.now() - 36 * 3600 * 1000;
+          let fromId = "";
+          let fetchedAny = false;
+          for (let page = 0; page < maxPages; page += 1) {{
+            const notifUrl = fromId
+              ? "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed&fromId=" + encodeURIComponent(fromId)
+              : "https://onlyfans.com/api2/v2/users/notifications?limit=50&type=subscribed";
+            const res = await client.get(notifUrl);
+            if (!res || !res.data) break;
+            fetchedAny = true;
+            const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+            const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
+            deliver(notifUrl, res.status || 200, text);
+            const list = Array.isArray(data) ? data : ((data && (data.list || data.items || data.notifications)) || []);
+            const hasMore = !!(data && data.hasMore);
+            if (!hasMore || !Array.isArray(list) || list.length === 0) break;
+            const lastItem = list[list.length - 1];
+            const lastStamp = lastItem && (lastItem.createdAt || lastItem.created_at || lastItem.date);
+            const lastMs = lastStamp ? Date.parse(String(lastStamp)) : NaN;
+            if (Number.isFinite(lastMs) && lastMs < cutoffMs) break;
+            const nextId = lastItem && lastItem.id != null ? String(lastItem.id) : "";
+            if (!nextId || nextId === fromId) break;
+            fromId = nextId;
+            if (page + 1 < maxPages) {{
+              await new Promise((resolve) => setTimeout(resolve, 300));
+            }}
+          }}
+          if (fetchedAny) window.__CF_SUB_NOTIFS_BACKFILLED = true;
         }} catch (e) {{}}
       }}
       if (needTx) {{
@@ -5273,6 +5312,7 @@ mod tests {
         assert!(script.contains("ingest_of_notification_batch"));
         assert!(script.contains("/api2/v2/chats?limit=10&offset=0&order=recent"));
         assert!(script.contains("/api2/v2/users/notifications?limit=15&type=purchases"));
+        assert!(script.contains("type=subscribed"));
         assert!(!script.contains("setInterval(() => window.__cfPollNotifications"));
         assert!(script.contains("isHourglassButton"));
         assert!(script.contains("executeAutoExpiry"));

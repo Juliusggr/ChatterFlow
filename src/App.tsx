@@ -13,7 +13,7 @@ import {
   Users,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   errorMessage,
   getMessageTabs,
@@ -28,7 +28,15 @@ import {
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
-import { autoCheckoutExpiredShifts, isManager, signOut, subscribeMyAssignments, type AgencyProfile } from "./agency";
+import {
+  autoCheckoutExpiredShifts,
+  isManager,
+  modelExternalKey,
+  recordSale,
+  signOut,
+  subscribeMyAssignments,
+  type AgencyProfile,
+} from "./agency";
 import { AuthGate } from "./AuthGate";
 import { AnalyticsView } from "./AnalyticsView";
 import { DashboardView } from "./DashboardView";
@@ -37,7 +45,7 @@ import { MessagesTabBar } from "./MessagesTabBar";
 import { ModelsView } from "./ModelsView";
 import { TeamsView } from "./TeamsView";
 import { NotificationCenter } from "./components/NotificationCenter";
-import { useNotifications } from "./hooks/useNotifications";
+import { useNotifications, type IncomingCfNotification } from "./hooks/useNotifications";
 import {
   AppUpdaterProvider,
   MandatoryUpdateModal,
@@ -143,6 +151,8 @@ declare global {
 /* ── MessagesNotificationsPane ────────────────────────────────────── */
 function MessagesNotificationsPane() {
   const [models, setModels] = useState<Model[]>([]);
+  const modelsRef = useRef<Model[]>([]);
+  modelsRef.current = models;
 
   useEffect(() => {
     let alive = true;
@@ -220,6 +230,8 @@ function AppShell({
   const [section, setSection] = useState<Section>("dashboard");
   const [navOpen, setNavOpen] = useState(() => window.innerWidth >= 1100);
   const [models, setModels] = useState<Model[]>([]);
+  const modelsRef = useRef<Model[]>([]);
+  modelsRef.current = models;
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -300,6 +312,42 @@ function AppShell({
     return () => {
       alive = false;
       window.clearInterval(timer);
+    };
+  }, [profile.role]);
+
+  useEffect(() => {
+    if (profile.role === "dropper") return;
+    let alive = true;
+    let stop: (() => void) | null = null;
+    void listen<IncomingCfNotification>("cf-notification", (event) => {
+      if (!alive || !event.payload) return;
+      const item = event.payload;
+      if ((item.eventType !== "purchase" && item.eventType !== "tip") || item.amount == null || item.amount <= 0) {
+        return;
+      }
+      const model = modelsRef.current.find((candidate) => candidate.id === item.modelId);
+      if (!model) return;
+      const gross = item.amount;
+      const net = gross * 0.8;
+      const tsMs = item.createdAtUnix > 0 ? item.createdAtUnix * 1000 : Date.now();
+      void recordSale({
+        externalKey: modelExternalKey(model),
+        fanPlatformId: item.fanId,
+        amountGross: gross,
+        amountNet: net,
+        category: item.eventType === "purchase" ? "ppv" : "tip",
+        recordedAt: new Date(tsMs).toISOString(),
+        sourceId: `${item.modelId}:${item.eventType}:${item.msgId}`,
+      }).catch(() => undefined);
+    })
+      .then((unlisten) => {
+        if (alive) stop = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      if (stop) stop();
     };
   }, [profile.role]);
 
