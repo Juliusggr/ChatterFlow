@@ -472,3 +472,55 @@ html.dark .cf-nav-active {
   fill: var(--report-muted);
   font-family: Inter, "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
 }
+
+/* Native top-layer NotificationCenter drawer popover */
+.cf-notif-popover {
+  position: fixed;
+  inset: 12px 12px 12px auto;
+  margin: 0;
+  padding: 0;
+  width: min(430px, calc(100vw - 24px));
+  height: calc(100dvh - 24px);
+  max-height: calc(100dvh - 24px);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.cf-notif-popover:not(:popover-open) {
+  display: none;
+}
+
+.cf-notif-popover:popover-open {
+  display: flex;
+  flex-direction: column;
+}
+
+.cf-notif-popover::backdrop {
+  background: rgba(15, 23, 42, 0.28);
+}
+
+@keyframes cf-notif-drawer-in {
+  from {
+    opacity: 0;
+    translate: 14px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cf-notif-popover:popover-open {
+    animation: cf-notif-drawer-in 180ms ease-out both;
+  }
+}
+
+.cf-notif-focus:focus-visible {
+  outline: 2px solid var(--brand-500);
+  outline-offset: 2px;
+}

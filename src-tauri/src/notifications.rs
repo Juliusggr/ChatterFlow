@@ -13,6 +13,7 @@ use crate::notif_logger::NotifLogger;
 use crate::supabase::SupabaseStore;
 
 const MAX_SEEN_IDS_PER_MODEL: usize = 5_000;
+const MAX_RECENT_NOTIFICATIONS: usize = 100;
 const MAX_STALE_AGE_SECS: i64 = 900;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,16 @@ pub enum NotifEventKind {
     Message,
     Tip,
     Purchase,
+}
+
+impl NotifEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Tip => "tip",
+            Self::Purchase => "purchase",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,6 +86,63 @@ pub struct EmittedNotification {
     pub amount: Option<f64>,
     pub created_at_unix: i64,
     pub source: NotifSource,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredNotification {
+    pub id: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub model_username: String,
+    pub model_avatar: Option<String>,
+    pub fan_id: String,
+    pub fan_name: String,
+    pub msg_id: String,
+    pub event_type: NotifEventKind,
+    pub text: String,
+    pub amount: Option<f64>,
+    pub timestamp: i64,
+    pub read: bool,
+    pub source: NotifSource,
+}
+
+impl StoredNotification {
+    fn from_emitted(payload: &EmittedNotification) -> Self {
+        let model_label = if !payload.model_name.trim().is_empty() {
+            payload.model_name.trim().to_owned()
+        } else if !payload.model_username.trim().is_empty() {
+            format!("@{}", payload.model_username.trim())
+        } else {
+            "Modelo".to_owned()
+        };
+        let ts_ms = if payload.created_at_unix > 0 {
+            payload.created_at_unix.saturating_mul(1000)
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+        Self {
+            id: format!(
+                "{}:{}:{}",
+                payload.model_id,
+                payload.event_type.as_str(),
+                payload.msg_id
+            ),
+            model_id: payload.model_id.clone(),
+            model_name: model_label,
+            model_username: payload.model_username.clone(),
+            model_avatar: payload.model_avatar.clone(),
+            fan_id: payload.fan_id.clone(),
+            fan_name: payload.fan_name.clone(),
+            msg_id: payload.msg_id.clone(),
+            event_type: payload.event_type,
+            text: payload.text.clone(),
+            amount: payload.amount,
+            timestamp: ts_ms,
+            read: false,
+            source: payload.source,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,6 +188,7 @@ impl ModelNotifState {
 pub struct NotifEngine {
     states: RwLock<HashMap<String, Arc<Mutex<ModelNotifState>>>>,
     muted_fans: RwLock<HashMap<String, HashSet<String>>>,
+    recent: RwLock<VecDeque<StoredNotification>>,
     muted_path: PathBuf,
     muted_persist_lock: Mutex<()>,
     logger: NotifLogger,
@@ -133,6 +202,7 @@ impl NotifEngine {
         Self {
             states: RwLock::new(HashMap::new()),
             muted_fans: RwLock::new(initial_muted),
+            recent: RwLock::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             muted_path,
             muted_persist_lock: Mutex::new(()),
             logger: NotifLogger::new(app_log_dir),
@@ -264,6 +334,73 @@ impl NotifEngine {
             .clear();
     }
 
+    pub fn read_logs(&self, max_lines: Option<usize>) -> Result<String, String> {
+        self.logger.read_tail_lines(max_lines.unwrap_or(500))
+    }
+
+    pub fn log_path(&self) -> String {
+        self.logger.log_path().to_string_lossy().into_owned()
+    }
+
+    fn record_recent(&self, payload: &EmittedNotification) {
+        let item = StoredNotification::from_emitted(payload);
+        let mut guard = self
+            .recent
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.iter().any(|existing| existing.id == item.id) {
+            return;
+        }
+        guard.push_front(item);
+        while guard.len() > MAX_RECENT_NOTIFICATIONS {
+            guard.pop_back();
+        }
+    }
+
+    pub fn get_recent_notifications(&self) -> Vec<StoredNotification> {
+        self.recent
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn mark_notification_read(&self, id: &str) -> Vec<StoredNotification> {
+        let key = id.trim();
+        let mut guard = self
+            .recent
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !key.is_empty() {
+            for item in guard.iter_mut() {
+                if item.id == key {
+                    item.read = true;
+                }
+            }
+        }
+        guard.iter().cloned().collect()
+    }
+
+    pub fn mark_all_notifications_read(&self) -> Vec<StoredNotification> {
+        let mut guard = self
+            .recent
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for item in guard.iter_mut() {
+            item.read = true;
+        }
+        guard.iter().cloned().collect()
+    }
+
+    pub fn clear_recent_notifications(&self) -> Vec<StoredNotification> {
+        self.recent
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        Vec::new()
+    }
+
     pub fn process_incoming_batch(
         &self,
         app: &AppHandle,
@@ -286,6 +423,7 @@ impl NotifEngine {
             events,
             now_unix,
             |payload| {
+                self.record_recent(payload);
                 let (title, body) = format_os_toast(payload);
                 let toast_result = app
                     .notification()
@@ -895,6 +1033,46 @@ mod tests {
         assert!(log_text.contains("PRE_SEED_BUFFER(count=1)"));
         assert!(log_text.contains("SEEDED(count=2)"));
         assert!(log_text.contains("ENQUEUED -> TOAST_SHOWN"));
+
+        let _ = fs::remove_dir_all(data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn recent_history_sync_caps_at_100_and_tracks_read_state() {
+        let (data_dir, log_dir) = temp_dirs("recent");
+        let engine = NotifEngine::new(data_dir.clone(), log_dir.clone());
+
+        for i in 1..=105 {
+            engine.record_recent(&EmittedNotification {
+                model_id: "m1".to_owned(),
+                model_name: "Mia".to_owned(),
+                model_username: "mia".to_owned(),
+                model_avatar: None,
+                fan_id: "fan1".to_owned(),
+                fan_name: "Fan 1".to_owned(),
+                msg_id: i.to_string(),
+                event_type: NotifEventKind::Message,
+                text: format!("msg {i}"),
+                amount: None,
+                created_at_unix: 1_700_000_000 + i,
+                source: NotifSource::Ws,
+            });
+        }
+
+        let recent = engine.get_recent_notifications();
+        assert_eq!(recent.len(), 100);
+        assert_eq!(recent[0].msg_id, "105");
+        assert!(!recent[0].read);
+
+        let after_one = engine.mark_notification_read("m1:message:105");
+        assert!(after_one[0].read);
+        assert!(!after_one[1].read);
+
+        let after_all = engine.mark_all_notifications_read();
+        assert!(after_all.iter().all(|item| item.read));
+
+        let cleared = engine.clear_recent_notifications();
+        assert!(cleared.is_empty());
 
         let _ = fs::remove_dir_all(data_dir.parent().unwrap());
     }

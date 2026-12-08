@@ -1,6 +1,6 @@
 use tauri::{AppHandle, Emitter, State};
 
-use crate::notifications::{IncomingNotifEvent, NotifEngine, NotifSource};
+use crate::notifications::{IncomingNotifEvent, NotifEngine, NotifSource, StoredNotification};
 use crate::of_api;
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
 use crate::supabase::{ScriptFolder, ScriptItem, ScriptMediaItem, ScriptsBundle, SupabaseStore};
@@ -109,6 +109,14 @@ pub async fn set_insights_open(
 }
 
 #[tauri::command]
+pub async fn set_notifications_open(
+    app: AppHandle,
+    open: bool,
+) -> Result<sessions::MessageTabsState, String> {
+    sessions::set_notifications_open(&app, open).await
+}
+
+#[tauri::command]
 pub fn ingest_of_notification_batch(
     app: AppHandle,
     notif_engine: State<'_, NotifEngine>,
@@ -149,6 +157,59 @@ pub fn reset_model_notif_state(
     let effective_model_id = sessions::resolve_model_alias(&model_id);
     notif_engine.reset_model_state(&effective_model_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_notification_logs(
+    notif_engine: State<'_, NotifEngine>,
+    max_lines: Option<usize>,
+) -> Result<String, String> {
+    notif_engine.read_logs(max_lines)
+}
+
+#[tauri::command]
+pub fn get_notification_log_path(
+    notif_engine: State<'_, NotifEngine>,
+) -> Result<String, String> {
+    Ok(notif_engine.log_path())
+}
+
+#[tauri::command]
+pub fn get_recent_notifications(
+    notif_engine: State<'_, NotifEngine>,
+) -> Result<Vec<StoredNotification>, String> {
+    Ok(notif_engine.get_recent_notifications())
+}
+
+#[tauri::command]
+pub fn mark_notification_read(
+    app: AppHandle,
+    notif_engine: State<'_, NotifEngine>,
+    id: String,
+) -> Result<Vec<StoredNotification>, String> {
+    let snapshot = notif_engine.mark_notification_read(&id);
+    let _ = app.emit("cf-notifications-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn mark_all_notifications_read(
+    app: AppHandle,
+    notif_engine: State<'_, NotifEngine>,
+) -> Result<Vec<StoredNotification>, String> {
+    let snapshot = notif_engine.mark_all_notifications_read();
+    let _ = app.emit("cf-notifications-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn clear_recent_notifications(
+    app: AppHandle,
+    notif_engine: State<'_, NotifEngine>,
+) -> Result<Vec<StoredNotification>, String> {
+    let snapshot = notif_engine.clear_recent_notifications();
+    let _ = app.emit("cf-notifications-updated", &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]

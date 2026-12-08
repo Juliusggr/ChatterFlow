@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "notifications-pane",
+  "description": "In-hub notifications drawer pane for the shared messages workspace.",
+  "webviews": ["messages-notifications"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "allow-set-supabase-session",
+    "allow-get-models",
+    "allow-open-messages",
+    "allow-select-message-tab",
+    "allow-set-notifications-open",
+    "allow-toggle-mute-fan",
+    "allow-get-muted-fans",
+    "allow-get-notification-logs",
+    "allow-get-notification-log-path",
+    "allow-get-recent-notifications",
+    "allow-mark-notification-read",
+    "allow-mark-all-notifications-read",
+    "allow-clear-recent-notifications"
+  ]
+}

@@ -75,6 +75,7 @@ export type MessageTabsState = {
   activeModelId: string | null;
   barPlacement: MessageBarPlacement;
   insightsOpen: boolean;
+  notificationsOpen: boolean;
 };
 
 export function openMessages(modelId: string): Promise<void> {
@@ -93,6 +94,10 @@ export function setInsightsOpen(open: boolean): Promise<MessageTabsState> {
   return invoke("set_insights_open", { open });
 }
 
+export function setNotificationsOpen(open: boolean): Promise<MessageTabsState> {
+  return invoke("set_notifications_open", { open });
+}
+
 export function selectMessageTab(modelId: string): Promise<void> {
   return invoke("select_message_tab", { modelId });
 }
@@ -103,6 +108,55 @@ export function closeMessageTab(modelId: string): Promise<void> {
 
 export function fanSelected(modelId: string, ofFanId: string): Promise<void> {
   return invoke("fan_selected", { modelId, ofFanId });
+}
+
+export function toggleMuteFan(modelId: string, fanId: string): Promise<boolean> {
+  return invoke("toggle_mute_fan", { modelId, fanId });
+}
+
+export function getMutedFans(modelId: string): Promise<string[]> {
+  return invoke("get_muted_fans", { modelId });
+}
+
+export type NotificationRecord = {
+  id: string;
+  modelId: string;
+  modelName: string;
+  modelUsername: string;
+  modelAvatar: string | null;
+  fanId: string;
+  fanName: string;
+  msgId: string;
+  eventType: "message" | "tip" | "purchase";
+  text: string;
+  amount: number | null;
+  timestamp: number;
+  read: boolean;
+  source: "ws" | "poll";
+};
+
+export function getNotificationLogs(maxLines = 500): Promise<string> {
+  return invoke("get_notification_logs", { maxLines });
+}
+
+export function getNotificationLogPath(): Promise<string> {
+  return invoke("get_notification_log_path");
+}
+
+export function getRecentNotifications(): Promise<NotificationRecord[]> {
+  return invoke("get_recent_notifications");
+}
+
+export function markNotificationRead(id: string): Promise<NotificationRecord[]> {
+  return invoke("mark_notification_read", { id });
+}
+
+export function markAllNotificationsRead(): Promise<NotificationRecord[]> {
+  return invoke("mark_all_notifications_read");
+}
+
+export function clearRecentNotifications(): Promise<NotificationRecord[]> {
+  return invoke("clear_recent_notifications");
 }
 
 export type VaultItem = {

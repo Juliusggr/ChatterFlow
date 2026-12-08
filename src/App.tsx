@@ -13,7 +13,7 @@ import {
   Users,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   errorMessage,
   getMessageTabs,
@@ -22,7 +22,9 @@ import {
   setAppTheme,
   openMessages,
   openModelSession,
+  selectMessageTab,
   setMessageBarPlacement,
+  setNotificationsOpen,
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
@@ -34,6 +36,8 @@ import { FanInsightsPanel } from "./FanInsights";
 import { MessagesTabBar } from "./MessagesTabBar";
 import { ModelsView } from "./ModelsView";
 import { TeamsView } from "./TeamsView";
+import { NotificationCenter } from "./components/NotificationCenter";
+import { useNotifications } from "./hooks/useNotifications";
 import {
   AppUpdaterProvider,
   MandatoryUpdateModal,
@@ -103,6 +107,9 @@ export function App() {
         if (window.__CF_VIEW__ === "messages-tabs") {
           return <MessagesTabBar />;
         }
+        if (window.__CF_VIEW__ === "messages-notifications") {
+          return <MessagesNotificationsPane />;
+        }
         const embeddedModelId = window.__CF_VIEW__ === "insights" ? window.__CF_MODEL_ID__ : undefined;
         if (embeddedModelId) {
           return <FanInsightsPanel modelId={embeddedModelId} />;
@@ -133,6 +140,71 @@ declare global {
   }
 }
 
+/* ── MessagesNotificationsPane ────────────────────────────────────── */
+function MessagesNotificationsPane() {
+  const [models, setModels] = useState<Model[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void getModels()
+        .then((list) => {
+          if (alive) setModels(list);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    let stop: (() => void) | null = null;
+    void listen("models-changed", load)
+      .then((unlisten) => {
+        if (alive) stop = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      if (stop) stop();
+    };
+  }, []);
+
+  const modelIds = useMemo(() => models.map((m) => m.id), [models]);
+  const {
+    notifications,
+    unreadCount,
+    soundEnabled,
+    toggleSound,
+    markAsRead,
+    markAllAsRead,
+    clearNotifications,
+    isFanMuted,
+    toggleMuteFan,
+  } = useNotifications(modelIds, { playSound: false });
+
+  return (
+    <NotificationCenter
+      embedded
+      models={models}
+      notifications={notifications}
+      unreadCount={unreadCount}
+      soundEnabled={soundEnabled}
+      canOpenMessages
+      isFanMuted={isFanMuted}
+      onToggleSound={toggleSound}
+      onMarkAsRead={markAsRead}
+      onMarkAllAsRead={markAllAsRead}
+      onClearNotifications={clearNotifications}
+      onToggleMuteFan={toggleMuteFan}
+      onOpenModelChat={(modelId) => {
+        void setNotificationsOpen(false);
+        void selectMessageTab(modelId);
+      }}
+      onClose={() => {
+        void setNotificationsOpen(false);
+      }}
+    />
+  );
+}
+
 /* ── AppShell ─────────────────────────────────────────────────────── */
 function AppShell({
   profile,
@@ -153,6 +225,18 @@ function AppShell({
   const [error, setError] = useState<string | null>(null);
   const [barPlacement, setBarPlacement] = useState<MessageBarPlacement>("top");
   const [startupSync, setStartupSync] = useState<{ syncing: boolean; completed: number; total: number } | null>(null);
+  const modelIds = useMemo(() => models.map((m) => m.id), [models]);
+  const {
+    notifications,
+    unreadCount,
+    soundEnabled,
+    toggleSound,
+    markAsRead,
+    markAllAsRead,
+    clearNotifications,
+    isFanMuted,
+    toggleMuteFan,
+  } = useNotifications(modelIds);
 
   const reload = useCallback(async () => {
     try {
@@ -338,38 +422,55 @@ function AppShell({
           color: "var(--nav-text)",
         }}
       >
-        {/* Logo / toggle */}
+        {/* Logo / toggle / NotificationCenter */}
         <div
-          className={`flex items-center gap-3 px-3 py-4 ${navOpen ? "" : "justify-center"}`}
+          className={`flex items-center px-3 py-4 ${navOpen ? "justify-between gap-2" : "flex-col justify-center gap-2"}`}
           style={{ borderBottom: "1px solid var(--nav-border)" }}
         >
-          <button
-            type="button"
-            className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors"
-            style={{ color: "var(--nav-text)" }}
-            aria-expanded={navOpen}
-            aria-controls="app-nav"
-            aria-label={navOpen ? "Contraer menú" : "Expandir menú"}
-            onClick={() => setNavOpen((open) => !open)}
-            onMouseEnter={(e) => {
-              (e.currentTarget as HTMLButtonElement).style.background = "var(--nav-hover)";
-            }}
-            onMouseLeave={(e) => {
-              (e.currentTarget as HTMLButtonElement).style.background = "transparent";
-            }}
-          >
-            {/* Hamburger SVG */}
-            <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <line x1="2" y1="5" x2="16" y2="5"/>
-              <line x1="2" y1="9" x2="16" y2="9"/>
-              <line x1="2" y1="13" x2="16" y2="13"/>
-            </svg>
-          </button>
-          {navOpen && (
-            <span className="truncate text-sm font-semibold tracking-tight" style={{ color: "#fff" }}>
-              CreatorFloww
-            </span>
-          )}
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors"
+              style={{ color: "var(--nav-text)" }}
+              aria-expanded={navOpen}
+              aria-controls="app-nav"
+              aria-label={navOpen ? "Contraer menú" : "Expandir menú"}
+              onClick={() => setNavOpen((open) => !open)}
+              onMouseEnter={(e) => {
+                (e.currentTarget as HTMLButtonElement).style.background = "var(--nav-hover)";
+              }}
+              onMouseLeave={(e) => {
+                (e.currentTarget as HTMLButtonElement).style.background = "transparent";
+              }}
+            >
+              {/* Hamburger SVG */}
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                <line x1="2" y1="5" x2="16" y2="5"/>
+                <line x1="2" y1="9" x2="16" y2="9"/>
+                <line x1="2" y1="13" x2="16" y2="13"/>
+              </svg>
+            </button>
+            {navOpen && (
+              <span className="truncate text-sm font-semibold tracking-tight" style={{ color: "#fff" }}>
+                CreatorFloww
+              </span>
+            )}
+          </div>
+          <NotificationCenter
+            models={models}
+            notifications={notifications}
+            unreadCount={unreadCount}
+            soundEnabled={soundEnabled}
+            navOpen={navOpen}
+            canOpenMessages={canOpenMessages}
+            isFanMuted={isFanMuted}
+            onToggleSound={toggleSound}
+            onMarkAsRead={markAsRead}
+            onMarkAllAsRead={markAllAsRead}
+            onClearNotifications={clearNotifications}
+            onToggleMuteFan={toggleMuteFan}
+            onOpenModelChat={handleOpenModelChat}
+          />
         </div>
 
         {/* Nav items */}

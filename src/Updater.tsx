@@ -630,6 +630,32 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.6.5": {
+    headline: "Novedades en CreatorFloww v0.6.5",
+    subtitle: "Nuevo sistema de notificaciones nativas en tiempo real, disponible tanto en el Dashboard como dentro de Mensajes.",
+    items: [
+      {
+        title: "Notificaciones nativas instantáneas (WebSocket + Polling local)",
+        description:
+          "Motor 100% local en Rust que detecta mensajes nuevos, propinas y compras PPV al instante, incluso en cuentas en segundo plano o pestañas inactivas.",
+      },
+      {
+        title: "Centro de notificaciones en Dashboard y en Mensajes",
+        description:
+          "Abre la campana desde la barra principal o directamente en la ventana de Mensajes, con contadores por modelo, filtros por tipo y salto directo al chat.",
+      },
+      {
+        title: "Silenciar fans por modelo y sonido opcional en la app",
+        description:
+          "Silencia fans individuales al instante sin llamadas externas y activa o desactiva el aviso sonoro desde el centro de notificaciones.",
+      },
+      {
+        title: "Diagnóstico y exportación de logs",
+        description:
+          "Consulta, copia o descarga las últimas líneas de notifications.log directamente desde el pie del centro de notificaciones para soporte rápido.",
+      },
+    ],
+  },
   "0.5.2": {
     headline: "Novedades en CreatorFloww v0.5.2",
     subtitle: "Llegaron los Scripts / Plantillas sincronizados en tiempo real para todo el equipo.",

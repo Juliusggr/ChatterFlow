@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
+import { Bell, PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   closeMessageTab,
@@ -9,9 +9,11 @@ import {
   selectMessageTab,
   setInsightsOpen,
   setMessageBarPlacement,
+  setNotificationsOpen,
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
+import { useNotifications } from "./hooks/useNotifications";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 
 const EMPTY_TABS: MessageTabsState = {
@@ -19,12 +21,15 @@ const EMPTY_TABS: MessageTabsState = {
   activeModelId: null,
   barPlacement: "top",
   insightsOpen: true,
+  notificationsOpen: false,
 };
 
 export function MessagesTabBar() {
   const [models, setModels] = useState<Model[]>([]);
   const [tabs, setTabs] = useState<MessageTabsState>(EMPTY_TABS);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const modelIds = useMemo(() => models.map((m) => m.id), [models]);
+  const { unreadCount, unreadByModel } = useNotifications(modelIds, { playSound: false });
 
   const reload = useCallback(async () => {
     try {
@@ -52,6 +57,7 @@ export function MessagesTabBar() {
           activeModelId: event.payload.activeModelId ?? null,
           barPlacement: event.payload.barPlacement ?? "top",
           insightsOpen: event.payload.insightsOpen ?? true,
+          notificationsOpen: Boolean(event.payload.notificationsOpen),
         });
       } else {
         void reload();
@@ -106,6 +112,12 @@ export function MessagesTabBar() {
     void setInsightsOpen(next).then((updated) => setTabs(updated)).catch(() => reload());
   };
 
+  const toggleNotifications = () => {
+    const next = !tabs.notificationsOpen;
+    setTabs((prev) => ({ ...prev, notificationsOpen: next }));
+    void setNotificationsOpen(next).then((updated) => setTabs(updated)).catch(() => reload());
+  };
+
   if (tabs.barPlacement === "sidebar") {
     return (
       <aside
@@ -121,8 +133,11 @@ export function MessagesTabBar() {
             stacked
             placement={tabs.barPlacement}
             insightsOpen={tabs.insightsOpen}
+            notificationsOpen={tabs.notificationsOpen}
+            unreadCount={unreadCount}
             onPlacement={changePlacement}
             onToggleInsights={toggleInsights}
+            onToggleNotifications={toggleNotifications}
           />
         </div>
         <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-2 overflow-y-auto overflow-x-hidden py-2">
@@ -130,6 +145,7 @@ export function MessagesTabBar() {
             const model = modelById.get(id);
             const label = model ? modelLabel(model) : `Modelo #${id}`;
             const active = tabs.activeModelId === id;
+            const modelUnread = unreadByModel.get(id) ?? 0;
             const tip = model?.username ? `${label} (@${model.username})` : label;
             return (
               <div key={id} className="group relative">
@@ -137,7 +153,7 @@ export function MessagesTabBar() {
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  title={tip}
+                  title={modelUnread > 0 ? `${tip} · ${modelUnread} sin leer` : tip}
                   onClick={() => void selectMessageTab(id)}
                   className="relative flex h-11 w-11 items-center justify-center rounded-full"
                   style={{
@@ -145,6 +161,17 @@ export function MessagesTabBar() {
                   }}
                 >
                   <TabAvatar model={model} id={id} label={label} size={40} />
+                  {modelUnread > 0 ? (
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"
+                      style={{
+                        background: "var(--danger)",
+                        boxShadow: "0 0 0 2px var(--nav-bg)",
+                      }}
+                    >
+                      {modelUnread > 9 ? "9+" : modelUnread}
+                    </span>
+                  ) : null}
                 </button>
                 <button
                   type="button"
@@ -218,8 +245,11 @@ export function MessagesTabBar() {
         <HubChrome
           placement={tabs.barPlacement}
           insightsOpen={tabs.insightsOpen}
+          notificationsOpen={tabs.notificationsOpen}
+          unreadCount={unreadCount}
           onPlacement={changePlacement}
           onToggleInsights={toggleInsights}
+          onToggleNotifications={toggleNotifications}
         />
       </div>
 
@@ -227,6 +257,7 @@ export function MessagesTabBar() {
         const model = modelById.get(id);
         const label = model ? modelLabel(model) : `Modelo #${id}`;
         const active = tabs.activeModelId === id;
+        const modelUnread = unreadByModel.get(id) ?? 0;
 
         return (
           <div
@@ -255,6 +286,14 @@ export function MessagesTabBar() {
           >
             <TabAvatar model={model} id={id} label={label} />
             <span className="truncate">{label}</span>
+            {modelUnread > 0 ? (
+              <span
+                className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-bold leading-none text-white"
+                style={{ background: "var(--danger)" }}
+              >
+                {modelUnread > 9 ? "9+" : modelUnread}
+              </span>
+            ) : null}
 
             <button
               type="button"
@@ -322,18 +361,24 @@ export function MessagesTabBar() {
 function HubChrome({
   placement,
   insightsOpen,
+  notificationsOpen,
+  unreadCount,
   stacked = false,
   onPlacement,
   onToggleInsights,
+  onToggleNotifications,
 }: {
   placement: MessageBarPlacement;
   insightsOpen: boolean;
+  notificationsOpen: boolean;
+  unreadCount: number;
   stacked?: boolean;
   onPlacement: (next: MessageBarPlacement) => void;
   onToggleInsights: () => void;
+  onToggleNotifications: () => void;
 }) {
   const item = (active: boolean) =>
-    `inline-flex h-7 w-7 items-center justify-center rounded transition-colors ${
+    `relative inline-flex h-7 w-7 items-center justify-center rounded transition-colors ${
       active ? "cf-chrome-active" : "cf-chrome-chip"
     }`;
   return (
@@ -371,6 +416,37 @@ function HubChrome({
         onClick={onToggleInsights}
       >
         {insightsOpen ? <PanelRightClose size={14} strokeWidth={2} /> : <PanelRightOpen size={14} strokeWidth={2} />}
+      </button>
+      <button
+        type="button"
+        className={item(notificationsOpen)}
+        aria-pressed={notificationsOpen}
+        title={
+          unreadCount > 0
+            ? `Notificaciones (${unreadCount} sin leer)`
+            : notificationsOpen
+              ? "Ocultar notificaciones"
+              : "Ver notificaciones"
+        }
+        aria-label={
+          unreadCount > 0
+            ? `Notificaciones (${unreadCount} sin leer)`
+            : "Notificaciones"
+        }
+        onClick={onToggleNotifications}
+      >
+        <Bell size={14} strokeWidth={2} />
+        {unreadCount > 0 ? (
+          <span
+            className="absolute -right-1 -top-1 flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"
+            style={{
+              background: "var(--danger)",
+              boxShadow: "0 0 0 1.5px var(--nav-bg)",
+            }}
+          >
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        ) : null}
       </button>
     </div>
   );

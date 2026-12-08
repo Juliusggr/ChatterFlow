@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-notification-logs"
+description = "Enables the get_notification_logs command without any pre-configured scope."
+commands.allow = ["get_notification_logs"]
+
+[[permission]]
+identifier = "deny-get-notification-logs"
+description = "Denies the get_notification_logs command without any pre-configured scope."
+commands.deny = ["get_notification_logs"]

@@ -90,6 +90,38 @@ impl NotifLogger {
             }
         }
     }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .log_path
+            .clone()
+    }
+
+    pub fn read_tail_lines(&self, max_lines: usize) -> Result<String, String> {
+        let limit = max_lines.clamp(1, 5_000);
+        let path = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(file) = guard.file.as_mut() {
+                let _ = file.flush();
+            }
+            guard.log_path.clone()
+        };
+
+        if !path.exists() {
+            return Ok(String::new());
+        }
+
+        let bytes = fs::read(&path).map_err(|err| format!("No se pudo leer notifications.log: {err}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(limit);
+        Ok(lines[start..].join("\n"))
+    }
 }
 
 fn open_append(path: &PathBuf) -> (Option<File>, u64) {
@@ -160,6 +192,25 @@ mod tests {
         assert!(old_text.contains("[model=m1] [fan=f1] [msg=100] [src=ws] -> ENQUEUED -> TOAST_SHOWN"));
         assert!(old_text.contains("[model=m1] [fan=f2] [msg=101] [src=poll] -> DROPPED:already_seen"));
         assert!(current_text.contains("[model=m2] [fan=-] [msg=102] [src=ws] -> DROPPED:fan_muted"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_tail_lines_and_reports_log_path() {
+        let dir = temp_dir("tail");
+        let logger = NotifLogger::with_max_bytes(dir.clone(), 64 * 1024);
+
+        assert_eq!(logger.log_path(), dir.join("notifications.log"));
+        for idx in 1..=6 {
+            logger.log_decision("m1", "f1", &idx.to_string(), "poll", "ENQUEUED -> TOAST_SHOWN");
+        }
+
+        let tail = logger.read_tail_lines(2).expect("tail read");
+        let tail_lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(tail_lines.len(), 2);
+        assert!(tail_lines[0].contains("[msg=5]"));
+        assert!(tail_lines[1].contains("[msg=6]"));
 
         let _ = fs::remove_dir_all(&dir);
     }

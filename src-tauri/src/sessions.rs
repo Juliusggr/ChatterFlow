@@ -37,6 +37,7 @@ pub struct MessageTabsState {
     pub active_model_id: Option<String>,
     pub bar_placement: MessageBarPlacement,
     pub insights_open: bool,
+    pub notifications_open: bool,
 }
 
 impl Default for MessageTabsState {
@@ -46,6 +47,7 @@ impl Default for MessageTabsState {
             active_model_id: None,
             bar_placement: MessageBarPlacement::default(),
             insights_open: true,
+            notifications_open: false,
         }
     }
 }
@@ -65,9 +67,11 @@ fn default_insights_open() -> bool {
 
 const MESSAGES_WINDOW_LABEL: &str = "messages-hub";
 const MESSAGES_TABS_LABEL: &str = "messages-tabs";
+const MESSAGES_NOTIFS_LABEL: &str = "messages-notifications";
 const TAB_BAR_HEIGHT: f64 = 44.0;
 const SIDEBAR_WIDTH: f64 = 60.0;
 const INSIGHTS_WIDTH: f64 = 300.0;
+const NOTIFS_WIDTH: f64 = 360.0;
 static APP_DARK: AtomicBool = AtomicBool::new(false);
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 static HUB_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -390,6 +394,27 @@ pub async fn set_insights_open(app: &AppHandle, open: bool) -> Result<MessageTab
     Ok(snapshot)
 }
 
+pub async fn set_notifications_open(
+    app: &AppHandle,
+    open: bool,
+) -> Result<MessageTabsState, String> {
+    {
+        let mut state = messages_hub_state()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.notifications_open = open;
+    }
+    layout_messages_hub(app);
+    if open {
+        if let Some(notifs_view) = app.get_webview(MESSAGES_NOTIFS_LABEL) {
+            let _ = notifs_view.set_focus();
+        }
+    }
+    let snapshot = get_message_tabs(app).await;
+    let _ = app.emit("message-tabs-changed", &snapshot);
+    Ok(snapshot)
+}
+
 fn messages_insights_label(model_id: &str) -> String {
     format!("messages-{model_id}-insights")
 }
@@ -441,6 +466,13 @@ fn theme_bootstrap() -> String {
 fn tabs_script() -> String {
     format!(
         "window.__CF_VIEW__ = \"messages-tabs\";{}",
+        theme_bootstrap()
+    )
+}
+
+fn notifications_pane_script() -> String {
+    format!(
+        "window.__CF_VIEW__ = \"messages-notifications\";{}",
         theme_bootstrap()
     )
 }
@@ -1618,11 +1650,15 @@ async fn finish_removing_tab(
 }
 
 fn default_message_panes(placement: MessageBarPlacement) -> MessagePanes {
-    message_panes(1280.0, 800.0, placement, true).unwrap_or(MessagePanes {
+    message_panes(1280.0, 800.0, placement, true, false).unwrap_or(MessagePanes {
         tabs_x: 0.0,
         tabs_y: 0.0,
         tabs_width: 1280.0,
         tabs_height: TAB_BAR_HEIGHT,
+        notifs_x: 0.0,
+        notifs_y: TAB_BAR_HEIGHT,
+        notifs_width: 0.0,
+        notifs_height: 800.0 - TAB_BAR_HEIGHT,
         chat_x: 0.0,
         chat_y: TAB_BAR_HEIGHT,
         chat_width: 900.0,
@@ -1675,6 +1711,31 @@ fn ensure_hub_window(
         )
         .map_err(|err| err.to_string())?;
 
+    let notifs_builder = tauri::webview::WebviewBuilder::new(
+        MESSAGES_NOTIFS_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .background_color(tauri::window::Color(15, 23, 42, 255))
+    .initialization_script(notifications_pane_script());
+    #[cfg(target_os = "windows")]
+    let notifs_builder = notifs_builder.additional_browser_args(APP_WEBVIEW_ARGS);
+    if let Ok(notifs_view) = created.add_child(
+        notifs_builder,
+        tauri::LogicalPosition::new(initial_panes.notifs_x, initial_panes.notifs_y),
+        tauri::LogicalSize::new(
+            initial_panes.notifs_width.max(NOTIFS_WIDTH),
+            initial_panes.notifs_height.max(200.0),
+        ),
+    ) {
+        if !messages_hub_state()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .notifications_open
+        {
+            let _ = notifs_view.hide();
+        }
+    }
+
     let host = created.clone();
     let closing = created.clone();
     let app_for_events = app.clone();
@@ -1691,8 +1752,12 @@ fn ensure_hub_window(
                     let prev = state.open_model_ids.clone();
                     state.open_model_ids.clear();
                     state.active_model_id = None;
+                    state.notifications_open = false;
                     (prev, state.clone())
                 };
+                if let Some(notifs_view) = app_for_events.get_webview(MESSAGES_NOTIFS_LABEL) {
+                    let _ = notifs_view.hide();
+                }
                 for id in removed_ids {
                     if let Some(of_view) = app_for_events.get_webview(&messages_of_label(&id)) {
                         park_of_webview(&of_view);
@@ -2036,6 +2101,10 @@ struct MessagePanes {
     tabs_y: f64,
     tabs_width: f64,
     tabs_height: f64,
+    notifs_x: f64,
+    notifs_y: f64,
+    notifs_width: f64,
+    notifs_height: f64,
     chat_x: f64,
     chat_y: f64,
     chat_width: f64,
@@ -2051,6 +2120,7 @@ fn message_panes(
     height: f64,
     placement: MessageBarPlacement,
     insights_open: bool,
+    notifications_open: bool,
 ) -> Option<MessagePanes> {
     if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
         return None;
@@ -2064,17 +2134,26 @@ fn message_panes(
             } else {
                 0.0
             };
-            let chat_width = (width - insights_width).max(0.0);
+            let notifs_width = if notifications_open {
+                NOTIFS_WIDTH.min((width - insights_width).max(0.0) * 0.50)
+            } else {
+                0.0
+            };
+            let chat_width = (width - notifs_width - insights_width).max(0.0);
             Some(MessagePanes {
                 tabs_x: 0.0,
                 tabs_y: 0.0,
                 tabs_width: width,
                 tabs_height: tab_bar_height,
-                chat_x: 0.0,
+                notifs_x: 0.0,
+                notifs_y: tab_bar_height,
+                notifs_width,
+                notifs_height: content_height,
+                chat_x: notifs_width,
                 chat_y: tab_bar_height,
                 chat_width,
                 chat_height: content_height,
-                insights_x: chat_width,
+                insights_x: notifs_width + chat_width,
                 insights_y: tab_bar_height,
                 insights_width,
                 insights_height: content_height,
@@ -2088,17 +2167,26 @@ fn message_panes(
             } else {
                 0.0
             };
-            let chat_width = (remaining_width - insights_width).max(0.0);
+            let notifs_width = if notifications_open {
+                NOTIFS_WIDTH.min((remaining_width - insights_width).max(0.0) * 0.50)
+            } else {
+                0.0
+            };
+            let chat_width = (remaining_width - notifs_width - insights_width).max(0.0);
             Some(MessagePanes {
                 tabs_x: 0.0,
                 tabs_y: 0.0,
                 tabs_width: sidebar_width,
                 tabs_height: height,
-                chat_x: sidebar_width,
+                notifs_x: sidebar_width,
+                notifs_y: 0.0,
+                notifs_width,
+                notifs_height: height,
+                chat_x: sidebar_width + notifs_width,
                 chat_y: 0.0,
                 chat_width,
                 chat_height: height,
-                insights_x: sidebar_width + chat_width,
+                insights_x: sidebar_width + notifs_width + chat_width,
                 insights_y: 0.0,
                 insights_width,
                 insights_height: height,
@@ -2132,6 +2220,7 @@ fn layout_messages_hub(app: &AppHandle) {
         logical_height,
         state.bar_placement,
         state.insights_open,
+        state.notifications_open,
     ) else {
         return;
     };
@@ -2139,6 +2228,20 @@ fn layout_messages_hub(app: &AppHandle) {
         let _ = tabs.set_position(tauri::LogicalPosition::new(panes.tabs_x, panes.tabs_y));
         let _ = tabs.set_size(tauri::LogicalSize::new(panes.tabs_width, panes.tabs_height));
         let _ = tabs.show();
+    }
+    let hub_visible = HUB_VISIBLE.load(Ordering::SeqCst);
+    if let Some(notifs_view) = app.get_webview(MESSAGES_NOTIFS_LABEL) {
+        if hub_visible && state.notifications_open && panes.notifs_width >= 8.0 {
+            place_webview(
+                &notifs_view,
+                panes.notifs_x,
+                panes.notifs_y,
+                panes.notifs_width,
+                panes.notifs_height,
+            );
+        } else {
+            let _ = notifs_view.hide();
+        }
     }
     let mut all_ids = state.open_model_ids.clone();
     for id in known_model_ids()
@@ -2150,7 +2253,8 @@ fn layout_messages_hub(app: &AppHandle) {
             all_ids.push(id.clone());
         }
     }
-    let hub_visible = HUB_VISIBLE.load(Ordering::SeqCst);
+    let hub_visible_unused_check = hub_visible;
+    let _ = hub_visible_unused_check;
     let mut active_of: Option<tauri::Webview> = None;
     for id in &all_ids {
         let is_active = hub_visible
@@ -5092,25 +5196,26 @@ mod tests {
 
     #[test]
     fn minimized_panes_are_left_alone_and_a_normal_window_splits() {
-        assert!(message_panes(0.0, 0.0, MessageBarPlacement::Top, true).is_none());
-        assert!(message_panes(1280.0, 0.0, MessageBarPlacement::Sidebar, true).is_none());
+        assert!(message_panes(0.0, 0.0, MessageBarPlacement::Top, true, false).is_none());
+        assert!(message_panes(1280.0, 0.0, MessageBarPlacement::Sidebar, true, false).is_none());
 
-        let top = message_panes(1280.0, 800.0, MessageBarPlacement::Top, true).unwrap();
+        let top = message_panes(1280.0, 800.0, MessageBarPlacement::Top, true, false).unwrap();
         assert_eq!(top.tabs_x, 0.0);
         assert_eq!(top.tabs_y, 0.0);
         assert_eq!(top.tabs_width, 1280.0);
         assert_eq!(top.tabs_height, 44.0);
+        assert_eq!(top.notifs_width, 0.0);
         assert_eq!(top.chat_x, 0.0);
         assert_eq!(top.chat_y, 44.0);
         assert_eq!(top.chat_height, 756.0);
         assert_eq!(top.chat_width, 980.0);
         assert_eq!(top.insights_x, 980.0);
         assert_eq!(top.insights_width, 300.0);
-        let collapsed = message_panes(1280.0, 800.0, MessageBarPlacement::Top, false).unwrap();
+        let collapsed = message_panes(1280.0, 800.0, MessageBarPlacement::Top, false, false).unwrap();
         assert_eq!(collapsed.insights_width, 0.0);
         assert_eq!(collapsed.chat_width, 1280.0);
 
-        let side = message_panes(1280.0, 800.0, MessageBarPlacement::Sidebar, true).unwrap();
+        let side = message_panes(1280.0, 800.0, MessageBarPlacement::Sidebar, true, false).unwrap();
         assert_eq!(side.tabs_x, 0.0);
         assert_eq!(side.tabs_y, 0.0);
         assert_eq!(side.tabs_width, 60.0);
@@ -5121,6 +5226,14 @@ mod tests {
         assert!(side.chat_width > 600.0);
         assert_eq!(side.insights_x, side.chat_x + side.chat_width);
         assert_eq!(side.insights_height, 800.0);
+
+        let side_with_notifs =
+            message_panes(1280.0, 800.0, MessageBarPlacement::Sidebar, true, true).unwrap();
+        assert_eq!(side_with_notifs.notifs_x, 60.0);
+        assert_eq!(side_with_notifs.notifs_width, 360.0);
+        assert_eq!(side_with_notifs.chat_x, 420.0);
+        assert_eq!(side_with_notifs.chat_width, 560.0);
+        assert_eq!(side_with_notifs.insights_x, 980.0);
     }
 
     #[test]
