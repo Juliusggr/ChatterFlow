@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "creatorfloww"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
