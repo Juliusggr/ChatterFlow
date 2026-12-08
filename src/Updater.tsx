@@ -630,6 +630,27 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.6.6": {
+    headline: "Novedades en CreatorFloww v0.6.6",
+    subtitle: "Notificaciones nativas en tiempo real corregidas y activas tanto en el Dashboard como dentro de Mensajes.",
+    items: [
+      {
+        title: "Entrega inmediata por WebSocket + Polling corregido",
+        description:
+          "Los mensajes nuevos, propinas y compras PPV recibidos por WebSocket disparan la notificación nativa y aparecen en la app al instante, sin bloqueos previos al primer polling.",
+      },
+      {
+        title: "Centro de notificaciones en Dashboard y Mensajes",
+        description:
+          "Abre la campana desde la barra lateral o desde la ventana de Mensajes con contadores por modelo, filtros por tipo, salto directo al chat y silenciado local por fan.",
+      },
+      {
+        title: "Cierre limpio y diagnóstico integrado",
+        description:
+          "Cierre completo de procesos secundarios al salir de la app y exportación de notifications.log en un clic desde el centro de notificaciones.",
+      },
+    ],
+  },
   "0.6.5": {
     headline: "Novedades en CreatorFloww v0.6.5",
     subtitle: "Nuevo sistema de notificaciones nativas en tiempo real, disponible tanto en el Dashboard como dentro de Mensajes.",

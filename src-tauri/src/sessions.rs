@@ -4257,9 +4257,9 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     }}, 8000);
     try {{
       if (!window.__CF_CREATOR_ID) {{
-        const meRes = await client.get("https://onlyfans.com/api2/v2/users/me", {{ timeout: 6000 }});
+        const meRes = await client.get("https://onlyfans.com/api2/v2/users/me");
         const meStatus = (meRes && meRes.status) || 200;
-        const meRaw = meRes && meRes.data;
+        const meRaw = meRes && meRes.data !== undefined ? meRes.data : meRes;
         const meData = typeof meRaw === "string" ? JSON.parse(meRaw) : meRaw;
         if (meStatus >= 400 || !meData || meData.id == null) return;
         deliver(
@@ -4270,18 +4270,18 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       }}
       const seq = notifPollSeq++;
       const requests = [
-        client.get("https://onlyfans.com/api2/v2/chats?limit=15&offset=0&order=recent", {{ timeout: 7000 }})
+        client.get("https://onlyfans.com/api2/v2/chats?limit=10&offset=0&order=recent")
       ];
       const checkPurchases = seq === 0 || seq % 2 === 1;
       const checkTips = seq === 0;
       if (checkPurchases) {{
         requests.push(
-          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=purchases", {{ timeout: 7000 }})
+          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=purchases")
         );
       }}
       if (checkTips) {{
         requests.push(
-          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=tips", {{ timeout: 7000 }})
+          client.get("https://onlyfans.com/api2/v2/users/notifications?limit=15&type=tips")
         );
       }}
       const settled = await Promise.allSettled(requests);
@@ -4289,7 +4289,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       if (!chatsSettled || chatsSettled.status !== "fulfilled") return;
       const chatsRes = chatsSettled.value;
       if (!chatsRes || (chatsRes.status && chatsRes.status >= 400)) return;
-      const chatsBody = typeof chatsRes.data === "string" ? JSON.parse(chatsRes.data) : chatsRes.data;
+      const chatsRaw = chatsRes.data !== undefined ? chatsRes.data : chatsRes;
+      const chatsBody = typeof chatsRaw === "string" ? JSON.parse(chatsRaw) : chatsRaw;
       const chatList = Array.isArray(chatsBody)
         ? chatsBody
         : (chatsBody && (chatsBody.list || chatsBody.chats || chatsBody.items)) || [];
@@ -4314,7 +4315,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
         if (pSettled && pSettled.status === "fulfilled") {{
           const pRes = pSettled.value;
           if (pRes && (!pRes.status || pRes.status < 400)) {{
-            const pBody = typeof pRes.data === "string" ? JSON.parse(pRes.data) : pRes.data;
+            const pRaw = pRes.data !== undefined ? pRes.data : pRes;
+            const pBody = typeof pRaw === "string" ? JSON.parse(pRaw) : pRaw;
             const pList = Array.isArray(pBody) ? pBody : (pBody && (pBody.list || pBody.items)) || [];
             if (Array.isArray(pList)) {{
               for (let j = 0; j < pList.length; j += 1) {{
@@ -4330,7 +4332,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
         if (tSettled && tSettled.status === "fulfilled") {{
           const tRes = tSettled.value;
           if (tRes && (!tRes.status || tRes.status < 400)) {{
-            const tBody = typeof tRes.data === "string" ? JSON.parse(tRes.data) : tRes.data;
+            const tRaw = tRes.data !== undefined ? tRes.data : tRes;
+            const tBody = typeof tRaw === "string" ? JSON.parse(tRaw) : tRaw;
             const tList = Array.isArray(tBody) ? tBody : (tBody && (tBody.list || tBody.items)) || [];
             if (Array.isArray(tList)) {{
               for (let j = 0; j < tList.length; j += 1) {{
@@ -5257,7 +5260,7 @@ mod tests {
         assert!(script.contains("window.__cfPollNotifications"));
         assert!(script.contains("__cfNotifPollInFlight"));
         assert!(script.contains("ingest_of_notification_batch"));
-        assert!(script.contains("/api2/v2/chats?limit=15&offset=0&order=recent"));
+        assert!(script.contains("/api2/v2/chats?limit=10&offset=0&order=recent"));
         assert!(script.contains("/api2/v2/users/notifications?limit=15&type=purchases"));
         assert!(!script.contains("setInterval(() => window.__cfPollNotifications"));
         assert!(script.contains("isHourglassButton"));

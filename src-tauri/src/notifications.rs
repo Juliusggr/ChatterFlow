@@ -460,10 +460,11 @@ impl NotifEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
 
-        // Paso A: Seeding inicial (sin disparar toasts históricos).
-        // Solo el primer snapshot completo de `poll` sella `is_seeded = true`, evitando
-        // que un frame aislado de WS previo al primer poll provoque flood del historial.
-        if !state.is_seeded {
+        // Paso A: Seeding inicial SOLO para `poll` (snapshot histórico de bandeja).
+        // Los frames en tiempo real de `ws` nunca se bloquean esperando el primer `poll`:
+        // pasan directamente al Paso B (filtrados por seen_msg_ids, watermark, creator, stale_age y mute),
+        // manteniendo `is_seeded = false` hasta que el primer `poll` selle el historial sin flood.
+        if !state.is_seeded && source == NotifSource::Poll {
             let count = events.len();
             for ev in &events {
                 let msg_id = ev.msg_id.trim();
@@ -472,16 +473,6 @@ impl NotifEngine {
                     state.record_seen(msg_id);
                     state.update_fan_watermark(&fan_id, parse_msg_id_u64(msg_id));
                 }
-            }
-            if source == NotifSource::Ws {
-                self.logger.log_decision(
-                    model_key,
-                    "-",
-                    "-",
-                    src_str,
-                    &format!("PRE_SEED_BUFFER(count={count})"),
-                );
-                return 0;
             }
             state.is_seeded = true;
             self.logger.log_decision(
@@ -975,13 +966,13 @@ mod tests {
     }
 
     #[test]
-    fn pre_seed_ws_frame_does_not_seal_initial_seed_before_poll() {
+    fn live_ws_delivers_before_first_poll_while_first_poll_still_seeds_silently() {
         let (data_dir, log_dir) = temp_dirs("pre_seed_ws");
         let engine = NotifEngine::new(data_dir.clone(), log_dir.clone());
         let now = 1_700_000_000_i64;
         let mut delivered = Vec::new();
 
-        // WS arrives before first Poll: buffered silently without setting is_seeded = true
+        // Live WS arrives before first Poll: delivers immediately without sealing Poll's initial seed
         let ws_pre = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
@@ -993,8 +984,9 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(ws_pre, 0);
-        assert!(delivered.is_empty());
+        assert_eq!(ws_pre, 1);
+        assert_eq!(delivered, vec!["100"]);
+        delivered.clear();
 
         // First Poll snapshot must STILL seed silently rather than flooding historical inbox
         let poll_seed = engine.process_batch_internal(
@@ -1030,7 +1022,6 @@ mod tests {
         assert_eq!(delivered, vec!["201"]);
 
         let log_text = fs::read_to_string(log_dir.join("notifications.log")).unwrap();
-        assert!(log_text.contains("PRE_SEED_BUFFER(count=1)"));
         assert!(log_text.contains("SEEDED(count=2)"));
         assert!(log_text.contains("ENQUEUED -> TOAST_SHOWN"));
 

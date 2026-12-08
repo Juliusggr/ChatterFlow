@@ -28,6 +28,7 @@ pub fn run() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
                     sessions::shutdown_secondary_windows(window.app_handle());
+                    window.app_handle().exit(0);
                 }
             }
         })
