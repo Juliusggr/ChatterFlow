@@ -1009,10 +1009,10 @@ fn ensure_background_monitor_on_main(
     let nav_model_id = model.id.clone();
     let init_script = match remote_session {
         Some(session) => with_seeded_local_storage(
-            capture_script(&model.id, true),
+            capture_script(&model.id, true, model.of_user_id.as_deref()),
             &session.local_storage,
         ),
-        None => capture_script(&model.id, true),
+        None => capture_script(&model.id, true, model.of_user_id.as_deref()),
     };
     let builder = tauri::webview::WebviewBuilder::new(
         of_label.clone(),
@@ -1573,6 +1573,7 @@ pub async fn select_message_tab(
     }
     if let Some(of_view) = app.get_webview(&messages_of_label(model_id)) {
         let _ = of_view.set_focus();
+        let _ = of_view.eval("window.__CF_REPORT_ACTIVE_FAN?.()");
     }
     emit_tabs_changed(app).await;
     Ok(())
@@ -1828,10 +1829,10 @@ pub async fn open_messages(
             std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
             let init_script = match remote_session.as_ref() {
                 Some(session) => with_seeded_local_storage(
-                    capture_script(&model.id, true),
+                    capture_script(&model.id, true, model.of_user_id.as_deref()),
                     &session.local_storage,
                 ),
-                None => capture_script(&model.id, true),
+                None => capture_script(&model.id, true, model.of_user_id.as_deref()),
             };
             let remote_ua = remote_session
                 .as_ref()
@@ -1977,10 +1978,10 @@ fn open_or_focus(
     };
     let init_script = match remote_session {
         Some(session) => with_seeded_local_storage(
-            capture_script(&model.id, false),
+            capture_script(&model.id, false, model.of_user_id.as_deref()),
             &session.local_storage,
         ),
-        None => capture_script(&model.id, false),
+        None => capture_script(&model.id, false, model.of_user_id.as_deref()),
     };
     let remote_ua = remote_session
         .map(|s| s.user_agent.trim())
@@ -2982,13 +2983,16 @@ fn schedule_profile_link(app: &AppHandle, model_id: String, label: String) {
     });
 }
 
-fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
+fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&str>) -> String {
     let model_id_json = serde_json::to_string(model_id).unwrap_or_else(|_| "\"\"".to_owned());
+    let creator_id_json = serde_json::to_string(creator_of_id.unwrap_or("").trim())
+        .unwrap_or_else(|_| "\"\"".to_owned());
     let dark = app_is_dark();
     let base = format!(
         r##"
 (() => {{
   const modelId = {model_id_json};
+  const knownCreatorId = {creator_id_json};
   const stayInChats = {stay_in_chats};
   let ofDark = {dark};
   window.__CF_FORCE_LINK = (force) => {{
@@ -3496,6 +3500,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
     const fanId = usableFan(match && match[1]);
     if (fanId) emitFan(fanId);
   }};
+  window.__CF_REPORT_ACTIVE_FAN = fanFromUrl;
   function earningsAllowed() {{
     try {{
       return sessionStorage.getItem("cf-allow-earnings") === "1";
@@ -4007,21 +4012,26 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
   }}
   function notifMapChatMessage(msg, fallbackFan) {{
     if (!msg || typeof msg !== "object" || msg.id == null) return null;
-    const creatorId = String(window.__CF_CREATOR_ID || "");
+    const creatorId = String(window.__CF_CREATOR_ID || knownCreatorId || "");
     const fromUser = notifExtractUser(msg.fromUser || msg.user || msg.author || msg.sender);
     const toUser = notifExtractUser(msg.toUser || msg.recipient || msg.withUser);
     const fromId = fromUser ? fromUser.id : "";
     const toId = toUser ? toUser.id : "";
     const fallbackId = fallbackFan ? fallbackFan.id : "";
+    const chatUserId = msg.chatUserId != null ? String(msg.chatUserId).trim() : "";
     const isFromCreator = Boolean(
+      msg.isMine ||
+      msg.isFromCreator ||
+      msg.is_from_creator ||
+      msg.isFromQueue ||
       (creatorId && fromId && fromId === creatorId) ||
       (fallbackId && fromId && fromId !== fallbackId) ||
-      msg.isFromQueue
+      (chatUserId && fromId && fromId !== chatUserId)
     );
     const fanUser = isFromCreator
-      ? (toUser || fallbackFan || (msg.chatUserId != null ? {{ id: String(msg.chatUserId), name: "Fan" }} : null))
-      : (fromUser || fallbackFan || (msg.chatUserId != null ? {{ id: String(msg.chatUserId), name: "Fan" }} : null));
-    const fanId = fanUser && fanUser.id ? fanUser.id : (isFromCreator ? toId : (msg.chatUserId != null ? String(msg.chatUserId) : ""));
+      ? (toUser || fallbackFan || (chatUserId ? {{ id: chatUserId, name: "Fan" }} : null))
+      : (fromUser || fallbackFan || (chatUserId ? {{ id: chatUserId, name: "Fan" }} : null));
+    const fanId = fanUser && fanUser.id ? fanUser.id : (isFromCreator ? toId : chatUserId);
     if (!fanId || (creatorId && fanId === creatorId)) return null;
     const text = notifStripHtml(msg.text || msg.message || "");
     const tipVal = Number(msg.tipAmount || msg.tipSumm || 0);
@@ -4044,6 +4054,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool) -> String {
       text: text,
       created_at_unix: notifToUnix(msg.createdAt || msg.created_at),
       is_from_creator: isFromCreator,
+      from_user_id: fromId,
       amount: amount
     }};
   }}
@@ -5241,7 +5252,7 @@ mod tests {
 
     #[test]
     fn capture_script_includes_clean_composer_and_auto_expiry() {
-        let script = super::capture_script("model-uuid-42", false);
+        let script = super::capture_script("model-uuid-42", false, Some("999001"));
         assert!(script.contains("cleanComposerButtons"));
         assert!(script.contains("mountChatEmoji"));
         assert!(script.contains("__CF_APPLY_THEME"));
@@ -5321,7 +5332,7 @@ mod tests {
 
     #[test]
     fn chat_composer_keeps_native_ppv_controls_without_custom_bar() {
-        let script = super::capture_script("model-uuid-42", true);
+        let script = super::capture_script("model-uuid-42", true, Some("999001"));
         assert!(script.contains("function isChatPage()"));
         assert!(script.contains("if (isChatPage()) return false;"));
         assert!(script.contains("if (isChatPage()) return;"));
@@ -5332,7 +5343,7 @@ mod tests {
 
     #[test]
     fn capture_script_guards_null_document_element_at_document_start() {
-        let script = super::capture_script("model-uuid-42", false);
+        let script = super::capture_script("model-uuid-42", false, Some("999001"));
         assert!(script.contains("const root = document.documentElement;\n      if (root) {"));
         assert!(script.contains("DOMContentLoaded"));
     }

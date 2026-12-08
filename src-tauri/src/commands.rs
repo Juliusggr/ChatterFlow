@@ -250,10 +250,20 @@ pub async fn sync_model_data(
 }
 
 #[tauri::command]
-pub fn fan_selected(app: AppHandle, model_id: String, of_fan_id: String) -> Result<(), String> {
+pub fn fan_selected(
+    app: AppHandle,
+    notif_engine: State<'_, NotifEngine>,
+    model_id: String,
+    of_fan_id: String,
+) -> Result<(), String> {
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    if let Some(snapshot) = notif_engine.mark_fan_notifications_read(&effective_model_id, &of_fan_id)
+    {
+        let _ = app.emit("cf-notifications-updated", &snapshot);
+    }
     app.emit(
         "fan-selected",
-        serde_json::json!({ "modelId": model_id, "ofFanId": of_fan_id }),
+        serde_json::json!({ "modelId": effective_model_id, "ofFanId": of_fan_id }),
     )
     .map_err(|err| err.to_string())
 }

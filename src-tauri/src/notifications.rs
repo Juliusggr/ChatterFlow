@@ -67,6 +67,8 @@ pub struct IncomingNotifEvent {
     pub created_at_unix: i64,
     #[serde(alias = "is_from_creator", default)]
     pub is_from_creator: bool,
+    #[serde(alias = "from_user_id", default)]
+    pub from_user_id: String,
     #[serde(default)]
     pub amount: Option<f64>,
 }
@@ -382,6 +384,34 @@ impl NotifEngine {
         guard.iter().cloned().collect()
     }
 
+    pub fn mark_fan_notifications_read(
+        &self,
+        model_id: &str,
+        fan_id: &str,
+    ) -> Option<Vec<StoredNotification>> {
+        let model_key = model_id.trim();
+        let fan_key = normalize_fan_id(fan_id);
+        if model_key.is_empty() || fan_key.is_empty() {
+            return None;
+        }
+        let mut guard = self
+            .recent
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut changed = false;
+        for item in guard.iter_mut() {
+            if !item.read && item.model_id == model_key && item.fan_id == fan_key {
+                item.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            Some(guard.iter().cloned().collect())
+        } else {
+            None
+        }
+    }
+
     pub fn mark_all_notifications_read(&self) -> Vec<StoredNotification> {
         let mut guard = self
             .recent
@@ -406,17 +436,42 @@ impl NotifEngine {
         app: &AppHandle,
         model_id: &str,
         source: NotifSource,
-        events: Vec<IncomingNotifEvent>,
+        mut events: Vec<IncomingNotifEvent>,
     ) -> usize {
         let cached = app
             .try_state::<SupabaseStore>()
             .and_then(|store| store.cached_model(model_id));
+        let creator_of_id = cached
+            .as_ref()
+            .and_then(|model| model.of_user_id.as_deref())
+            .map(normalize_fan_id)
+            .filter(|id| !id.is_empty());
+        if let Some(ref cid) = creator_of_id {
+            for ev in &mut events {
+                let from_norm = normalize_fan_id(&ev.from_user_id);
+                let fan_norm = normalize_fan_id(&ev.fan_id);
+                if (!from_norm.is_empty() && from_norm == *cid)
+                    || (!fan_norm.is_empty() && fan_norm == *cid)
+                {
+                    ev.is_from_creator = true;
+                }
+            }
+        }
+        let mut replied_fans: Vec<String> = Vec::new();
+        for ev in &events {
+            if ev.is_from_creator {
+                let fan_norm = normalize_fan_id(&ev.fan_id);
+                if !fan_norm.is_empty() && !replied_fans.contains(&fan_norm) {
+                    replied_fans.push(fan_norm);
+                }
+            }
+        }
         let (model_name, model_username, model_avatar) = match cached {
             Some(model) => (model.display_name, model.username, model.avatar_url),
             None => (String::new(), String::new(), None),
         };
         let now_unix = chrono::Utc::now().timestamp();
-        self.process_batch_internal(
+        let delivered = self.process_batch_internal(
             model_id,
             (&model_name, &model_username, model_avatar.as_deref()),
             source,
@@ -435,7 +490,13 @@ impl NotifEngine {
                 let _ = app.emit("cf-notification", payload);
                 toast_result
             },
-        )
+        );
+        for fan_id in replied_fans {
+            if let Some(snapshot) = self.mark_fan_notifications_read(model_id, &fan_id) {
+                let _ = app.emit("cf-notifications-updated", &snapshot);
+            }
+        }
+        delivered
     }
 
     fn process_batch_internal<F>(
@@ -779,6 +840,7 @@ mod tests {
             text: format!("hola {msg_id}"),
             created_at_unix,
             is_from_creator: false,
+            from_user_id: fan_id.to_owned(),
             amount: None,
         }
     }
@@ -953,6 +1015,7 @@ mod tests {
                 text: "".to_owned(),
                 created_at_unix: now - 1,
                 is_from_creator: false,
+                from_user_id: "fan2".to_owned(),
                 amount: Some(25.0),
             }],
             now,
@@ -1058,6 +1121,15 @@ mod tests {
         let after_one = engine.mark_notification_read("m1:message:105");
         assert!(after_one[0].read);
         assert!(!after_one[1].read);
+
+        let after_fan = engine
+            .mark_fan_notifications_read("m1", "u1")
+            .is_none();
+        assert!(after_fan);
+        let after_real_fan = engine
+            .mark_fan_notifications_read("m1", "fan1")
+            .expect("marks remaining fan1 items read");
+        assert!(after_real_fan.iter().all(|item| item.read));
 
         let after_all = engine.mark_all_notifications_read();
         assert!(after_all.iter().all(|item| item.read));

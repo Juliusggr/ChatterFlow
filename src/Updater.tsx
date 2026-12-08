@@ -630,6 +630,22 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.6.7": {
+    headline: "Novedades en CreatorFloww v0.6.7",
+    subtitle: "Notificaciones pulidas: cero avisos de tus propios mensajes y contadores que se limpian automáticamente al abrir o responder cada chat.",
+    items: [
+      {
+        title: "Cero notificaciones de tus propios mensajes",
+        description:
+          "Doble validación (en el WebView con el ID de la modelo desde el inicio y en Rust contra la cuenta en memoria) para que los mensajes que envías jamás disparen notificaciones.",
+      },
+      {
+        title: "Contadores automáticos al abrir o responder chats",
+        description:
+          "Al abrir un chat en OnlyFans, volver a una pestaña con un chat abierto o responderle a un fan, el contador rojo del avatar y de la campana se descuenta automáticamente en Mensajes y Dashboard.",
+      },
+    ],
+  },
   "0.6.6": {
     headline: "Novedades en CreatorFloww v0.6.6",
     subtitle: "Notificaciones nativas en tiempo real corregidas y activas tanto en el Dashboard como dentro de Mensajes.",
