@@ -630,6 +630,22 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.7.1": {
+    headline: "Novedades en CreatorFloww v0.7.1",
+    subtitle: "Los mensajes que envías ya no avisan, y puedes silenciar todas las notificaciones desde la campana.",
+    items: [
+      {
+        title: "Sin avisos de tus propios mensajes",
+        description:
+          "El eco de OnlyFans al enviar un mensaje ya no se muestra como si el fan te hubiera escrito.",
+      },
+      {
+        title: "Silenciar notificaciones",
+        description:
+          "La campana del centro de notificaciones corta los avisos de Windows y el sonido. La lista sigue guardando los eventos para revisarlos después.",
+      },
+    ],
+  },
   "0.6.8": {
     headline: "Novedades en CreatorFloww v0.6.8",
     subtitle: "Corrección crítica en el conteo de suscripciones de Droppers y ventas instantáneas de Chatters durante sus turnos.",

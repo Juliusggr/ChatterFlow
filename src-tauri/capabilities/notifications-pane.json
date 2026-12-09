@@ -11,6 +11,8 @@
     "allow-open-messages",
     "allow-select-message-tab",
     "allow-set-notifications-open",
+    "allow-get-notifications-muted",
+    "allow-set-notifications-muted",
     "allow-toggle-mute-fan",
     "allow-get-muted-fans",
     "allow-get-notification-logs",

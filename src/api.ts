@@ -114,6 +114,14 @@ export function toggleMuteFan(modelId: string, fanId: string): Promise<boolean> 
   return invoke("toggle_mute_fan", { modelId, fanId });
 }
 
+export function getNotificationsMuted(): Promise<boolean> {
+  return invoke("get_notifications_muted");
+}
+
+export function setNotificationsMuted(muted: boolean): Promise<boolean> {
+  return invoke("set_notifications_muted", { muted });
+}
+
 export function getMutedFans(modelId: string): Promise<string[]> {
   return invoke("get_muted_fans", { modelId });
 }

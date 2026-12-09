@@ -69,6 +69,13 @@ pub struct IncomingNotifEvent {
     pub is_from_creator: bool,
     #[serde(alias = "from_user_id", default)]
     pub from_user_id: String,
+    /// Destinatario del mensaje. En `messages.sent` OnlyFans manda `toUser`
+    /// (el fan) y omite `fromUser`.
+    #[serde(alias = "to_user_id", default)]
+    pub to_user_id: String,
+    /// `false` solo en mensajes escritos por la cuenta (no se pueden reportar).
+    #[serde(alias = "can_report", default)]
+    pub can_report: Option<bool>,
     #[serde(default)]
     pub amount: Option<f64>,
 }
@@ -187,11 +194,15 @@ impl ModelNotifState {
     }
 }
 
+const ALERTS_MUTED_RESULT: &str = "alerts_muted";
+
 pub struct NotifEngine {
     states: RwLock<HashMap<String, Arc<Mutex<ModelNotifState>>>>,
     muted_fans: RwLock<HashMap<String, HashSet<String>>>,
     recent: RwLock<VecDeque<StoredNotification>>,
     muted_path: PathBuf,
+    alerts_path: PathBuf,
+    alerts_muted: AtomicBool,
     muted_persist_lock: Mutex<()>,
     logger: NotifLogger,
 }
@@ -200,15 +211,41 @@ impl NotifEngine {
     pub fn new(app_data_dir: PathBuf, app_log_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
         let muted_path = app_data_dir.join("muted_fans.json");
+        let alerts_path = app_data_dir.join("notifications_muted.txt");
         let initial_muted = load_muted_fans_from_disk(&muted_path);
+        let alerts_muted = load_alerts_muted(&alerts_path);
         Self {
             states: RwLock::new(HashMap::new()),
             muted_fans: RwLock::new(initial_muted),
             recent: RwLock::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             muted_path,
+            alerts_path,
+            alerts_muted: AtomicBool::new(alerts_muted),
             muted_persist_lock: Mutex::new(()),
             logger: NotifLogger::new(app_log_dir),
         }
+    }
+
+    pub fn alerts_muted(&self) -> bool {
+        self.alerts_muted.load(Ordering::SeqCst)
+    }
+
+    pub fn set_alerts_muted(&self, muted: bool) -> Result<bool, String> {
+        let _persist_guard = self
+            .muted_persist_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(parent) = self.alerts_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let tmp_path = self.alerts_path.with_extension("txt.tmp");
+        fs::write(&tmp_path, if muted { "1" } else { "0" }).map_err(|err| err.to_string())?;
+        if self.alerts_path.exists() {
+            let _ = fs::remove_file(&self.alerts_path);
+        }
+        fs::rename(&tmp_path, &self.alerts_path).map_err(|err| err.to_string())?;
+        self.alerts_muted.store(muted, Ordering::SeqCst);
+        Ok(muted)
     }
 
     fn model_state(&self, model_id: &str) -> Arc<Mutex<ModelNotifState>> {
@@ -444,18 +481,10 @@ impl NotifEngine {
         let creator_of_id = cached
             .as_ref()
             .and_then(|model| model.of_user_id.as_deref())
-            .map(normalize_fan_id)
-            .filter(|id| !id.is_empty());
-        if let Some(ref cid) = creator_of_id {
-            for ev in &mut events {
-                let from_norm = normalize_fan_id(&ev.from_user_id);
-                let fan_norm = normalize_fan_id(&ev.fan_id);
-                if (!from_norm.is_empty() && from_norm == *cid)
-                    || (!fan_norm.is_empty() && fan_norm == *cid)
-                {
-                    ev.is_from_creator = true;
-                }
-            }
+            .map(str::to_owned)
+            .filter(|id| !normalize_fan_id(id).is_empty());
+        for ev in &mut events {
+            mark_outgoing_message(ev, creator_of_id.as_deref());
         }
         let mut replied_fans: Vec<String> = Vec::new();
         for ev in &events {
@@ -474,21 +503,23 @@ impl NotifEngine {
         let delivered = self.process_batch_internal(
             model_id,
             (&model_name, &model_username, model_avatar.as_deref()),
+            creator_of_id.as_deref(),
             source,
             events,
             now_unix,
             |payload| {
                 self.record_recent(payload);
+                let _ = app.emit("cf-notification", payload);
+                if self.alerts_muted() {
+                    return Err(ALERTS_MUTED_RESULT.to_owned());
+                }
                 let (title, body) = format_os_toast(payload);
-                let toast_result = app
-                    .notification()
+                app.notification()
                     .builder()
                     .title(&title)
                     .body(&body)
                     .show()
-                    .map_err(|err| err.to_string());
-                let _ = app.emit("cf-notification", payload);
-                toast_result
+                    .map_err(|err| err.to_string())
             },
         );
         for fan_id in replied_fans {
@@ -503,6 +534,7 @@ impl NotifEngine {
         &self,
         model_id: &str,
         model_meta: (&str, &str, Option<&str>),
+        creator_of_id: Option<&str>,
         source: NotifSource,
         mut events: Vec<IncomingNotifEvent>,
         now_unix: i64,
@@ -557,7 +589,8 @@ impl NotifEngine {
         let mut delivered_count = 0usize;
         let (model_name, model_username, model_avatar) = model_meta;
 
-        for ev in events {
+        for mut ev in events {
+            mark_outgoing_message(&mut ev, creator_of_id);
             let msg_id = ev.msg_id.trim().to_owned();
             let fan_id = normalize_fan_id(&ev.fan_id);
             let msg_id_num = parse_msg_id_u64(&msg_id);
@@ -569,8 +602,10 @@ impl NotifEngine {
                 continue;
             }
 
-            // 2. Mensaje propio de la modelo
+            // 2. Mensaje propio de la modelo. Se registra en seen para que un
+            // eco posterior del mismo id (a veces sin el flag) no vuelva a notificar.
             if ev.is_from_creator {
+                state.record_seen(&msg_id);
                 state.update_fan_watermark(&fan_id, msg_id_num);
                 self.logger.log_decision(
                     model_key,
@@ -679,6 +714,15 @@ impl NotifEngine {
                         "ENQUEUED -> TOAST_SHOWN",
                     );
                 }
+                Err(err) if err == ALERTS_MUTED_RESULT => {
+                    self.logger.log_decision(
+                        model_key,
+                        &fan_id,
+                        &msg_id,
+                        src_str,
+                        "ENQUEUED -> TOAST_SUPPRESSED",
+                    );
+                }
                 Err(err) => {
                     self.logger.log_decision(
                         model_key,
@@ -694,6 +738,12 @@ impl NotifEngine {
 
         delivered_count
     }
+}
+
+fn load_alerts_muted(path: &PathBuf) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|raw| raw.trim() == "1")
 }
 
 fn load_muted_fans_from_disk(path: &PathBuf) -> HashMap<String, HashSet<String>> {
@@ -748,6 +798,42 @@ pub fn start_notification_poller(app: AppHandle) {
 
 fn normalize_fan_id(raw: &str) -> String {
     raw.trim().trim_start_matches(['u', 'U']).to_owned()
+}
+
+/// OnlyFans avisa al remitente con un eco del mensaje que acaba de enviar.
+/// Ese eco no trae `fromUser`: trae `toUser` (el fan) y `canReport: false`.
+/// Si no se marca aquí, el toast sale como si el fan hubiera escrito.
+fn mark_outgoing_message(ev: &mut IncomingNotifEvent, creator_of_id: Option<&str>) {
+    let creator = creator_of_id
+        .map(normalize_fan_id)
+        .filter(|id| !id.is_empty());
+    let from_norm = normalize_fan_id(&ev.from_user_id);
+    let to_norm = normalize_fan_id(&ev.to_user_id);
+    let fan_norm = normalize_fan_id(&ev.fan_id);
+    if let Some(cid) = creator.as_deref() {
+        if !fan_norm.is_empty() && fan_norm == cid {
+            ev.is_from_creator = true;
+        }
+    }
+    // Propina y compra PPV se notifican aunque el mensaje original sea de la modelo.
+    if ev.event_type != NotifEventKind::Message {
+        return;
+    }
+    if let Some(cid) = creator.as_deref() {
+        if !from_norm.is_empty() && from_norm == cid {
+            ev.is_from_creator = true;
+        }
+    }
+    if ev.can_report == Some(false) {
+        ev.is_from_creator = true;
+    }
+    let to_is_creator = creator
+        .as_deref()
+        .is_some_and(|cid| !to_norm.is_empty() && to_norm == cid);
+    if from_norm.is_empty() && !to_norm.is_empty() && !to_is_creator && ev.can_report != Some(true)
+    {
+        ev.is_from_creator = true;
+    }
 }
 
 fn parse_msg_id_u64(raw: &str) -> Option<u64> {
@@ -841,6 +927,8 @@ mod tests {
             created_at_unix,
             is_from_creator: false,
             from_user_id: fan_id.to_owned(),
+            to_user_id: String::new(),
+            can_report: None,
             amount: None,
         }
     }
@@ -856,6 +944,7 @@ mod tests {
         let seeded_count = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Poll,
             vec![
                 msg_event("fanA", "500", now - 20),
@@ -888,6 +977,7 @@ mod tests {
         let count = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Ws,
             batch,
             now,
@@ -914,6 +1004,7 @@ mod tests {
         let reseeded = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Poll,
             vec![msg_event("fanB", "200", now)],
             now,
@@ -946,6 +1037,7 @@ mod tests {
         reloaded.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Poll,
             vec![],
             now,
@@ -955,6 +1047,7 @@ mod tests {
         let count = reloaded.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Ws,
             vec![msg_event("777", "900", now - 1)],
             now,
@@ -986,6 +1079,7 @@ mod tests {
         engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Poll,
             seed_events,
             now,
@@ -1006,6 +1100,7 @@ mod tests {
         let delivered = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Ws,
             vec![IncomingNotifEvent {
                 fan_id: "fan2".to_owned(),
@@ -1016,6 +1111,8 @@ mod tests {
                 created_at_unix: now - 1,
                 is_from_creator: false,
                 from_user_id: "fan2".to_owned(),
+                to_user_id: String::new(),
+                can_report: None,
                 amount: Some(25.0),
             }],
             now,
@@ -1039,6 +1136,7 @@ mod tests {
         let ws_pre = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Ws,
             vec![msg_event("fan1", "100", now - 1)],
             now,
@@ -1055,6 +1153,7 @@ mod tests {
         let poll_seed = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Poll,
             vec![
                 msg_event("fan2", "200", now - 5),
@@ -1073,6 +1172,7 @@ mod tests {
         let live = engine.process_batch_internal(
             "m1",
             ("Mia", "mia", None),
+            None,
             NotifSource::Ws,
             vec![msg_event("fan2", "201", now)],
             now,
@@ -1087,6 +1187,107 @@ mod tests {
         let log_text = fs::read_to_string(log_dir.join("notifications.log")).unwrap();
         assert!(log_text.contains("SEEDED(count=2)"));
         assert!(log_text.contains("ENQUEUED -> TOAST_SHOWN"));
+
+        let _ = fs::remove_dir_all(data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn sent_message_echo_does_not_notify_and_blocks_a_later_duplicate() {
+        let (data_dir, log_dir) = temp_dirs("own_send");
+        let engine = NotifEngine::new(data_dir.clone(), log_dir.clone());
+        let now = 1_700_000_000_i64;
+
+        engine.process_batch_internal(
+            "m1",
+            ("Mia", "mia", None),
+            Some("555"),
+            NotifSource::Poll,
+            vec![],
+            now,
+            |_| Ok(()),
+        );
+
+        let sent_with_can_report = IncomingNotifEvent {
+            fan_id: "fanA".to_owned(),
+            fan_name: "Fan A".to_owned(),
+            msg_id: "700".to_owned(),
+            event_type: NotifEventKind::Message,
+            text: "yo escribí esto".to_owned(),
+            created_at_unix: now - 4,
+            is_from_creator: false,
+            from_user_id: "fanA".to_owned(),
+            to_user_id: String::new(),
+            can_report: Some(false),
+            amount: None,
+        };
+        let sent_with_to_user = IncomingNotifEvent {
+            fan_id: "fanA".to_owned(),
+            fan_name: "Fan A".to_owned(),
+            msg_id: "702".to_owned(),
+            event_type: NotifEventKind::Message,
+            text: "otro envío".to_owned(),
+            created_at_unix: now - 3,
+            is_from_creator: false,
+            from_user_id: String::new(),
+            to_user_id: "fanA".to_owned(),
+            can_report: None,
+            amount: None,
+        };
+        let duplicate = IncomingNotifEvent {
+            fan_id: "fanA".to_owned(),
+            fan_name: "Fan A".to_owned(),
+            msg_id: "700".to_owned(),
+            event_type: NotifEventKind::Message,
+            text: "yo escribí esto".to_owned(),
+            created_at_unix: now - 2,
+            is_from_creator: false,
+            from_user_id: "fanA".to_owned(),
+            to_user_id: String::new(),
+            can_report: Some(true),
+            amount: None,
+        };
+        let mut delivered = Vec::new();
+        let count = engine.process_batch_internal(
+            "m1",
+            ("Mia", "mia", None),
+            Some("555"),
+            NotifSource::Ws,
+            vec![
+                sent_with_can_report,
+                sent_with_to_user,
+                duplicate,
+                msg_event("fanA", "703", now - 1),
+            ],
+            now,
+            |n| {
+                delivered.push(n.msg_id.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(count, 1);
+        assert_eq!(delivered, vec!["703"]);
+
+        let log_text = fs::read_to_string(log_dir.join("notifications.log")).unwrap();
+        assert!(log_text.contains("DROPPED:creator_message"));
+        assert!(log_text.contains("DROPPED:already_seen"));
+
+        let _ = fs::remove_dir_all(data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn alerts_mute_persists_and_reloads() {
+        let (data_dir, log_dir) = temp_dirs("alerts_mute");
+        let engine = NotifEngine::new(data_dir.clone(), log_dir.clone());
+        assert!(!engine.alerts_muted());
+        assert_eq!(engine.set_alerts_muted(true).unwrap(), true);
+        assert!(engine.alerts_muted());
+
+        let reloaded = NotifEngine::new(data_dir.clone(), log_dir.clone());
+        assert!(reloaded.alerts_muted());
+        assert_eq!(reloaded.set_alerts_muted(false).unwrap(), false);
+
+        let cleared = NotifEngine::new(data_dir.clone(), log_dir);
+        assert!(!cleared.alerts_muted());
 
         let _ = fs::remove_dir_all(data_dir.parent().unwrap());
     }

@@ -15,6 +15,8 @@ fn main() {
                 "select_message_tab",
                 "close_message_tab",
                 "ingest_of_notification_batch",
+                "get_notifications_muted",
+                "set_notifications_muted",
                 "toggle_mute_fan",
                 "get_muted_fans",
                 "reset_model_notif_state",

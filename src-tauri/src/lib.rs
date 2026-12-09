@@ -46,6 +46,8 @@ pub fn run() {
             commands::select_message_tab,
             commands::close_message_tab,
             commands::ingest_of_notification_batch,
+            commands::get_notifications_muted,
+            commands::set_notifications_muted,
             commands::toggle_mute_fan,
             commands::get_muted_fans,
             commands::reset_model_notif_state,

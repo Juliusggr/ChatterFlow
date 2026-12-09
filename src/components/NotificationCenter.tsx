@@ -27,10 +27,12 @@ type NotificationCenterProps = {
   notifications: NotificationItem[];
   unreadCount: number;
   soundEnabled: boolean;
+  alertsMuted: boolean;
   embedded?: boolean;
   canOpenMessages: boolean;
   isFanMuted: (modelId: string, fanId: string) => boolean;
   onToggleSound: () => void;
+  onToggleAlertsMuted: () => void;
   onMarkAsRead: (id: string) => void;
   onMarkAllAsRead: () => void;
   onClearNotifications: () => void;
@@ -114,10 +116,12 @@ export function NotificationCenter({
   notifications,
   unreadCount,
   soundEnabled,
+  alertsMuted,
   embedded = false,
   canOpenMessages,
   isFanMuted,
   onToggleSound,
+  onToggleAlertsMuted,
   onMarkAsRead,
   onMarkAllAsRead,
   onClearNotifications,
@@ -319,6 +323,21 @@ export function NotificationCenter({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
+            onClick={onToggleAlertsMuted}
+            aria-pressed={alertsMuted}
+            title={alertsMuted ? "Activar notificaciones" : "Silenciar notificaciones"}
+            aria-label={alertsMuted ? "Activar notificaciones" : "Silenciar notificaciones"}
+            className="cf-notif-focus flex h-7 w-7 items-center justify-center rounded-md transition-colors"
+            style={{
+              color: alertsMuted ? "var(--danger)" : "var(--text-primary)",
+              background: alertsMuted ? "var(--danger-bg)" : "var(--bg-pill)",
+            }}
+          >
+            {alertsMuted ? <BellOff size={15} /> : <Bell size={15} />}
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleSound}
             aria-pressed={soundEnabled}
             title={soundEnabled ? "Sonido en app activado" : "Sonido en app desactivado"}
@@ -368,6 +387,19 @@ export function NotificationCenter({
           </button>
         </div>
       </header>
+
+      {alertsMuted ? (
+        <p
+          className="shrink-0 px-4 py-2 text-xs leading-relaxed"
+          style={{
+            background: "var(--danger-bg)",
+            color: "var(--text-secondary)",
+            borderBottom: "1px solid var(--border-subtle)",
+          }}
+        >
+          Notificaciones silenciadas. No salen avisos del sistema ni suena la app. Los eventos siguen quedando en esta lista.
+        </p>
+      ) : null}
 
       {/* Filter bar */}
       <div
@@ -685,14 +717,18 @@ export function NotificationCenter({
         type="button"
         popoverTarget={popoverId}
         aria-label={
-          unreadCount > 0
-            ? `Notificaciones (${unreadCount} sin leer)`
-            : "Notificaciones"
+          alertsMuted
+            ? "Notificaciones silenciadas"
+            : unreadCount > 0
+              ? `Notificaciones (${unreadCount} sin leer)`
+              : "Notificaciones"
         }
         title={
-          unreadCount > 0
-            ? `Notificaciones (${unreadCount} sin leer)`
-            : "Notificaciones"
+          alertsMuted
+            ? "Notificaciones silenciadas"
+            : unreadCount > 0
+              ? `Notificaciones (${unreadCount} sin leer)`
+              : "Notificaciones"
         }
         className={`cf-notif-focus relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors`}
         style={{
@@ -713,7 +749,7 @@ export function NotificationCenter({
           }
         }}
       >
-        <Bell size={17} strokeWidth={1.85} />
+        {alertsMuted ? <BellOff size={17} strokeWidth={1.85} /> : <Bell size={17} strokeWidth={1.85} />}
         {unreadCount > 0 ? (
           <span
             className="absolute -right-1 -top-1 flex h-[16px] min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-none tabular-nums text-white"

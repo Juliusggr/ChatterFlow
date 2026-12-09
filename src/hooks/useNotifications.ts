@@ -3,9 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearRecentNotifications,
   getMutedFans,
+  getNotificationsMuted,
   getRecentNotifications,
   markAllNotificationsRead,
   markNotificationRead,
+  setNotificationsMuted,
   toggleMuteFan as invokeToggleMuteFan,
   type NotificationRecord,
 } from "../api";
@@ -125,11 +127,47 @@ export function useNotifications(
   const playSound = options?.playSound ?? !window.__CF_VIEW__;
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(readInitialSoundEnabled);
+  const [alertsMuted, setAlertsMuted] = useState(false);
   const [mutedFansByModel, setMutedFansByModel] = useState<Record<string, string[]>>({});
   const soundEnabledRef = useRef(soundEnabled);
+  const alertsMutedRef = useRef(alertsMuted);
   const playSoundRef = useRef(playSound);
 
   playSoundRef.current = playSound;
+
+  useEffect(() => {
+    alertsMutedRef.current = alertsMuted;
+  }, [alertsMuted]);
+
+  useEffect(() => {
+    let alive = true;
+    void getNotificationsMuted()
+      .then((muted) => {
+        if (alive) setAlertsMuted(Boolean(muted));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    let stop: (() => void) | null = null;
+    void listen<boolean>("cf-notifications-muted", (event) => {
+      if (!alive) return;
+      setAlertsMuted(Boolean(event.payload));
+    })
+      .then((unlisten) => {
+        if (alive) stop = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      if (stop) stop();
+    };
+  }, []);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -241,7 +279,12 @@ export function useNotifications(
         return [item, ...prev].slice(0, MAX_NOTIFICATIONS);
       });
 
-      if (inserted && playSoundRef.current && soundEnabledRef.current) {
+      if (
+        inserted &&
+        playSoundRef.current &&
+        soundEnabledRef.current &&
+        !alertsMutedRef.current
+      ) {
         playNotificationChime(item.eventType);
       }
     })
@@ -307,6 +350,13 @@ export function useNotifications(
     setSoundEnabled((prev) => !prev);
   }, []);
 
+  const toggleAlertsMuted = useCallback(async () => {
+    const next = !alertsMutedRef.current;
+    const stored = await setNotificationsMuted(next);
+    setAlertsMuted(Boolean(stored));
+    return Boolean(stored);
+  }, []);
+
   const isFanMuted = useCallback(
     (modelId: string, fanId: string): boolean => {
       const normalized = normalizeFanKey(fanId);
@@ -342,8 +392,10 @@ export function useNotifications(
     unreadCount,
     unreadByModel,
     soundEnabled,
+    alertsMuted,
     mutedFansByModel,
     toggleSound,
+    toggleAlertsMuted,
     markAsRead,
     markAllAsRead,
     clearNotifications,

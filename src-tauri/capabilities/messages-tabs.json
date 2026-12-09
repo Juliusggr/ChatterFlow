@@ -17,6 +17,8 @@
     "allow-close-message-tab",
     "allow-ingest-of-notification-batch",
     "allow-reset-model-notif-state",
+    "allow-get-notifications-muted",
+    "allow-set-notifications-muted",
     "allow-toggle-mute-fan",
     "allow-get-muted-fans",
     "allow-get-notification-logs",

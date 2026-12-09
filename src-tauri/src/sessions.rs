@@ -4049,28 +4049,57 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     if (firstIdMatch && firstIdMatch[1]) return firstIdMatch[1];
     return "";
   }}
+  function notifSameId(a, b) {{
+    const left = String(a || "").trim().replace(/^[uU]/, "");
+    const right = String(b || "").trim().replace(/^[uU]/, "");
+    return !!left && left === right;
+  }}
   function notifMapChatMessage(msg, fallbackFan) {{
     if (!msg || typeof msg !== "object" || msg.id == null) return null;
-    const creatorId = String(window.__CF_CREATOR_ID || knownCreatorId || "");
-    const fromUser = notifExtractUser(msg.fromUser || msg.user || msg.author || msg.sender);
+    const creatorId = String(window.__CF_CREATOR_ID || knownCreatorId || "").trim().replace(/^[uU]/, "");
+    const explicitFrom = notifExtractUser(msg.fromUser || msg.author || msg.sender);
+    const looseUser = notifExtractUser(msg.user);
     const toUser = notifExtractUser(msg.toUser || msg.recipient || msg.withUser);
-    const fromId = fromUser ? fromUser.id : "";
-    const toId = toUser ? toUser.id : "";
-    const fallbackId = fallbackFan ? fallbackFan.id : "";
-    const chatUserId = msg.chatUserId != null ? String(msg.chatUserId).trim() : "";
+    const fromIdRaw = explicitFrom
+      ? explicitFrom.id
+      : (msg.fromUserId != null ? String(msg.fromUserId).trim() : (msg.from_user_id != null ? String(msg.from_user_id).trim() : ""));
+    const fromId = String(fromIdRaw || "").replace(/^[uU]/, "");
+    const toId = String(
+      (toUser && toUser.id) ||
+      (msg.toUserId != null ? msg.toUserId : (msg.to_user_id != null ? msg.to_user_id : ""))
+    ).trim().replace(/^[uU]/, "");
+    const fallbackId = fallbackFan && fallbackFan.id ? String(fallbackFan.id).trim().replace(/^[uU]/, "") : "";
+    const chatUserId = msg.chatUserId != null ? String(msg.chatUserId).trim().replace(/^[uU]/, "") : "";
+    const chatId = msg.chatId != null ? String(msg.chatId).trim().replace(/^[uU]/, "") : "";
+    const looseId = looseUser && looseUser.id ? String(looseUser.id).trim().replace(/^[uU]/, "") : "";
+    // `user` en el eco de un envío es el fan del chat, no quien escribió.
+    const senderId = fromId || (
+      looseId && msg.canReport === true ? looseId :
+      (looseId && toId && !notifSameId(looseId, toId) ? looseId : "")
+    );
+    const toIsCreator = notifSameId(toId, creatorId);
+    const sentShape = !senderId && !!toId && !toIsCreator;
     const isFromCreator = Boolean(
       msg.isMine ||
       msg.isFromCreator ||
       msg.is_from_creator ||
       msg.isFromQueue ||
-      (creatorId && fromId && fromId === creatorId) ||
-      (fallbackId && fromId && fromId !== fallbackId) ||
-      (chatUserId && fromId && fromId !== chatUserId)
+      msg.is_from_queue ||
+      msg.canReport === false ||
+      notifSameId(senderId, creatorId) ||
+      sentShape ||
+      (senderId && fallbackId && !notifSameId(senderId, fallbackId)) ||
+      (senderId && chatUserId && !notifSameId(senderId, chatUserId) && !toIsCreator)
     );
+    const partner = (toId && !toIsCreator ? (toUser || {{ id: toId, name: "Fan" }}) : null)
+      || (fallbackId && !notifSameId(fallbackId, creatorId) ? fallbackFan : null)
+      || (chatUserId && !notifSameId(chatUserId, creatorId) ? {{ id: chatUserId, name: "Fan" }} : null)
+      || (chatId && !notifSameId(chatId, creatorId) ? {{ id: chatId, name: "Fan" }} : null)
+      || (looseId && !notifSameId(looseId, creatorId) ? looseUser : null);
     const fanUser = isFromCreator
-      ? (toUser || fallbackFan || (chatUserId ? {{ id: chatUserId, name: "Fan" }} : null))
-      : (fromUser || fallbackFan || (chatUserId ? {{ id: chatUserId, name: "Fan" }} : null));
-    const fanId = fanUser && fanUser.id ? fanUser.id : (isFromCreator ? toId : chatUserId);
+      ? partner
+      : ((senderId ? (explicitFrom || {{ id: senderId, name: (looseUser && looseUser.name) || "Fan" }}) : null) || partner);
+    const fanId = fanUser && fanUser.id ? String(fanUser.id).trim().replace(/^[uU]/, "") : "";
     if (!fanId || (creatorId && fanId === creatorId)) return null;
     const text = notifStripHtml(msg.text || msg.message || "");
     const tipVal = Number(msg.tipAmount || msg.tipSumm || 0);
@@ -4078,6 +4107,9 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     const isTip = Boolean(msg.isTip) || (Number.isFinite(tipVal) && tipVal > 0);
     const isOpenedPurchase = Number.isFinite(priceVal) && priceVal > 0 && Boolean(msg.isOpened);
     const eventType = isTip ? "tip" : isOpenedPurchase ? "purchase" : "message";
+    // Un PPV desbloqueado o una propina sí se notifican: canReport es false
+    // porque el mensaje lo escribió la modelo, pero la acción es del fan.
+    const outgoing = eventType === "message" && isFromCreator;
     const amount = isTip
       ? (Number.isFinite(tipVal) && tipVal > 0 ? tipVal : notifParseMoney(text))
       : isOpenedPurchase
@@ -4092,8 +4124,10 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       event_type: eventType,
       text: text,
       created_at_unix: notifToUnix(msg.createdAt || msg.created_at),
-      is_from_creator: isFromCreator,
-      from_user_id: fromId,
+      is_from_creator: outgoing,
+      from_user_id: outgoing ? (senderId || creatorId) : (notifSameId(senderId, creatorId) ? "" : senderId),
+      to_user_id: eventType === "message" ? toId : "",
+      can_report: eventType === "message" && typeof msg.canReport === "boolean" ? msg.canReport : null,
       amount: amount
     }};
   }}

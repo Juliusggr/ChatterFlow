@@ -131,6 +131,22 @@ pub fn ingest_of_notification_batch(
 }
 
 #[tauri::command]
+pub fn get_notifications_muted(notif_engine: State<'_, NotifEngine>) -> bool {
+    notif_engine.alerts_muted()
+}
+
+#[tauri::command]
+pub fn set_notifications_muted(
+    app: AppHandle,
+    notif_engine: State<'_, NotifEngine>,
+    muted: bool,
+) -> Result<bool, String> {
+    let stored = notif_engine.set_alerts_muted(muted)?;
+    let _ = app.emit("cf-notifications-muted", stored);
+    Ok(stored)
+}
+
+#[tauri::command]
 pub fn toggle_mute_fan(
     notif_engine: State<'_, NotifEngine>,
     model_id: String,

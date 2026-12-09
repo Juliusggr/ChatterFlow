@@ -183,7 +183,9 @@ function MessagesNotificationsPane() {
     notifications,
     unreadCount,
     soundEnabled,
+    alertsMuted,
     toggleSound,
+    toggleAlertsMuted,
     markAsRead,
     markAllAsRead,
     clearNotifications,
@@ -198,9 +200,13 @@ function MessagesNotificationsPane() {
       notifications={notifications}
       unreadCount={unreadCount}
       soundEnabled={soundEnabled}
+      alertsMuted={alertsMuted}
       canOpenMessages
       isFanMuted={isFanMuted}
       onToggleSound={toggleSound}
+      onToggleAlertsMuted={() => {
+        void toggleAlertsMuted();
+      }}
       onMarkAsRead={markAsRead}
       onMarkAllAsRead={markAllAsRead}
       onClearNotifications={clearNotifications}
@@ -243,7 +249,9 @@ function AppShell({
     notifications,
     unreadCount,
     soundEnabled,
+    alertsMuted,
     toggleSound,
+    toggleAlertsMuted,
     markAsRead,
     markAllAsRead,
     clearNotifications,
@@ -587,9 +595,13 @@ function AppShell({
               notifications={notifications}
               unreadCount={unreadCount}
               soundEnabled={soundEnabled}
+              alertsMuted={alertsMuted}
               canOpenMessages={canOpenMessages}
               isFanMuted={isFanMuted}
               onToggleSound={toggleSound}
+              onToggleAlertsMuted={() => {
+                void toggleAlertsMuted();
+              }}
               onMarkAsRead={markAsRead}
               onMarkAllAsRead={markAllAsRead}
               onClearNotifications={clearNotifications}

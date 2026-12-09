@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { Bell, PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
+import { Bell, BellOff, PanelLeft, PanelRightClose, PanelRightOpen, PanelTop, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   closeMessageTab,
@@ -29,7 +29,7 @@ export function MessagesTabBar() {
   const [tabs, setTabs] = useState<MessageTabsState>(EMPTY_TABS);
   const [pickerOpen, setPickerOpen] = useState(false);
   const modelIds = useMemo(() => models.map((m) => m.id), [models]);
-  const { unreadCount, unreadByModel } = useNotifications(modelIds, { playSound: false });
+  const { unreadCount, unreadByModel, alertsMuted } = useNotifications(modelIds, { playSound: false });
 
   const reload = useCallback(async () => {
     try {
@@ -135,6 +135,7 @@ export function MessagesTabBar() {
             insightsOpen={tabs.insightsOpen}
             notificationsOpen={tabs.notificationsOpen}
             unreadCount={unreadCount}
+            alertsMuted={alertsMuted}
             onPlacement={changePlacement}
             onToggleInsights={toggleInsights}
             onToggleNotifications={toggleNotifications}
@@ -246,6 +247,7 @@ export function MessagesTabBar() {
           insightsOpen={tabs.insightsOpen}
           notificationsOpen={tabs.notificationsOpen}
           unreadCount={unreadCount}
+          alertsMuted={alertsMuted}
           onPlacement={changePlacement}
           onToggleInsights={toggleInsights}
           onToggleNotifications={toggleNotifications}
@@ -361,6 +363,7 @@ function HubChrome({
   insightsOpen,
   notificationsOpen,
   unreadCount,
+  alertsMuted,
   stacked = false,
   onPlacement,
   onToggleInsights,
@@ -370,6 +373,7 @@ function HubChrome({
   insightsOpen: boolean;
   notificationsOpen: boolean;
   unreadCount: number;
+  alertsMuted: boolean;
   stacked?: boolean;
   onPlacement: (next: MessageBarPlacement) => void;
   onToggleInsights: () => void;
@@ -420,20 +424,24 @@ function HubChrome({
         className={item(notificationsOpen)}
         aria-pressed={notificationsOpen}
         title={
-          unreadCount > 0
-            ? `Notificaciones (${unreadCount} sin leer)`
-            : notificationsOpen
-              ? "Ocultar notificaciones"
-              : "Ver notificaciones"
+          alertsMuted
+            ? "Notificaciones silenciadas"
+            : unreadCount > 0
+              ? `Notificaciones (${unreadCount} sin leer)`
+              : notificationsOpen
+                ? "Ocultar notificaciones"
+                : "Ver notificaciones"
         }
         aria-label={
-          unreadCount > 0
-            ? `Notificaciones (${unreadCount} sin leer)`
-            : "Notificaciones"
+          alertsMuted
+            ? "Notificaciones silenciadas"
+            : unreadCount > 0
+              ? `Notificaciones (${unreadCount} sin leer)`
+              : "Notificaciones"
         }
         onClick={onToggleNotifications}
       >
-        <Bell size={14} strokeWidth={2} />
+        {alertsMuted ? <BellOff size={14} strokeWidth={2} /> : <Bell size={14} strokeWidth={2} />}
         {unreadCount > 0 ? (
           <span
             className="absolute -right-1 -top-1 flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"

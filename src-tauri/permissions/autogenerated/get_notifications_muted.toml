@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-notifications-muted"
+description = "Enables the get_notifications_muted command without any pre-configured scope."
+commands.allow = ["get_notifications_muted"]
+
+[[permission]]
+identifier = "deny-get-notifications-muted"
+description = "Denies the get_notifications_muted command without any pre-configured scope."
+commands.deny = ["get_notifications_muted"]
