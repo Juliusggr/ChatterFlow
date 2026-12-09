@@ -39,6 +39,10 @@ export type EmployeeSaleTotal = {
   employeeId: string;
   name: string;
   amount: number;
+  /** Number of sales in the window (only available for chatter rankings). */
+  salesCount?: number;
+  /** Number of shifts checked in during the window (only available for chatter rankings). */
+  shifts?: number;
 };
 
 export type DashboardChannelPoint = {

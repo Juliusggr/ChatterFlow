@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import {
+  ArrowRight,
   CalendarDays,
   CircleDollarSign,
   HandCoins,
@@ -9,10 +10,8 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -27,16 +26,16 @@ import {
   type TimeRange,
 } from "./api";
 import {
-  clockIn,
-  clockOut,
   dashboardWindow,
   deleteShift,
   loadDashboardSnapshot,
   subscribeActiveShifts,
   type DashboardSnapshot,
+  type EmployeeSaleTotal,
 } from "./agency";
-import { loadChatterRankings, syncDropperShiftRecords } from "./reports/data";
-import { DEFAULT_TIME_ZONE, TIME_ZONES } from "./reports/timeZone";
+import { Card, SegmentedTabs } from "./components/ui";
+import { loadChatterRankings } from "./reports/data";
+import { useReportTimeZone, useShiftChanged } from "./reports/useReportTimeZone";
 import { formatCheckout, formatMoney, formatShiftDate, formatShiftTime } from "./types";
 
 const RANGES: { id: TimeRange; label: string }[] = [
@@ -46,6 +45,11 @@ const RANGES: { id: TimeRange; label: string }[] = [
   { id: "thisMonth", label: "Este mes" },
 ];
 
+const BASIS_OPTIONS: { id: EarningsBasis; label: string }[] = [
+  { id: "gross", label: "Bruto" },
+  { id: "net", label: "Neto" },
+];
+
 const CHANNEL_CARDS: { field: "subs" | "ppv" | "tips" | "posts"; label: string; icon: LucideIcon }[] = [
   { field: "subs", label: "Suscripciones", icon: Users },
   { field: "ppv", label: "Mensajes", icon: MessageCircle },
@@ -53,14 +57,17 @@ const CHANNEL_CARDS: { field: "subs" | "ppv" | "tips" | "posts"; label: string; 
   { field: "posts", label: "Posts", icon: ImageIcon },
 ];
 
-const CARD_RADIUS = 20;
-
-export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: boolean }) {
+export function DashboardView({
+  canDeleteShifts = false,
+  onOpenAnalytics,
+}: {
+  canDeleteShifts?: boolean;
+  onOpenAnalytics?: () => void;
+}) {
   const [range, setRange] = useState<TimeRange>("today");
-  const [timeZone, setTimeZone] = useState(() => localStorage.getItem("cf-report-tz") || DEFAULT_TIME_ZONE);
+  const [timeZone] = useReportTimeZone();
   const [basis, setBasis] = useState<EarningsBasis>("gross");
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [clockBusy, setClockBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -71,10 +78,11 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
   const revenue = snapshot?.revenue ?? null;
   const shifts = snapshot?.shifts ?? [];
   const clockedIn = snapshot?.clockedIn ?? [];
-  const onShift = snapshot?.onShift ?? false;
   const sales = snapshot?.salesByBasis[basis] ?? [];
   const channels = snapshot?.channelsByBasis[basis] ?? [];
   const fans = snapshot?.fans ?? null;
+
+  useShiftChanged(useCallback(() => setRefresh((current) => current + 1), []));
 
   useEffect(() => {
     let alive = true;
@@ -151,6 +159,7 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
   }
 
   const rangeLabel = RANGES.find((item) => item.id === range)?.label ?? "";
+  const topSales = sales.slice(0, 3);
 
   return (
     <section className="flex flex-col gap-5">
@@ -160,324 +169,205 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
         </h1>
 
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            disabled={clockBusy || onShift}
-            className="cf-btn-live"
-            style={{ background: "#ff6a00" }}
-            onClick={() => {
-              setClockBusy(true);
-              void clockIn()
-                .then(() => {
-                  setRefresh((current) => current + 1);
-                  void syncDropperShiftRecords();
-                })
-                .catch((caught) => setError(errorMessage(caught)))
-                .finally(() => setClockBusy(false));
-            }}
-          >
-            Check In
-          </button>
-          <button
-            type="button"
-            disabled={clockBusy || !onShift}
-            className="cf-btn-secondary"
-            style={{ background: "var(--bg-elevated)", color: "var(--header-chip-text)", borderColor: "var(--header-chip)" }}
-            onClick={() => {
-              setClockBusy(true);
-              void clockOut()
-                .then(() => {
-                  setRefresh((current) => current + 1);
-                  void syncDropperShiftRecords();
-                })
-                .catch((caught) => setError(errorMessage(caught)))
-                .finally(() => setClockBusy(false));
-            }}
-          >
-            Check Out
-          </button>
-          <div
-            className="inline-flex gap-0.5 rounded-full p-1"
-            style={{ background: "var(--header-chip)" }}
-            role="group"
-            aria-label="Earnings basis"
-          >
-            <BasisButton active={basis === "gross"} onClick={() => setBasis("gross")}>
-              Bruto
-            </BasisButton>
-            <BasisButton active={basis === "net"} onClick={() => setBasis("net")}>
-              Neto
-            </BasisButton>
-          </div>
-          <select
-            aria-label="Zona horaria"
-            value={timeZone}
-            className="rounded-full px-3 py-1.5 text-sm font-medium outline-none"
-            style={{
-              background: "var(--header-chip)",
-              color: "var(--header-chip-text)",
-              border: "1px solid var(--border)",
-            }}
-            onChange={(event) => {
-              setTimeZone(event.target.value);
-              localStorage.setItem("cf-report-tz", event.target.value);
-            }}
-          >
-            {TIME_ZONES.map((zone) => (
-              <option key={zone.id} value={zone.id} style={{ background: "var(--bg-elevated)", color: "var(--text-primary)" }}>
-                {zone.label}
-              </option>
-            ))}
-          </select>
-          <div
-            className="inline-flex gap-0.5 rounded-full p-1"
-            style={{ background: "var(--header-chip)" }}
-            role="group"
-            aria-label="Time range"
-          >
-            {RANGES.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={range === item.id}
-                className="rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors"
-                style={
-                  range === item.id
-                    ? { background: "var(--text-primary)", color: "var(--bg)" }
-                    : { color: "var(--header-chip-text)", background: "transparent" }
-                }
-                onClick={() => setRange(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedTabs label="Earnings basis" value={basis} options={BASIS_OPTIONS} onChange={setBasis} />
+          <SegmentedTabs label="Time range" value={range} options={RANGES} onChange={setRange} />
         </div>
       </header>
 
       {error ? (
-        <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>
+        <p role="alert" className="text-sm" style={{ color: "var(--status-danger)" }}>
           {error}
         </p>
       ) : null}
 
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.7fr)_minmax(17rem,0.85fr)]">
-        <article className="cf-card min-w-0 p-5 sm:p-6" style={{ borderRadius: CARD_RADIUS }}>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-base font-semibold" style={{ color: "var(--text-primary)" }}>
-              Ingresos
-            </h2>
-            <span
-              className="rounded-full px-2.5 py-1 text-xs font-medium"
-              style={{ background: "var(--bg-subtle)", color: "var(--text-secondary)" }}
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.85fr)_minmax(17rem,1fr)]">
+        <div className="flex min-w-0 flex-col gap-4">
+          <Card as="article" className="min-w-0 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-semibold" style={{ color: "var(--text-primary)" }}>
+                  Ingresos
+                </h2>
+                <span
+                  className="rounded-lg px-2.5 py-1 text-xs font-medium"
+                  style={{ background: "var(--bg-pill)", color: "var(--text-secondary)" }}
+                >
+                  {rangeLabel}
+                </span>
+              </div>
+              <div className="flex items-center gap-4 text-xs" style={{ color: "var(--text-secondary)" }}>
+                <span className="inline-flex items-center gap-1.5">
+                  <i className="h-2.5 w-2.5 rounded-[3px]" style={{ background: "var(--accent-stone-bar)" }} />
+                  Bruto
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <i className="h-2.5 w-2.5 rounded-[3px]" style={{ background: "var(--accent-charcoal)" }} />
+                  Neto
+                </span>
+              </div>
+            </div>
+            <div className="mt-5 grid gap-4 sm:grid-cols-3">
+              <RevenueFigure
+                label="Ingreso bruto"
+                value={loading && !revenue ? null : formatMoney(revenue?.gross ?? 0)}
+                onOpen={onOpenAnalytics}
+              />
+              <RevenueFigure
+                label="Ingreso neto"
+                value={loading && !revenue ? null : formatMoney(revenue?.net ?? 0)}
+                onOpen={onOpenAnalytics}
+              />
+              <RevenueFigure
+                label="Promedio diario"
+                value={loading && !revenue ? null : formatMoney(revenue?.averageDaily ?? 0)}
+                onOpen={onOpenAnalytics}
+              />
+            </div>
+            <div
+              className="mt-5 h-60"
+              role="img"
+              aria-label={`Ingresos por día. Bruto ${formatMoney(revenue?.gross ?? 0)}, neto ${formatMoney(revenue?.net ?? 0)}.`}
             >
-              {rangeLabel}
-            </span>
-          </div>
-          <div className="mt-5 grid gap-4 sm:grid-cols-3">
-            <RevenueFigure
-              label="Ingreso bruto"
-              value={loading && !revenue ? null : formatMoney(revenue?.gross ?? 0)}
-            />
-            <RevenueFigure
-              label="Ingreso neto"
-              value={loading && !revenue ? null : formatMoney(revenue?.net ?? 0)}
-            />
-            <RevenueFigure
-              label="Promedio diario"
-              value={loading && !revenue ? null : formatMoney(revenue?.averageDaily ?? 0)}
-            />
-          </div>
-          <div className="mt-4 flex items-center justify-end gap-4 text-xs" style={{ color: "var(--text-tertiary)" }}>
-            <span className="inline-flex items-center gap-1.5">
-              <i className="h-2.5 w-2.5 rounded-sm" style={{ background: "var(--bar-gross)" }} />
-              Bruto
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <i className="h-2.5 w-2.5 rounded-sm" style={{ background: "var(--bar-net)" }} />
-              Neto
-            </span>
-          </div>
-          <div
-            className="mt-2 h-60"
-            role="img"
-            aria-label={`Ingresos por día. Bruto ${formatMoney(revenue?.gross ?? 0)}, neto ${formatMoney(revenue?.net ?? 0)}.`}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={revenue?.bars ?? []} barGap={3} barCategoryGap="28%" margin={{ top: 8, right: 4, left: 0, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="var(--border-muted)" />
-                <XAxis
-                  dataKey="label"
-                  axisLine={false}
-                  tickLine={false}
-                  tick={{ fill: "var(--text-tertiary)", fontSize: 11 }}
-                />
-                <YAxis
-                  axisLine={false}
-                  tickLine={false}
-                  width={48}
-                  tick={{ fill: "var(--text-tertiary)", fontSize: 11 }}
-                  tickFormatter={(value) => axisMoney(Number(value))}
-                />
-                <Tooltip
-                  cursor={{ fill: "var(--bg-subtle)" }}
-                  contentStyle={{
-                    backgroundColor: "var(--bg-elevated)",
-                    borderColor: "var(--border)",
-                    borderRadius: 12,
-                    color: "var(--text-primary)",
-                  }}
-                  formatter={(value) => formatMoney(Number(value))}
-                />
-                <Bar dataKey="gross" name="Bruto" fill="var(--bar-gross)" radius={[4, 4, 0, 0]} maxBarSize={18} />
-                <Bar dataKey="net" name="Neto" fill="var(--bar-net)" radius={[4, 4, 0, 0]} maxBarSize={18} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </article>
+              <ResponsiveContainer width="100%" height="100%">
+                {/* Nested bars: the narrower Neto bar sits inside the wider Bruto bar. */}
+                <BarChart
+                  data={revenue?.bars ?? []}
+                  barGap={-20}
+                  barCategoryGap="20%"
+                  margin={{ top: 8, right: 4, left: 0, bottom: 0 }}
+                >
+                  <CartesianGrid vertical={false} stroke="var(--border-subtle)" />
+                  <XAxis
+                    dataKey="label"
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fill: "var(--text-muted)", fontSize: 11 }}
+                  />
+                  <YAxis
+                    axisLine={false}
+                    tickLine={false}
+                    width={48}
+                    tick={{ fill: "var(--text-muted)", fontSize: 11 }}
+                    tickFormatter={(value) => axisMoney(Number(value))}
+                  />
+                  <Tooltip
+                    cursor={{ fill: "var(--bg-surface-subtle)" }}
+                    contentStyle={{
+                      backgroundColor: "var(--bg-surface)",
+                      borderColor: "var(--border-subtle)",
+                      borderRadius: 12,
+                      color: "var(--text-primary)",
+                    }}
+                    formatter={(value) => formatMoney(Number(value))}
+                  />
+                  <Bar dataKey="gross" name="Bruto" barSize={24} fill="var(--accent-stone-bar)" radius={[6, 6, 0, 0]} />
+                  <Bar dataKey="net" name="Neto" barSize={16} fill="var(--accent-charcoal)" radius={[5, 5, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </Card>
 
-        <article className="cf-card flex min-h-72 flex-col p-5" style={{ borderRadius: CARD_RADIUS }}>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {CHANNEL_CARDS.map((card) => {
+              const points = channels.map((point) => ({ label: point.label, value: point[card.field] }));
+              const total = points.reduce((sum, point) => sum + (Number.isFinite(point.value) ? point.value : 0), 0);
+              const Icon = card.icon;
+              const showingFans = card.field === "subs" && subsMode === "fans";
+              return (
+                <Card as="article" key={card.field} className="flex min-w-0 flex-col">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Icon size={15} strokeWidth={1.75} style={{ color: "var(--text-secondary)" }} aria-hidden="true" />
+                      <h2 className="truncate text-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                        {card.label}
+                      </h2>
+                    </div>
+                    <OpenArrow label={card.label} onOpen={onOpenAnalytics} />
+                  </div>
+                  {card.field === "subs" ? (
+                    <SegmentedTabs
+                      className="mt-3 self-start !gap-0.5 !p-0.5 [&>button]:!px-2 [&>button]:!py-0.5 [&>button]:!text-xs"
+                      label="Suscripciones o fans"
+                      value={subsMode}
+                      options={[
+                        { id: "income", label: "Ingresos" },
+                        { id: "fans", label: "Fans" },
+                      ]}
+                      onChange={setSubsMode}
+                    />
+                  ) : null}
+                  <p
+                    className="mt-3 text-2xl font-semibold tabular-nums tracking-[-0.025em]"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {showingFans ? (
+                      loading && fans == null ? (
+                        <span className="cf-skeleton inline-block h-8 w-24 rounded-lg" />
+                      ) : fans?.total == null ? (
+                        "—"
+                      ) : (
+                        fans.total.toLocaleString("es")
+                      )
+                    ) : loading && channels.length === 0 ? (
+                      <span className="cf-skeleton inline-block h-8 w-24 rounded-lg" />
+                    ) : (
+                      formatMoney(total)
+                    )}
+                  </p>
+                  {showingFans ? (
+                    <ul className="mt-3 flex max-h-14 flex-col gap-1 overflow-auto text-xs" aria-label="Fans por cuenta">
+                      {(fans?.accounts ?? []).length === 0 ? (
+                        <li style={{ color: "var(--text-muted)" }}>Sin cuentas</li>
+                      ) : (
+                        fans?.accounts.map((account) => (
+                          <li key={account.modelId} className="flex items-center justify-between gap-3">
+                            <span className="min-w-0 truncate" style={{ color: "var(--text-secondary)" }}>
+                              {account.name}
+                            </span>
+                            <span className="tabular-nums font-medium" style={{ color: "var(--text-primary)" }}>
+                              {account.fans == null ? "—" : account.fans.toLocaleString("es")}
+                            </span>
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  ) : (
+                    <div className="mt-3 h-14" role="img" aria-label={`${card.label} por día`}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={points} barCategoryGap="12%" margin={{ top: 4, right: 0, left: 0, bottom: 0 }}>
+                          <Bar
+                            dataKey="value"
+                            fill="var(--accent-terracotta)"
+                            radius={[2, 2, 0, 0]}
+                            isAnimationActive={false}
+                          />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </Card>
+              );
+            })}
+          </div>
+        </div>
+
+        <Card as="article" className="flex min-h-72 flex-col">
           <h2 className="text-base font-semibold" style={{ color: "var(--text-primary)" }}>
             Empleados
           </h2>
-          <p className="mt-1 text-xs" style={{ color: "var(--text-tertiary)" }}>
+          <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
             {basis === "net" ? "Neto del período" : "Bruto del período"}
           </p>
           {sales.length === 0 ? (
             <EmptyState icon={CircleDollarSign} label="Sin ventas en este período" />
           ) : (
-            <ol className="mt-3 flex max-h-[28rem] flex-col gap-1 overflow-auto">
-              {sales.map((sale, index) => (
-                <li
-                  key={sale.employeeId}
-                  className="flex items-center gap-3 py-2.5 text-sm"
-                  style={index < sales.length - 1 ? { borderBottom: "1px solid var(--border-muted)" } : undefined}
-                >
-                  <span className="w-8 shrink-0 text-xs font-semibold tabular-nums" style={{ color: "var(--text-tertiary)" }}>
-                    #{index + 1}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-medium" style={{ color: "var(--text-primary)" }}>
-                    {sale.name}
-                  </span>
-                  <span className="shrink-0 tabular-nums font-semibold" style={{ color: "var(--text-primary)" }}>
-                    {formatMoney(sale.amount)}
-                  </span>
-                </li>
+            <ol className="mt-4 flex flex-col gap-3">
+              {topSales.map((sale, index) => (
+                <EmployeeCard key={sale.employeeId} sale={sale} position={index + 1} total={sales.length} />
               ))}
             </ol>
           )}
-        </article>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {CHANNEL_CARDS.map((card) => {
-          const points = channels.map((point) => ({ label: point.label, value: point[card.field] }));
-          const total = points.reduce((sum, point) => sum + (Number.isFinite(point.value) ? point.value : 0), 0);
-          const Icon = card.icon;
-          const showingFans = card.field === "subs" && subsMode === "fans";
-          const line = sparkline(points);
-          return (
-            <article key={card.field} className="cf-card flex flex-col p-5" style={{ borderRadius: CARD_RADIUS }}>
-              <div className="flex items-center gap-2">
-                <span
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
-                  style={{ background: "var(--bg-subtle)" }}
-                >
-                  <Icon size={15} strokeWidth={1.75} style={{ color: "var(--text-secondary)" }} />
-                </span>
-                <h2 className="text-sm font-medium" style={{ color: "var(--text-secondary)" }}>
-                  {card.label}
-                </h2>
-              </div>
-              {card.field === "subs" ? (
-                <div
-                  className="mt-3 grid grid-cols-2 gap-0.5 rounded-full p-0.5"
-                  style={{ background: "var(--header-chip)" }}
-                  role="group"
-                  aria-label="Suscripciones o fans"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={subsMode === "income"}
-                    className="rounded-full px-2 py-1 text-xs font-medium"
-                    style={
-                      subsMode === "income"
-                        ? { background: "var(--bg-elevated)", color: "var(--text-primary)" }
-                        : { color: "var(--header-chip-text)", background: "transparent" }
-                    }
-                    onClick={() => setSubsMode("income")}
-                  >
-                    Ingresos
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={subsMode === "fans"}
-                    className="rounded-full px-2 py-1 text-xs font-medium"
-                    style={
-                      subsMode === "fans"
-                        ? { background: "var(--bg-elevated)", color: "var(--text-primary)" }
-                        : { color: "var(--header-chip-text)", background: "transparent" }
-                    }
-                    onClick={() => setSubsMode("fans")}
-                  >
-                    Fans
-                  </button>
-                </div>
-              ) : null}
-              <p className="mt-4 text-3xl font-semibold tabular-nums tracking-tight" style={{ color: "var(--text-primary)" }}>
-                {showingFans ? (
-                  loading && fans == null ? (
-                    <span className="cf-skeleton inline-block h-8 w-28 rounded-lg" />
-                  ) : fans?.total == null ? (
-                    "—"
-                  ) : (
-                    fans.total.toLocaleString("es")
-                  )
-                ) : loading && channels.length === 0 ? (
-                  <span className="cf-skeleton inline-block h-8 w-28 rounded-lg" />
-                ) : (
-                  formatMoney(total)
-                )}
-              </p>
-              {showingFans ? (
-                <ul className="mt-3 flex max-h-14 flex-col gap-1 overflow-auto text-xs" aria-label="Fans por cuenta">
-                  {(fans?.accounts ?? []).length === 0 ? (
-                    <li style={{ color: "var(--text-tertiary)" }}>Sin cuentas</li>
-                  ) : (
-                    fans?.accounts.map((account) => (
-                      <li key={account.modelId} className="flex items-center justify-between gap-3">
-                        <span className="min-w-0 truncate" style={{ color: "var(--text-secondary)" }}>
-                          {account.name}
-                        </span>
-                        <span className="tabular-nums font-medium" style={{ color: "var(--text-primary)" }}>
-                          {account.fans == null ? "—" : account.fans.toLocaleString("es")}
-                        </span>
-                      </li>
-                    ))
-                  )}
-                </ul>
-              ) : (
-                <div className="mt-3 h-14" role="img" aria-label={`${card.label} por día`}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={line} margin={{ top: 6, right: 0, left: 0, bottom: 0 }}>
-                      <Area
-                        type="monotone"
-                        dataKey="value"
-                        stroke="#ff5a1f"
-                        fill="#ff5a1f"
-                        fillOpacity={0.16}
-                        strokeWidth={2}
-                        dot={false}
-                        activeDot={false}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              )}
-            </article>
-          );
-        })}
+        </Card>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-3">
@@ -490,7 +380,7 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
                 <li
                   key={shift.id}
                   className="grid grid-cols-2 gap-x-4 gap-y-2 py-3 text-sm"
-                  style={index > 0 ? { borderTop: "1px solid var(--border-muted)" } : undefined}
+                  style={index > 0 ? { borderTop: "1px solid var(--border-subtle)" } : undefined}
                 >
                   <ShiftField label="Usuario" value={shift.employeeName} />
                   <ShiftField label="Fecha" value={formatShiftDate(shift.startTime, timeZone)} />
@@ -521,11 +411,11 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
                   <span
                     className="relative flex h-2 w-2 shrink-0 rounded-full"
                     aria-hidden="true"
-                    style={{ background: "var(--live)" }}
+                    style={{ background: "var(--status-success)" }}
                   >
                     <span
                       className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
-                      style={{ background: "var(--live)" }}
+                      style={{ background: "var(--status-success)" }}
                     />
                   </span>
                   <span className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
@@ -536,6 +426,7 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
                   </span>
                   {canDeleteShifts ? (
                     <ShiftDelete
+                      inline
                       pending={pendingDeleteId === employee.id}
                       busy={deletingId === employee.id}
                       onAsk={() => setPendingDeleteId(employee.id)}
@@ -558,20 +449,20 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
                 <li
                   key={sale.employeeId}
                   className="flex items-center justify-between gap-3 py-2 text-sm"
-                  style={index < sales.length - 1 ? { borderBottom: "1px solid var(--border-muted)" } : {}}
+                  style={index < sales.length - 1 ? { borderBottom: "1px solid var(--border-subtle)" } : {}}
                 >
-                  <span className="flex items-center gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
                     <span
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                      style={{ background: `hsl(${(index * 67) % 360} 55% 45%)` }}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
+                      style={{ background: "var(--bg-pill)", color: "var(--text-primary)" }}
                     >
                       {sale.name[0]?.toUpperCase()}
                     </span>
-                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                    <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
                       {sale.name}
                     </span>
                   </span>
-                  <span className="tabular-nums font-semibold" style={{ color: "var(--text-primary)" }}>
+                  <span className="shrink-0 tabular-nums font-semibold" style={{ color: "var(--text-primary)" }}>
                     {formatMoney(sale.amount)}
                   </span>
                 </li>
@@ -584,16 +475,6 @@ export function DashboardView({ canDeleteShifts = false }: { canDeleteShifts?: b
   );
 }
 
-function sparkline(points: { label: string; value: number }[]) {
-  if (points.length >= 2) return points;
-  const value = points[0]?.value ?? 0;
-  const label = points[0]?.label ?? "";
-  return [
-    { label, value },
-    { label: `${label} `, value },
-  ];
-}
-
 function axisMoney(value: number): string {
   if (!Number.isFinite(value)) return "$0";
   if (Math.abs(value) >= 1000) {
@@ -603,64 +484,109 @@ function axisMoney(value: number): string {
   return `$${Math.round(value)}`;
 }
 
-function RevenueFigure({ label, value }: { label: string; value: string | null }) {
+function OpenArrow({ label, onOpen }: { label: string; onOpen?: () => void }) {
+  if (!onOpen) {
+    return <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" style={{ color: "var(--text-muted)" }} />;
+  }
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Ver ${label} en Analytics`}
+      title="Ver en Analytics"
+      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-pill)] hover:text-[var(--text-primary)]"
+      style={{ color: "var(--text-muted)" }}
+    >
+      <ArrowRight size={14} strokeWidth={1.75} />
+    </button>
+  );
+}
+
+function RevenueFigure({ label, value, onOpen }: { label: string; value: string | null; onOpen?: () => void }) {
   return (
     <div>
-      <p className="text-xs font-medium" style={{ color: "var(--text-tertiary)" }}>
+      <p className="flex items-center gap-1 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
         {label}
+        <OpenArrow label={label} onOpen={onOpen} />
       </p>
-      <p className="mt-1 text-2xl font-semibold tabular-nums tracking-tight sm:text-3xl" style={{ color: "var(--text-primary)" }}>
+      <p
+        className="mt-1 text-2xl font-semibold tabular-nums tracking-[-0.025em] sm:text-3xl"
+        style={{ color: "var(--text-primary)" }}
+      >
         {value == null ? <span className="cf-skeleton inline-block h-8 w-28 rounded-lg" /> : value}
       </p>
     </div>
   );
 }
 
-function BasisButton({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  children: string;
-}) {
+function EmployeeCard({ sale, position, total }: { sale: EmployeeSaleTotal; position: number; total: number }) {
+  const first = position === 1;
+  const hasShifts = typeof sale.shifts === "number";
+  const average =
+    hasShifts && (sale.shifts ?? 0) > 0 ? formatMoney(sale.amount / (sale.shifts as number)) : "—";
   return (
-    <button
-      type="button"
-      aria-pressed={active}
-      className="rounded-full px-3 py-1.5 text-sm font-medium transition-colors"
-      style={
-        active
-          ? { background: "var(--bg-elevated)", color: "var(--text-primary)", boxShadow: "var(--shadow-sm)" }
-          : { color: "var(--header-chip-text)", background: "transparent" }
-      }
-      onClick={onClick}
-    >
-      {children}
-    </button>
+    <li className="rounded-xl p-4" style={{ background: "var(--bg-surface-subtle)", border: "1px solid var(--border-subtle)" }}>
+      <span
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs font-medium tabular-nums"
+        style={
+          first
+            ? { background: "var(--status-success-bg)", color: "var(--status-success)" }
+            : { background: "var(--bg-pill)", color: "var(--text-secondary)" }
+        }
+      >
+        ★ #{position} de {total} en ventas
+      </span>
+      <p className="mt-2 truncate text-xl font-semibold tracking-tight" style={{ color: "var(--text-primary)" }} title={sale.name}>
+        {sale.name}
+      </p>
+      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3">
+        <Stat label="Ventas" value={formatMoney(sale.amount)} strong />
+        <Stat label="Turnos" value={hasShifts ? String(sale.shifts) : "—"} />
+        <Stat label="Promedio / turno" value={average} />
+        <Stat label="Transacciones" value={typeof sale.salesCount === "number" ? String(sale.salesCount) : "—"} />
+      </dl>
+    </li>
+  );
+}
+
+function Stat({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+        {label}
+      </dt>
+      <dd
+        className={`mt-0.5 truncate text-sm tabular-nums ${strong ? "font-semibold" : "font-medium"}`}
+        style={{ color: "var(--text-primary)" }}
+      >
+        {value}
+      </dd>
+    </div>
   );
 }
 
 function ShiftDelete({
   pending,
   busy,
+  inline = false,
   onAsk,
   onCancel,
   onConfirm,
 }: {
   pending: boolean;
   busy: boolean;
+  inline?: boolean;
   onAsk: () => void;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const compact = { height: 28, padding: "0 0.65rem", fontSize: 12 } as const;
   if (!pending) {
     return (
       <button
         type="button"
-        className="cf-btn-secondary col-span-2 w-fit"
-        style={{ padding: "0.3rem 0.65rem", color: "var(--text-tertiary)" }}
+        className={`cf-btn-danger w-fit ${inline ? "" : "col-span-2"}`}
+        style={compact}
         onClick={onAsk}
       >
         <Trash2 size={13} strokeWidth={2} />
@@ -669,23 +595,17 @@ function ShiftDelete({
     );
   }
   return (
-    <span className="col-span-2 flex flex-wrap gap-2">
+    <span className={`flex flex-wrap gap-2 ${inline ? "" : "col-span-2"}`}>
       <button
         type="button"
-        className="cf-btn-danger"
-        style={{ padding: "0.3rem 0.65rem" }}
+        className="cf-btn-danger-confirm"
+        style={compact}
         disabled={busy}
         onClick={onConfirm}
       >
         {busy ? "Eliminando…" : "Confirmar"}
       </button>
-      <button
-        type="button"
-        className="cf-btn-secondary"
-        style={{ padding: "0.3rem 0.65rem" }}
-        disabled={busy}
-        onClick={onCancel}
-      >
+      <button type="button" className="cf-btn-secondary" style={compact} disabled={busy} onClick={onCancel}>
         Cancelar
       </button>
     </span>
@@ -695,10 +615,10 @@ function ShiftDelete({
 function ShiftField({ label, value }: { label: string; value: string }) {
   return (
     <span>
-      <span className="block text-[11px] font-medium" style={{ color: "var(--text-tertiary)" }}>
+      <span className="block text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
         {label}
       </span>
-      <span className="block font-medium" style={{ color: "var(--text-primary)" }}>
+      <span className="block font-medium tabular-nums" style={{ color: "var(--text-primary)" }}>
         {value}
       </span>
     </span>
@@ -715,7 +635,7 @@ function Panel({
   children: ReactNode;
 }) {
   return (
-    <section className="cf-card flex min-h-56 flex-col" style={{ padding: "1.25rem", borderRadius: CARD_RADIUS }}>
+    <Card className="flex min-h-56 flex-col">
       <div className="mb-4 flex items-center gap-2">
         <Icon size={16} strokeWidth={1.75} style={{ color: "var(--text-secondary)" }} />
         <h2 className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
@@ -723,7 +643,7 @@ function Panel({
         </h2>
       </div>
       <div className="flex flex-1 flex-col">{children}</div>
-    </section>
+    </Card>
   );
 }
 
@@ -732,11 +652,11 @@ function EmptyState({ icon: Icon, label }: { icon: LucideIcon; label: string }) 
     <div className="flex flex-1 flex-col items-center justify-center gap-3 py-6 text-center">
       <div
         className="flex h-10 w-10 items-center justify-center rounded-full"
-        style={{ background: "var(--bg-subtle)" }}
+        style={{ background: "var(--bg-pill)" }}
       >
-        <Icon size={18} strokeWidth={1.5} style={{ color: "var(--text-disabled)" }} aria-hidden="true" />
+        <Icon size={18} strokeWidth={1.5} style={{ color: "var(--text-muted)" }} aria-hidden="true" />
       </div>
-      <p className="text-sm" style={{ color: "var(--text-tertiary)" }}>
+      <p className="text-sm" style={{ color: "var(--text-muted)" }}>
         {label}
       </p>
     </div>

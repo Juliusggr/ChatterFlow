@@ -288,7 +288,7 @@ export function TeamsView({
 
       <form onSubmit={(event) => void submit(event)} className="cf-card" style={{ padding: "1.5rem" }}>
         <h2 className="flex items-center gap-2 text-base font-semibold" style={{ color: "var(--text-primary)" }}>
-          <UserPlus size={16} strokeWidth={2} style={{ color: "var(--brand-500)" }} />
+          <UserPlus size={16} strokeWidth={2} style={{ color: "var(--text-secondary)" }} />
           {editingId == null ? "Agregar empleado" : "Editar rol y horario"}
         </h2>
         <div className="mt-5 grid gap-4 sm:grid-cols-2">
@@ -520,8 +520,7 @@ export function TeamsView({
             Cuentas registradas
           </span>
           <div
-            className="inline-flex rounded-lg p-0.5"
-            style={{ background: "var(--bg-subtle)", border: "1px solid var(--border)" }}
+            className="cf-seg"
             role="group"
             aria-label="Filtrar empleados por estado"
           >
@@ -538,11 +537,6 @@ export function TeamsView({
                   key={tab.id}
                   type="button"
                   aria-pressed={selected}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                  style={{
-                    background: selected ? "var(--bg-elevated)" : "transparent",
-                    color: selected ? "var(--text-primary)" : "var(--text-secondary)",
-                  }}
                   onClick={() => setStatusFilter(tab.id)}
                 >
                   {tab.label}
@@ -557,7 +551,7 @@ export function TeamsView({
             <thead style={{ borderBottom: "1px solid var(--border)" }}>
               <tr>
                 {["Nombre", "Usuario", "Rol", "Horario", "Turno", "Acciones"].map((heading) => (
-                  <th key={heading} className="px-5 py-3.5 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-tertiary)" }}>
+                  <th key={heading} className="cf-th px-5 py-3.5" style={{ color: "var(--text-muted)" }}>
                     {heading}
                   </th>
                 ))}
@@ -589,6 +583,7 @@ export function TeamsView({
                   return (
                     <Fragment key={employee.id}>
                       <tr
+                        className="transition-colors hover:bg-[var(--bg-surface-subtle)]"
                         style={{
                           borderBottom: changingPassword ? "none" : "1px solid var(--border-muted)",
                           opacity: employee.is_active ? 1 : 0.72,
@@ -618,17 +613,14 @@ export function TeamsView({
                         <td className="px-5 py-4 text-xs" style={{ color: "var(--text-secondary)" }}>
                           {summarizeSchedule(employee.days)}
                         </td>
-                        <td
-                          className="px-5 py-4 text-sm"
-                          style={{
-                            color: !employee.is_active
-                              ? "var(--text-disabled)"
-                              : employee.is_clocked_in
-                                ? "var(--live)"
-                                : "var(--text-disabled)",
-                          }}
-                        >
-                          {!employee.is_active ? "Inactivo" : employee.is_clocked_in ? "En turno" : "Fuera"}
+                        <td className="px-5 py-4 text-sm">
+                          {!employee.is_active ? (
+                            <span className="text-sm" style={{ color: "var(--text-disabled)" }}>Inactivo</span>
+                          ) : employee.is_clocked_in ? (
+                            <span className="cf-badge cf-badge-live">En turno</span>
+                          ) : (
+                            <span className="text-sm" style={{ color: "var(--text-muted)" }}>Fuera</span>
+                          )}
                         </td>
                         <td className="px-5 py-4">
                           <div className="flex flex-wrap items-center gap-2">
@@ -646,7 +638,7 @@ export function TeamsView({
                               <button
                                 type="button"
                                 disabled={rowBusy}
-                                className="cf-btn-secondary inline-flex items-center gap-1"
+                                className="cf-btn-ghost inline-flex items-center gap-1"
                                 style={{ padding: "0.375rem 0.75rem" }}
                                 title={`Cambiar contraseña de ${employee.name}`}
                                 onClick={() => {
@@ -673,7 +665,7 @@ export function TeamsView({
                                   <button
                                     type="button"
                                     disabled={rowBusy}
-                                    className="cf-btn-danger"
+                                    className="cf-btn-danger-confirm"
                                     style={{ padding: "0.375rem 0.75rem" }}
                                     onClick={() => void deactivate(employee.id)}
                                   >
@@ -693,7 +685,7 @@ export function TeamsView({
                                 <button
                                   type="button"
                                   disabled={rowBusy}
-                                  className="cf-btn-secondary"
+                                  className="cf-btn-ghost"
                                   style={{ padding: "0.375rem 0.75rem" }}
                                   onClick={() => {
                                     setPasswordTargetId(null);
@@ -707,7 +699,7 @@ export function TeamsView({
                               <button
                                 type="button"
                                 disabled={rowBusy}
-                                className="cf-btn-primary"
+                                className="cf-btn-secondary"
                                 style={{ padding: "0.375rem 0.75rem" }}
                                 onClick={() => void reactivate(employee.id)}
                               >
@@ -721,7 +713,7 @@ export function TeamsView({
                                   <button
                                     type="button"
                                     disabled={rowBusy}
-                                    className="cf-btn-danger"
+                                    className="cf-btn-danger-confirm"
                                     style={{ padding: "0.375rem 0.75rem" }}
                                     onClick={() => void permanentlyDelete(employee.id)}
                                   >

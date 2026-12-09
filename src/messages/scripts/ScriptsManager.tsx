@@ -407,7 +407,7 @@ export function ScriptsManager({
           <select
             value={modelFilter}
             onChange={(e) => setModelFilter(e.target.value)}
-            className="cf-input py-2 pl-3 pr-7 text-xs font-medium"
+            className="cf-select text-xs"
             aria-label="Filtrar por modelo"
           >
             <option value="__all__">Todas las carpetas</option>
@@ -501,8 +501,8 @@ export function ScriptsManager({
               className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold transition-colors"
               style={
                 selectedFolderId === "__all__"
-                  ? { background: "var(--brand-50)", color: "var(--brand-700)" }
-                  : { color: "var(--text-primary)" }
+                  ? { background: "var(--bg-pill)", color: "var(--text-primary)" }
+                  : { color: "var(--text-secondary)" }
               }
             >
               <span className="flex min-w-0 items-center gap-2">
@@ -522,8 +522,8 @@ export function ScriptsManager({
               return (
                 <div
                   key={folder.id}
-                  className="group flex items-center gap-1 rounded-lg pr-1 transition-colors"
-                  style={active ? { background: "var(--brand-50)" } : undefined}
+                  className="group flex items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-[var(--bg-surface-subtle)]"
+                  style={active ? { background: "var(--bg-pill)" } : undefined}
                 >
                   <button
                     type="button"
@@ -531,8 +531,8 @@ export function ScriptsManager({
                     className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs"
                     style={
                       active
-                        ? { color: "var(--brand-700)", fontWeight: 600 }
-                        : { color: "var(--text-primary)", fontWeight: 500 }
+                        ? { color: "var(--text-primary)", fontWeight: 600 }
+                        : { color: "var(--text-secondary)", fontWeight: 500 }
                     }
                   >
                     <span className="min-w-0 flex-1">
@@ -574,8 +574,7 @@ export function ScriptsManager({
                       <button
                         type="button"
                         title="Eliminar carpeta"
-                        className="rounded p-1 hover:bg-black/10"
-                        style={{ color: "var(--danger)" }}
+                        className="cf-btn-danger !h-6 !w-6 !p-0"
                         onClick={() => void handleDeleteFolder(folder)}
                       >
                         <Trash2 size={12} />
@@ -666,23 +665,17 @@ export function ScriptsManager({
                             </span>
                           ) : null}
                           {itemModelName ? (
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                              style={{
-                                background: "rgba(99, 102, 241, 0.14)",
-                                color: "#818cf8",
-                              }}
-                            >
+                            <span className="cf-badge cf-badge-neutral text-[10px]">
                               <UserRound size={10} />
                               {itemModelName}
                             </span>
                           ) : null}
                           {item.price && item.price > 0 ? (
                             <span
-                              className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-bold"
+                              className="cf-badge text-[10px] font-semibold tabular-nums"
                               style={{
-                                background: "rgba(16, 185, 129, 0.16)",
-                                color: "#10b981",
+                                background: "var(--status-success-bg)",
+                                color: "var(--status-success)",
                               }}
                             >
                               <DollarSign size={10} />
@@ -690,13 +683,7 @@ export function ScriptsManager({
                             </span>
                           ) : null}
                           {item.mediaItems.length > 0 ? (
-                            <span
-                              className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                              style={{
-                                background: "rgba(59, 130, 246, 0.14)",
-                                color: "#60a5fa",
-                              }}
-                            >
+                            <span className="cf-badge cf-badge-neutral text-[10px] tabular-nums">
                               {photoCount > 0 ? (
                                 <span className="inline-flex items-center gap-0.5">
                                   <ImageIcon size={10} />
@@ -727,8 +714,8 @@ export function ScriptsManager({
                                 key={media.id}
                                 className="relative flex h-11 w-11 items-center justify-center overflow-hidden rounded-lg"
                                 style={{
-                                  background: "var(--bg-card)",
-                                  border: "1px solid var(--border)",
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
                                 }}
                                 title={`${media.kind === "video" ? "Video" : "Foto"} #${media.id}`}
                               >
@@ -802,8 +789,7 @@ export function ScriptsManager({
                             <button
                               type="button"
                               title="Eliminar script"
-                              className="cf-btn-secondary p-1.5"
-                              style={{ color: "var(--danger)" }}
+                              className="cf-btn-danger !h-7 !w-7 !p-0"
                               onClick={() => void handleDeleteScript(item)}
                             >
                               <Trash2 size={13} />
@@ -1089,8 +1075,8 @@ export function ScriptsManager({
                       key={media.id}
                       className="group relative flex h-14 w-14 items-center justify-center overflow-hidden rounded-lg"
                       style={{
-                        background: "var(--bg-card)",
-                        border: "1px solid var(--border)",
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
                       }}
                     >
                       {media.thumbUrl ? (
@@ -1131,8 +1117,8 @@ export function ScriptsManager({
                 <div
                   className="mt-1 flex flex-col gap-2.5 rounded-lg p-2.5"
                   style={{
-                    background: "var(--bg-card)",
-                    border: "1px solid var(--border)",
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
                   }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1208,8 +1194,8 @@ export function ScriptsManager({
                               style={{
                                 background: "var(--bg-subtle)",
                                 border: selected
-                                  ? "2px solid #2563eb"
-                                  : "1px solid var(--border)",
+                                  ? "2px solid var(--text-primary)"
+                                  : "1px solid var(--border-subtle)",
                               }}
                               title={`${v.kind === "video" ? "Video" : "Foto"} #${v.id}`}
                             >
@@ -1238,7 +1224,10 @@ export function ScriptsManager({
                                 </span>
                               ) : null}
                               {selected ? (
-                                <span className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-blue-600 text-white shadow">
+                                <span
+                                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full"
+                                  style={{ background: "var(--action-primary-bg)", color: "var(--action-primary-fg)" }}
+                                >
                                   <Check size={12} />
                                 </span>
                               ) : null}

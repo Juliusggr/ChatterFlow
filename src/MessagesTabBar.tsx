@@ -157,7 +157,7 @@ export function MessagesTabBar() {
                   onClick={() => void selectMessageTab(id)}
                   className="relative flex h-11 w-11 items-center justify-center rounded-full"
                   style={{
-                    boxShadow: active ? "0 0 0 2px var(--brand-500)" : "none",
+                    boxShadow: active ? "0 0 0 2px var(--text-primary)" : "none",
                   }}
                 >
                   <TabAvatar model={model} id={id} label={label} size={40} />
@@ -165,7 +165,7 @@ export function MessagesTabBar() {
                     <span
                       className="absolute -bottom-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"
                       style={{
-                        background: "var(--danger)",
+                        background: "var(--accent-terracotta)",
                         boxShadow: "0 0 0 2px var(--nav-bg)",
                       }}
                     >
@@ -221,8 +221,7 @@ export function MessagesTabBar() {
           title="Ocultar barra lateral"
           aria-label="Ocultar barra lateral"
           onClick={() => changePlacement("top")}
-          className="mb-2 flex w-12 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 text-[10px] font-semibold leading-none"
-          style={{ background: "var(--brand-500)", color: "#fff" }}
+          className="cf-chrome-chip mb-2 flex w-12 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 text-[10px] font-semibold leading-none"
         >
           <PanelTop size={14} strokeWidth={2.25} />
           Ocultar
@@ -275,13 +274,12 @@ export function MessagesTabBar() {
             }}
             className="group relative flex h-9 max-w-[220px] shrink-0 cursor-pointer items-center gap-2 rounded-t-lg px-2.5 text-xs font-medium transition-colors"
             style={{
-              background: active ? "var(--nav-active-bg)" : "transparent",
-              color: active ? "#fff" : "var(--nav-muted)",
-              borderTop: active
-                ? "2px solid var(--brand-500)"
-                : "2px solid transparent",
-              borderLeft: active ? "1px solid var(--nav-border)" : "1px solid transparent",
-              borderRight: active ? "1px solid var(--nav-border)" : "1px solid transparent",
+              background: active ? "var(--bg-surface)" : "transparent",
+              color: active ? "var(--text-primary)" : "var(--text-secondary)",
+              borderTop: "1px solid",
+              borderTopColor: active ? "var(--border-subtle)" : "transparent",
+              borderLeft: active ? "1px solid var(--border-subtle)" : "1px solid transparent",
+              borderRight: active ? "1px solid var(--border-subtle)" : "1px solid transparent",
             }}
           >
             <TabAvatar model={model} id={id} label={label} />
@@ -289,7 +287,7 @@ export function MessagesTabBar() {
             {modelUnread > 0 ? (
               <span
                 className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-bold leading-none text-white"
-                style={{ background: "var(--danger)" }}
+                style={{ background: "var(--accent-terracotta)" }}
               >
                 {modelUnread > 9 ? "9+" : modelUnread}
               </span>
@@ -440,7 +438,7 @@ function HubChrome({
           <span
             className="absolute -right-1 -top-1 flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"
             style={{
-              background: "var(--danger)",
+              background: "var(--accent-terracotta)",
               boxShadow: "0 0 0 1.5px var(--nav-bg)",
             }}
           >

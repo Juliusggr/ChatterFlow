@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { MetricPill } from "../components/ui";
 import { initials } from "../types";
 import { formatReportMoney } from "./format";
 
@@ -21,7 +22,7 @@ export function Hairline() {
 
 export function Surface({ title, children, className = "" }: { title: string; children: ReactNode; className?: string }) {
   return (
-    <section className={`rounded-[18px] px-5 py-4 ${className}`} style={{ background: CARD, border: `1px solid ${LINE}` }}>
+    <section className={`rounded-2xl p-5 ${className}`} style={{ background: CARD, border: `1px solid ${LINE}` }}>
       <h2 className="text-[15px] font-medium" style={{ color: INK }}>{title}</h2>
       {children}
     </section>
@@ -30,14 +31,11 @@ export function Surface({ title, children, className = "" }: { title: string; ch
 
 export function KpiCard({ label, value, trend, pending = false }: { label: string; value: string; trend?: string | null; pending?: boolean }) {
   return (
-    <article className="rounded-2xl px-[18px] py-4" style={{ background: CARD, border: `1px solid ${LINE}` }}>
-      <span className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-[5px] text-[12.5px] font-medium" style={{ background: PILL, color: INK }}>
-        <span className="h-[5px] w-[5px] rounded-full" style={{ background: INK }} aria-hidden="true" />
-        {label}
-      </span>
+    <article className="rounded-2xl p-5" style={{ background: CARD, border: `1px solid ${LINE}` }}>
+      <MetricPill>{label}</MetricPill>
       <div className="mt-3 flex items-baseline justify-between gap-3">
         <p
-          className="text-[22px] font-medium leading-none tabular-nums"
+          className="text-[22px] font-semibold leading-none tabular-nums tracking-[-0.025em]"
           style={{ color: pending ? MUTED : INK }}
           title={pending ? PENDING_TITLE : undefined}
         >

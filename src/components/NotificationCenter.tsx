@@ -27,7 +27,6 @@ type NotificationCenterProps = {
   notifications: NotificationItem[];
   unreadCount: number;
   soundEnabled: boolean;
-  navOpen?: boolean;
   embedded?: boolean;
   canOpenMessages: boolean;
   isFanMuted: (modelId: string, fanId: string) => boolean;
@@ -86,8 +85,8 @@ function eventMeta(eventType: NotificationEventType, amount: number | null) {
       label: money ? `Compra PPV ${money}` : "Compra PPV",
       icon: ShoppingBag,
       style: {
-        background: "var(--live-muted)",
-        color: "#b45309",
+        background: "color-mix(in srgb, var(--accent-amber) 22%, transparent)",
+        color: "var(--text-primary)",
       },
       fallbackText: "Desbloqueó contenido PPV",
     };
@@ -96,8 +95,8 @@ function eventMeta(eventType: NotificationEventType, amount: number | null) {
     label: "Mensaje",
     icon: MessageSquare,
     style: {
-      background: "var(--brand-50)",
-      color: "var(--brand-500)",
+      background: "var(--bg-pill)",
+      color: "var(--text-secondary)",
     },
     fallbackText: "Nuevo mensaje en el chat",
   };
@@ -115,7 +114,6 @@ export function NotificationCenter({
   notifications,
   unreadCount,
   soundEnabled,
-  navOpen = true,
   embedded = false,
   canOpenMessages,
   isFanMuted,
@@ -307,7 +305,7 @@ export function NotificationCenter({
       {/* Header */}
       <header
         className="flex shrink-0 items-center justify-between gap-2 px-4 py-3"
-        style={{ borderBottom: "1px solid var(--border)" }}
+        style={{ borderBottom: "1px solid var(--border-subtle)" }}
       >
         <div className="flex min-w-0 items-center gap-2">
           <h2 className="truncate text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
@@ -327,8 +325,8 @@ export function NotificationCenter({
             aria-label={soundEnabled ? "Desactivar sonido en app" : "Activar sonido en app"}
             className="cf-notif-focus flex h-7 w-7 items-center justify-center rounded-md transition-colors"
             style={{
-              color: soundEnabled ? "var(--brand-500)" : "var(--text-tertiary)",
-              background: soundEnabled ? "var(--bg-muted)" : "transparent",
+              color: soundEnabled ? "var(--text-primary)" : "var(--text-tertiary)",
+              background: soundEnabled ? "var(--bg-pill)" : "transparent",
             }}
           >
             {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
@@ -379,7 +377,7 @@ export function NotificationCenter({
           borderBottom: "1px solid var(--border-muted)",
         }}
       >
-        <div className="flex items-center gap-1">
+        <div className="cf-seg" role="group" aria-label="Filtro de notificaciones">
           {(
             [
               { id: "all", label: `Todas (${notifications.length})` },
@@ -392,19 +390,9 @@ export function NotificationCenter({
               <button
                 key={tab.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setFilter(tab.id)}
-                className="cf-notif-focus rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                style={
-                  active
-                    ? {
-                        background: "var(--brand-500)",
-                        color: "#fff",
-                      }
-                    : {
-                        color: "var(--text-secondary)",
-                        background: "transparent",
-                      }
-                }
+                className="cf-notif-focus !px-2.5 !py-1 !text-xs"
               >
                 {tab.label}
               </button>
@@ -416,7 +404,7 @@ export function NotificationCenter({
             type="button"
             onClick={onMarkAllAsRead}
             className="cf-notif-focus text-[11px] font-medium hover:underline"
-            style={{ color: "var(--brand-500)" }}
+            style={{ color: "var(--text-secondary)" }}
           >
             Marcar leídas
           </button>
@@ -445,7 +433,7 @@ export function NotificationCenter({
             </p>
           </div>
         ) : (
-          <ul className="divide-y" style={{ borderColor: "var(--border-muted)" }}>
+          <ul className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
             {visibleNotifications.map((item) => {
               const liveModel = modelById.get(item.modelId);
               const resolvedModelName = liveModel ? modelLabel(liveModel) : item.modelName;
@@ -460,7 +448,7 @@ export function NotificationCenter({
                   key={item.id}
                   className="group relative transition-colors"
                   style={{
-                    background: item.read ? "transparent" : "var(--bg-muted)",
+                    background: item.read ? "transparent" : "var(--bg-surface-subtle)",
                   }}
                 >
                   <div className="flex items-start gap-3 px-4 py-3">
@@ -490,8 +478,8 @@ export function NotificationCenter({
                             aria-label="Sin leer"
                             className="absolute -left-0.5 -top-0.5 h-2.5 w-2.5 rounded-full"
                             style={{
-                              background: "var(--brand-500)",
-                              boxShadow: "0 0 0 2px var(--bg-elevated)",
+                              background: "var(--accent-terracotta)",
+                              boxShadow: "0 0 0 2px var(--bg-surface)",
                             }}
                           />
                         ) : null}
@@ -706,33 +694,32 @@ export function NotificationCenter({
             ? `Notificaciones (${unreadCount} sin leer)`
             : "Notificaciones"
         }
-        className={`cf-notif-focus relative flex items-center rounded-lg transition-colors ${
-          navOpen ? "h-8 w-8 justify-center" : "h-9 w-9 justify-center"
-        }`}
+        className={`cf-notif-focus relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors`}
         style={{
-          color: open ? "#fff" : "var(--nav-text)",
-          background: open ? "var(--nav-active-bg)" : "transparent",
+          color: open ? "var(--text-primary)" : "var(--text-secondary)",
+          background: open ? "var(--bg-pill)" : "var(--bg-surface)",
+          border: "1px solid var(--border-subtle)",
         }}
         onMouseEnter={(e) => {
           if (!open) {
-            e.currentTarget.style.background = "var(--nav-hover)";
-            e.currentTarget.style.color = "#fff";
+            e.currentTarget.style.borderColor = "var(--border-strong)";
+            e.currentTarget.style.color = "var(--text-primary)";
           }
         }}
         onMouseLeave={(e) => {
           if (!open) {
-            e.currentTarget.style.background = "transparent";
-            e.currentTarget.style.color = "var(--nav-text)";
+            e.currentTarget.style.borderColor = "var(--border-subtle)";
+            e.currentTarget.style.color = "var(--text-secondary)";
           }
         }}
       >
         <Bell size={17} strokeWidth={1.85} />
         {unreadCount > 0 ? (
           <span
-            className="absolute -right-0.5 -top-0.5 flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1 text-[10px] font-bold leading-none text-white"
+            className="absolute -right-1 -top-1 flex h-[16px] min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-none tabular-nums text-white"
             style={{
-              background: "var(--danger)",
-              boxShadow: "0 0 0 2px var(--nav-bg)",
+              background: "var(--accent-terracotta)",
+              boxShadow: "0 0 0 2px var(--bg-canvas)",
             }}
           >
             {badgeText}

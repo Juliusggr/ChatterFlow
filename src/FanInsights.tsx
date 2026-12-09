@@ -1,15 +1,33 @@
 import { listen } from "@tauri-apps/api/event";
-import { FileText, PanelRightClose, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronDown, PanelRightClose, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorMessage, setInsightsOpen } from "./api";
 import { loadFanNote, loadFanSpend, saveFanNote, subscribeFanNote, type FanSpendBreakdown } from "./agency";
+
+type InsightsTab = "insights" | "sales" | "notes";
+
+const TABS: { id: InsightsTab; label: string }[] = [
+  { id: "insights", label: "Insights" },
+  { id: "sales", label: "Ventas" },
+  { id: "notes", label: "Notas" },
+];
+
+const NOTES_AUTOSAVE_MS = 1200;
 
 export function FanInsightsPanel({ modelId }: { modelId: string }) {
   const [ofFanId, setOfFanId] = useState("");
   const [notes, setNotes] = useState("");
   const [spend, setSpend] = useState<FanSpendBreakdown | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [savedNoteSuccess, setSavedNoteSuccess] = useState(false);
+  const [tab, setTab] = useState<InsightsTab>("insights");
+  const [openSections, setOpenSections] = useState({ spending: true, subscription: true });
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+
+  // Latest values for the autosave flush (blur / debounce / fan switch / unmount).
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const dirtyRef = useRef(false);
+  const savedTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const stops: { current: Array<() => void> } = { current: [] };
@@ -41,7 +59,9 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
     let alive = true;
     void loadFanNote(modelId, ofFanId)
       .then((remote) => {
-        if (alive) setNotes(remote);
+        if (!alive) return;
+        dirtyRef.current = false;
+        setNotes(remote);
       })
       .catch(() => undefined);
     void loadFanSpend(modelId, ofFanId)
@@ -60,55 +80,81 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
 
   useEffect(() => {
     if (!modelId || !ofFanId) return;
-    return subscribeFanNote(modelId, ofFanId, setNotes);
+    return subscribeFanNote(modelId, ofFanId, (remote) => {
+      if (dirtyRef.current) return; // never overwrite text the user is still typing
+      setNotes(remote);
+    });
   }, [modelId, ofFanId]);
 
   useEffect(() => {
     setOfFanId("");
     setNotes("");
     setSpend(null);
+    dirtyRef.current = false;
   }, [modelId]);
 
-  async function persistNotes() {
-    if (!ofFanId) return;
-    try {
-      await saveFanNote({
-        modelId,
-        fanPlatformId: ofFanId,
-        fanUsername: "",
-        notes,
-      });
-      setSavedNoteSuccess(true);
-      setTimeout(() => setSavedNoteSuccess(false), 2500);
-      setError(null);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    }
-  }
+  const persistNotes = useCallback(
+    async (fanId: string, text: string) => {
+      if (!fanId) return;
+      dirtyRef.current = false;
+      setSaveState("saving");
+      try {
+        await saveFanNote({ modelId, fanPlatformId: fanId, fanUsername: "", notes: text });
+        setSaveState("saved");
+        setError(null);
+        window.clearTimeout(savedTimer.current);
+        savedTimer.current = window.setTimeout(() => setSaveState("idle"), 2500);
+      } catch (caught) {
+        dirtyRef.current = true;
+        setSaveState("idle");
+        setError(errorMessage(caught));
+      }
+    },
+    [modelId],
+  );
+
+  // Debounced autosave while typing.
+  useEffect(() => {
+    if (!ofFanId || !dirtyRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (dirtyRef.current) void persistNotes(ofFanId, notes);
+    }, NOTES_AUTOSAVE_MS);
+    return () => window.clearTimeout(timer);
+  }, [notes, ofFanId, persistNotes]);
+
+  // Flush pending text when switching fan or closing the panel.
+  useEffect(() => {
+    const fanId = ofFanId;
+    return () => {
+      if (fanId && dirtyRef.current) void persistNotes(fanId, notesRef.current);
+    };
+  }, [ofFanId, persistNotes]);
+
+  useEffect(() => () => window.clearTimeout(savedTimer.current), []);
+
+  const toggleSection = (key: "spending" | "subscription") =>
+    setOpenSections((current) => ({ ...current, [key]: !current[key] }));
 
   return (
     <aside
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
       style={{
-        background: "var(--bg)",
+        background: "var(--bg-surface)",
         color: "var(--text-primary)",
         fontFamily: "var(--font-ui)",
       }}
     >
       <header
         className="flex items-center justify-between px-4 py-3.5"
-        style={{
-          background: "var(--bg-elevated)",
-          borderBottom: "1px solid var(--border)",
-        }}
+        style={{ borderBottom: "1px solid var(--border-subtle)" }}
       >
         <div className="flex items-center gap-2">
-          <Sparkles size={16} strokeWidth={2} style={{ color: "var(--brand-500)" }} />
+          <Sparkles size={16} strokeWidth={2} style={{ color: "var(--text-secondary)" }} />
           <h1 className="text-sm font-semibold tracking-tight">Fan Insights</h1>
         </div>
         <div className="flex items-center gap-2">
           {ofFanId ? (
-            <span className="cf-badge cf-badge-brand text-xs font-medium">Fan #{ofFanId}</span>
+            <span className="cf-badge cf-badge-brand text-xs font-medium tabular-nums">Fan #{ofFanId}</span>
           ) : (
             <span className="cf-badge cf-badge-neutral text-xs">Sin fan activo</span>
           )}
@@ -116,11 +162,10 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
             type="button"
             title="Ocultar Fan Insights"
             aria-label="Ocultar Fan Insights"
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold"
-            style={{ background: "var(--brand-500)", color: "#fff" }}
+            className="cf-btn-ghost !h-8 !px-2.5 !text-xs"
             onClick={() => void setInsightsOpen(false)}
           >
-            <PanelRightClose size={14} strokeWidth={2.25} />
+            <PanelRightClose size={14} strokeWidth={2} />
             Ocultar
           </button>
         </div>
@@ -129,75 +174,187 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
       {error ? (
         <div
           role="alert"
-          className="m-3 rounded-lg px-3 py-2 text-xs"
-          style={{ background: "var(--danger-bg)", color: "var(--danger)", border: "1px solid var(--danger-border)" }}
+          className="m-3 rounded-xl px-3 py-2 text-xs"
+          style={{
+            background: "var(--status-danger-bg)",
+            color: "var(--status-danger)",
+            border: "1px solid var(--danger-border)",
+          }}
         >
           {error}
         </div>
       ) : null}
 
-      <form
-        className="flex min-h-0 flex-1 flex-col gap-3 p-3"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void persistNotes();
-        }}
-      >
-        {spend ? (
-          <div
-            className="rounded-lg px-3 py-2.5 text-xs leading-relaxed"
-            style={{ background: "var(--bg-subtle)", border: "1px solid var(--border)" }}
-          >
-            <p>
-              <span className="font-semibold">Gastó el fan (bruto): </span>
-              {money(spend.totalSpendGross)}
-            </p>
-            {spend.ppvSpent > 0 ? <p>PPV: {money(spend.ppvSpent)}</p> : null}
-            {spend.tipSpent > 0 ? <p>Propinas: {money(spend.tipSpent)}</p> : null}
-            {spend.subSpent > 0 ? <p>Suscripciones: {money(spend.subSpent)}</p> : null}
-            {spend.otherSpent > 0 ? <p>Otros: {money(spend.otherSpent)}</p> : null}
-            {spend.highestSpend > 0 ? <p>Compra más alta: {money(spend.highestSpend)}</p> : null}
-            {spend.lastSpendAt ? <p>Última compra: {when(spend.lastSpendAt)}</p> : null}
-            {spend.totalEarnedNet > 0 ? (
-              <p>
-                <span className="font-semibold">Ingreso neto: </span>
-                {money(spend.totalEarnedNet)}
-              </p>
-            ) : null}
-            <p style={{ color: "var(--text-tertiary)" }}>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {tab === "insights" ? (
+          <>
+            <Section title="Spending behavior" open={openSections.spending} onToggle={() => toggleSection("spending")}>
+              <div className="grid grid-cols-2 gap-4">
+                <BigStat label="Total spend" value={money(spend?.totalSpendGross ?? 0)} />
+                <BigStat label="Last spend" value={spend?.lastSpendAt ? when(spend.lastSpendAt) : "—"} small />
+              </div>
+              <dl className="mt-4 flex flex-col">
+                <Row label="PPV" value={money(spend?.ppvSpent ?? 0)} />
+                <Row label="Tips" value={money(spend?.tipSpent ?? 0)} />
+                <Row label="Highest spend" value={money(spend?.highestSpend ?? 0)} />
+              </dl>
+            </Section>
+
+            <Section title="Subscription" open={openSections.subscription} onToggle={() => toggleSection("subscription")}>
+              <dl className="flex flex-col">
+                <Row label="Status" value="Unknown" />
+                <Row label="Gastado en suscripciones" value={money(spend?.subSpent ?? 0)} />
+                <Row label="Duración" value="Unknown" />
+                <Row label="Auto-renewal" value="Unknown" />
+              </dl>
+            </Section>
+          </>
+        ) : null}
+
+        {tab === "sales" ? (
+          <div className="px-4 py-4">
+            <dl className="flex flex-col">
+              <Row label="Gasto bruto" value={money(spend?.totalSpendGross ?? 0)} strong />
+              <Row label="Ingreso neto" value={money(spend?.totalEarnedNet ?? 0)} strong />
+              <Row label="PPV" value={money(spend?.ppvSpent ?? 0)} />
+              <Row label="Propinas" value={money(spend?.tipSpent ?? 0)} />
+              <Row label="Suscripciones" value={money(spend?.subSpent ?? 0)} />
+              <Row label="Otros" value={money(spend?.otherSpent ?? 0)} />
+            </dl>
+            <p className="mt-4 text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
               El bruto es lo que pagó el fan. El neto es lo que quedó en las transacciones después de la comisión de OnlyFans.
             </p>
           </div>
         ) : null}
-        <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-tertiary)" }}>
-          <FileText size={14} strokeWidth={2} style={{ color: "var(--brand-500)" }} />
-          Notas del fan
-        </label>
-        <textarea
-          value={notes}
-          disabled={!ofFanId}
-          placeholder={
-            ofFanId ? "Escribe notas o preferencias sobre este fan…" : "Selecciona un fan para escribir notas"
-          }
-          className="cf-input min-h-0 w-full flex-1 resize-none p-3 leading-relaxed"
-          style={{ fontSize: "0.875rem" }}
-          onChange={(event) => setNotes(event.target.value)}
-        />
-        <div className="flex items-center justify-between gap-2">
-          {savedNoteSuccess ? (
-            <span className="text-xs font-semibold" style={{ color: "var(--success-text)" }}>
-              Guardado
-            </span>
-          ) : (
-            <span />
-          )}
-          <button type="submit" disabled={!ofFanId} className="cf-btn-primary" style={{ padding: "0.4rem 0.8rem" }}>
-            <FileText size={14} strokeWidth={2} />
-            Guardar notas
-          </button>
-        </div>
-      </form>
+
+        {tab === "notes" ? (
+          <div className="flex h-full min-h-[240px] flex-col gap-2 px-4 py-4">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="fan-notes"
+                className="text-xs font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-muted)" }}
+              >
+                Notas del fan
+              </label>
+              <span
+                aria-live="polite"
+                className="text-xs font-medium"
+                style={{ color: saveState === "saved" ? "var(--status-success)" : "var(--text-muted)" }}
+              >
+                {saveState === "saving" ? "Guardando…" : saveState === "saved" ? "Guardado ✓" : ""}
+              </span>
+            </div>
+            <textarea
+              id="fan-notes"
+              value={notes}
+              disabled={!ofFanId}
+              placeholder={
+                ofFanId ? "Escribe notas o preferencias sobre este fan…" : "Selecciona un fan para escribir notas"
+              }
+              className="cf-input min-h-0 w-full flex-1 resize-none p-3 leading-relaxed"
+              style={{ fontSize: "0.875rem" }}
+              onChange={(event) => {
+                dirtyRef.current = true;
+                setNotes(event.target.value);
+              }}
+              onBlur={() => {
+                if (ofFanId && dirtyRef.current) void persistNotes(ofFanId, notes);
+              }}
+            />
+          </div>
+        ) : null}
+      </div>
+
+      <nav
+        aria-label="Secciones de Fan Insights"
+        className="grid shrink-0 grid-cols-3 gap-1 p-2"
+        style={{ borderTop: "1px solid var(--border-subtle)", background: "var(--bg-sidebar)" }}
+      >
+        {TABS.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={active}
+              className="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+              style={
+                active
+                  ? { background: "var(--action-primary-bg)", color: "var(--action-primary-fg)" }
+                  : { background: "transparent", color: "var(--text-secondary)" }
+              }
+              onClick={() => setTab(item.id)}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
     </aside>
+  );
+}
+
+function Section({
+  title,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <section style={{ borderBottom: "1px solid var(--border-subtle)" }}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider transition-colors hover:bg-[var(--bg-surface-subtle)]"
+        style={{ color: "var(--text-muted)" }}
+      >
+        {title}
+        <ChevronDown
+          size={14}
+          className="transition-transform duration-150"
+          style={{ transform: open ? "rotate(180deg)" : "rotate(0deg)" }}
+          aria-hidden="true"
+        />
+      </button>
+      {open ? <div className="px-4 pb-4">{children}</div> : null}
+    </section>
+  );
+}
+
+function BigStat({ label, value, small = false }: { label: string; value: string; small?: boolean }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+        {label}
+      </dt>
+      <dd
+        className={`mt-1 font-semibold tabular-nums tracking-[-0.025em] ${small ? "text-base leading-snug" : "text-2xl"}`}
+        style={{ color: "var(--text-primary)" }}
+      >
+        {value}
+      </dd>
+    </div>
+  );
+}
+
+function Row({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div
+      className="flex items-center justify-between gap-3 py-2 text-sm"
+      style={{ borderBottom: "1px solid var(--border-subtle)" }}
+    >
+      <dt style={{ color: "var(--text-secondary)" }}>{label}</dt>
+      <dd className={`tabular-nums ${strong ? "font-semibold" : "font-medium"}`} style={{ color: "var(--text-primary)" }}>
+        {value}
+      </dd>
+    </div>
   );
 }
 

@@ -45,6 +45,7 @@ import { MessagesTabBar } from "./MessagesTabBar";
 import { ModelsView } from "./ModelsView";
 import { TeamsView } from "./TeamsView";
 import { NotificationCenter } from "./components/NotificationCenter";
+import { Topbar } from "./components/Topbar";
 import { useNotifications, type IncomingCfNotification } from "./hooks/useNotifications";
 import {
   AppUpdaterProvider,
@@ -443,10 +444,12 @@ function AppShell({
       .catch((caught) => setError(errorMessage(caught)));
   }, []);
 
+  const sectionTitle = NAV.find((item) => item.id === section)?.label ?? "";
+
   return (
     <div
       className="flex h-full w-full min-h-0 overflow-hidden"
-      style={{ background: "var(--bg)", color: "var(--text-primary)" }}
+      style={{ background: "var(--bg-canvas)", color: "var(--text-primary)" }}
     >
       {/* Model Rail */}
       <ModelRail
@@ -465,31 +468,25 @@ function AppShell({
       <aside
         className={`flex h-full min-h-0 shrink-0 flex-col transition-[width] duration-200 ease-out ${navOpen ? "w-60" : "w-[4.5rem]"}`}
         style={{
-          background: "var(--nav-bg)",
-          borderRight: "1px solid var(--nav-border)",
-          color: "var(--nav-text)",
+          background: "var(--bg-sidebar)",
+          borderRight: "1px solid var(--border-subtle)",
+          color: "var(--text-secondary)",
         }}
       >
-        {/* Logo / toggle / NotificationCenter */}
+        {/* Logo / toggle */}
         <div
-          className={`flex items-center px-3 py-4 ${navOpen ? "justify-between gap-2" : "flex-col justify-center gap-2"}`}
-          style={{ borderBottom: "1px solid var(--nav-border)" }}
+          className={`flex h-14 shrink-0 items-center px-3 ${navOpen ? "justify-between gap-2" : "justify-center"}`}
+          style={{ borderBottom: "1px solid var(--border-subtle)" }}
         >
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors"
-              style={{ color: "var(--nav-text)" }}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-pill)] hover:text-[var(--text-primary)]"
+              style={{ color: "var(--text-secondary)" }}
               aria-expanded={navOpen}
               aria-controls="app-nav"
               aria-label={navOpen ? "Contraer menú" : "Expandir menú"}
               onClick={() => setNavOpen((open) => !open)}
-              onMouseEnter={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "var(--nav-hover)";
-              }}
-              onMouseLeave={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "transparent";
-              }}
             >
               {/* Hamburger SVG */}
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
@@ -499,26 +496,11 @@ function AppShell({
               </svg>
             </button>
             {navOpen && (
-              <span className="truncate text-sm font-semibold tracking-tight" style={{ color: "#fff" }}>
+              <span className="truncate text-sm font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
                 CreatorFloww
               </span>
             )}
           </div>
-          <NotificationCenter
-            models={models}
-            notifications={notifications}
-            unreadCount={unreadCount}
-            soundEnabled={soundEnabled}
-            navOpen={navOpen}
-            canOpenMessages={canOpenMessages}
-            isFanMuted={isFanMuted}
-            onToggleSound={toggleSound}
-            onMarkAsRead={markAsRead}
-            onMarkAllAsRead={markAllAsRead}
-            onClearNotifications={clearNotifications}
-            onToggleMuteFan={toggleMuteFan}
-            onOpenModelChat={handleOpenModelChat}
-          />
         </div>
 
         {/* Nav items */}
@@ -533,24 +515,12 @@ function AppShell({
                 title={item.label}
                 aria-label={item.label}
                 aria-current={active ? "page" : undefined}
-                className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors ${navOpen ? "" : "justify-center px-0"} ${active ? "cf-nav-active" : ""}`}
-                style={
-                  !active
-                    ? { color: "var(--nav-text)" }
-                    : undefined
-                }
-                onMouseEnter={(e) => {
-                  if (!active) {
-                    (e.currentTarget as HTMLButtonElement).style.background = "var(--nav-hover)";
-                    (e.currentTarget as HTMLButtonElement).style.color = "#fff";
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!active) {
-                    (e.currentTarget as HTMLButtonElement).style.background = "transparent";
-                    (e.currentTarget as HTMLButtonElement).style.color = "var(--nav-text)";
-                  }
-                }}
+                className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${navOpen ? "" : "justify-center px-0"} ${
+                  active
+                    ? "cf-nav-active font-medium"
+                    : "hover:bg-[var(--bg-surface-subtle)] hover:text-[var(--text-primary)]"
+                }`}
+                style={active ? undefined : { color: "var(--text-secondary)" }}
                 onClick={() => setSection(item.id)}
               >
                 <Icon size={17} strokeWidth={active ? 2 : 1.75} />
@@ -560,15 +530,15 @@ function AppShell({
           })}
         </nav>
 
-        {/* Session & Dark mode controls at bottom */}
+        {/* Footer: sync, version, user, theme toggle */}
         <div
-          className={`flex flex-col gap-1.5 p-2 pb-4 ${navOpen ? "px-3" : "items-center"}`}
-          style={{ borderTop: "1px solid var(--nav-border)" }}
+          className={`flex flex-col gap-1 p-2 pb-3 ${navOpen ? "px-3" : "items-center"}`}
+          style={{ borderTop: "1px solid var(--border-subtle)" }}
         >
           {startupSync?.syncing ? (
             <div
-              className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs ${navOpen ? "" : "justify-center px-0"}`}
-              style={{ color: "var(--nav-muted)" }}
+              className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs tabular-nums ${navOpen ? "" : "justify-center px-0"}`}
+              style={{ color: "var(--text-muted)" }}
               title={`Sincronizando cuentas (${startupSync.completed}/${startupSync.total})`}
             >
               <RefreshCw size={13} className="shrink-0 animate-spin" />
@@ -580,111 +550,118 @@ function AppShell({
             </div>
           ) : null}
           <SidebarUpdateControl navOpen={navOpen} />
-          <button
-            type="button"
-            className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${navOpen ? "" : "justify-center px-0"}`}
-            style={{ color: "var(--nav-text)" }}
-            onClick={() => void signOut()}
-          >
-            {navOpen ? <span className="truncate">{profile.username}</span> : null}
-            <span className="text-xs">Salir</span>
-          </button>
-          <div className={`flex items-center ${navOpen ? "px-1" : "justify-center"}`}>
+          <div className={`flex items-center ${navOpen ? "justify-between gap-2" : "flex-col gap-1"}`}>
+            <button
+              type="button"
+              className={`flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--bg-pill)] hover:text-[var(--text-primary)] ${navOpen ? "" : "justify-center px-0"}`}
+              style={{ color: "var(--text-secondary)" }}
+              title="Cerrar sesión"
+              onClick={() => void signOut()}
+            >
+              {navOpen ? <span className="truncate font-medium">{profile.username}</span> : null}
+              <span className="shrink-0" style={{ color: "var(--text-muted)" }}>Salir</span>
+            </button>
             <button
               type="button"
               onClick={toggleDark}
               aria-label={dark ? "Modo claro" : "Modo oscuro"}
               title={dark ? "Modo claro" : "Modo oscuro"}
-              className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors"
-              style={{ color: "var(--nav-text)" }}
-              onMouseEnter={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "var(--nav-hover)";
-                (e.currentTarget as HTMLButtonElement).style.color = "#fff";
-              }}
-              onMouseLeave={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "transparent";
-                (e.currentTarget as HTMLButtonElement).style.color = "var(--nav-text)";
-              }}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-pill)] hover:text-[var(--text-primary)]"
+              style={{ color: "var(--text-secondary)" }}
             >
               {dark ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
             </button>
-            {navOpen && (
-              <span className="ml-1 self-center text-xs" style={{ color: "var(--nav-muted)" }}>
-                {dark ? "Modo claro" : "Modo oscuro"}
-              </span>
-            )}
           </div>
         </div>
       </aside>
 
-      {/* Main content */}
-      <main
-        className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
-        style={section === "analytics" ? { background: "var(--report-canvas)" } : undefined}
-      >
-        <UpdateBanner />
-        {loaded && section === "analytics" ? (
-          <AnalyticsView canDeleteShifts={profile.role === "owner"} />
-        ) : (
-        <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-8">
-          {error ? (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm"
-              style={{
-                background: "var(--danger-bg)",
-                border: "1px solid var(--danger-border)",
-                color: "var(--danger)",
-              }}
-            >
-              <p>{error}</p>
-              <button
-                type="button"
-                className="cf-btn-secondary text-xs"
-                style={{ color: "var(--danger)", borderColor: "var(--danger-border)" }}
-                onClick={() => void reload()}
+      {/* Main column: global topbar + content */}
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        <Topbar
+          title={sectionTitle}
+          userId={profile.id}
+          syncing={startupSync?.syncing ? { completed: startupSync.completed, total: startupSync.total } : null}
+          notifications={
+            <NotificationCenter
+              models={models}
+              notifications={notifications}
+              unreadCount={unreadCount}
+              soundEnabled={soundEnabled}
+              canOpenMessages={canOpenMessages}
+              isFanMuted={isFanMuted}
+              onToggleSound={toggleSound}
+              onMarkAsRead={markAsRead}
+              onMarkAllAsRead={markAllAsRead}
+              onClearNotifications={clearNotifications}
+              onToggleMuteFan={toggleMuteFan}
+              onOpenModelChat={handleOpenModelChat}
+            />
+          }
+        />
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+          <UpdateBanner />
+          {loaded && section === "analytics" ? (
+            <AnalyticsView canDeleteShifts={profile.role === "owner"} />
+          ) : (
+          <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-8">
+            {error ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm"
+                style={{
+                  background: "var(--status-danger-bg)",
+                  border: "1px solid var(--danger-border)",
+                  color: "var(--status-danger)",
+                }}
               >
-                Reintentar
-              </button>
-            </div>
-          ) : null}
-
-          {!loaded && !error ? (
-            <div className="flex flex-col gap-4">
-              <div className="cf-skeleton h-8 w-48" />
-              <div className="cf-skeleton h-32 w-full" />
-              <div className="grid gap-4 lg:grid-cols-3">
-                {[0,1,2].map(i => <div key={i} className="cf-skeleton h-40" />)}
+                <p>{error}</p>
+                <button
+                  type="button"
+                  className="cf-btn-secondary text-xs"
+                  onClick={() => void reload()}
+                >
+                  Reintentar
+                </button>
               </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {loaded && section === "dashboard" ? <DashboardView canDeleteShifts={profile.role === "owner"} /> : null}
-          {loaded && section === "teams" && canManage ? (
-            <TeamsView models={models} currentUserId={profile.id} currentUserRole={profile.role} />
-          ) : null}
-          {loaded && section === "models" ? (
-            <ModelsView
-              models={models}
-              canManage={canManage}
-              selectedModelId={selectedModelId}
-              onChanged={reload}
-              onSelect={setSelectedModelId}
-              onOpenMessages={canOpenMessages ? handleOpenModelChat : undefined}
-            />
-          ) : null}
-          {loaded && canOpenMessages && section === "messages" ? (
-            <MessagesSection
-              models={models}
-              canManageScripts={canOpenMessages}
-              barPlacement={barPlacement}
-              onChangePlacement={handleChangeBarPlacement}
-              onOpen={handleOpenModelChat}
-            />
-          ) : null}
-        </div>
-        )}
-      </main>
+            {!loaded && !error ? (
+              <div className="flex flex-col gap-4">
+                <div className="cf-skeleton h-8 w-48" />
+                <div className="cf-skeleton h-32 w-full" />
+                <div className="grid gap-4 lg:grid-cols-3">
+                  {[0,1,2].map(i => <div key={i} className="cf-skeleton h-40" />)}
+                </div>
+              </div>
+            ) : null}
+
+            {loaded && section === "dashboard" ? <DashboardView canDeleteShifts={profile.role === "owner"} onOpenAnalytics={() => setSection("analytics")} /> : null}
+            {loaded && section === "teams" && canManage ? (
+              <TeamsView models={models} currentUserId={profile.id} currentUserRole={profile.role} />
+            ) : null}
+            {loaded && section === "models" ? (
+              <ModelsView
+                models={models}
+                canManage={canManage}
+                selectedModelId={selectedModelId}
+                onChanged={reload}
+                onSelect={setSelectedModelId}
+                onOpenMessages={canOpenMessages ? handleOpenModelChat : undefined}
+              />
+            ) : null}
+            {loaded && canOpenMessages && section === "messages" ? (
+              <MessagesSection
+                models={models}
+                canManageScripts={canOpenMessages}
+                barPlacement={barPlacement}
+                onChangePlacement={handleChangeBarPlacement}
+                onOpen={handleOpenModelChat}
+              />
+            ) : null}
+          </div>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
@@ -722,98 +699,24 @@ function MessagesSection({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="tablist"
-            aria-label="Secciones de Messages"
-            className="inline-flex items-center rounded-xl p-1"
-            style={{
-              background: "var(--bg-subtle)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "accounts"}
-              onClick={() => setTab("accounts")}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-              style={
-                tab === "accounts"
-                  ? {
-                      background: "var(--bg-elevated)",
-                      color: "var(--brand-700)",
-                      boxShadow: "var(--shadow-sm)",
-                    }
-                  : { color: "var(--text-secondary)" }
-              }
-            >
+          <div role="tablist" aria-label="Secciones de Messages" className="cf-seg">
+            <button type="button" role="tab" aria-selected={tab === "accounts"} onClick={() => setTab("accounts")}>
               <MessageSquare size={14} strokeWidth={2} />
               Cuentas
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "scripts"}
-              onClick={() => setTab("scripts")}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-              style={
-                tab === "scripts"
-                  ? {
-                      background: "var(--bg-elevated)",
-                      color: "var(--brand-700)",
-                      boxShadow: "var(--shadow-sm)",
-                    }
-                  : { color: "var(--text-secondary)" }
-              }
-            >
+            <button type="button" role="tab" aria-selected={tab === "scripts"} onClick={() => setTab("scripts")}>
               <FileText size={14} strokeWidth={2} />
               Scripts / Plantillas
             </button>
           </div>
 
           {tab === "accounts" ? (
-            <div
-              role="group"
-              aria-label="Posición del selector de cuentas en Mensajes"
-              className="inline-flex items-center rounded-xl p-1"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "1px solid var(--border)",
-              }}
-            >
-              <button
-                type="button"
-                aria-pressed={barPlacement === "top"}
-                onClick={() => onChangePlacement("top")}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-                style={
-                  barPlacement === "top"
-                    ? {
-                        background: "var(--bg-elevated)",
-                        color: "var(--brand-700)",
-                        boxShadow: "var(--shadow-sm)",
-                      }
-                    : { color: "var(--text-secondary)" }
-                }
-              >
+            <div role="group" aria-label="Posición del selector de cuentas en Mensajes" className="cf-seg">
+              <button type="button" aria-pressed={barPlacement === "top"} onClick={() => onChangePlacement("top")}>
                 <PanelTop size={14} strokeWidth={2} />
                 Barra de arriba
               </button>
-              <button
-                type="button"
-                aria-pressed={barPlacement === "sidebar"}
-                onClick={() => onChangePlacement("sidebar")}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all"
-                style={
-                  barPlacement === "sidebar"
-                    ? {
-                        background: "var(--bg-elevated)",
-                        color: "var(--brand-700)",
-                        boxShadow: "var(--shadow-sm)",
-                      }
-                    : { color: "var(--text-secondary)" }
-                }
-              >
+              <button type="button" aria-pressed={barPlacement === "sidebar"} onClick={() => onChangePlacement("sidebar")}>
                 <PanelLeft size={14} strokeWidth={2} />
                 Barra lateral
               </button>
@@ -851,11 +754,11 @@ function MessagesSection({
                     <span className="block truncate text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
                       {label}
                     </span>
-                    <span className="block truncate text-xs" style={{ color: "var(--text-tertiary)" }}>
+                    <span className="block truncate text-xs" style={{ color: "var(--text-muted)" }}>
                       {model.username ? `@${model.username}` : "Sin username"}
                     </span>
                   </span>
-                  <MessageSquare size={16} strokeWidth={2} style={{ color: "var(--brand-500)" }} />
+                  <MessageSquare size={16} strokeWidth={2} style={{ color: "var(--text-secondary)" }} />
                 </button>
               </li>
             );
@@ -880,16 +783,17 @@ function ModelRail({
 }) {
   return (
     <aside
-      className="flex h-full min-h-0 w-[3.75rem] shrink-0 flex-col items-center gap-1 px-2 py-3"
+      className="flex h-full min-h-0 w-14 shrink-0 flex-col items-center gap-1 px-2 py-3"
       style={{
-        background: "var(--nav-bg)",
-        borderRight: "1px solid var(--nav-border)",
+        background: "var(--bg-sidebar)",
+        borderRight: "1px solid var(--border-subtle)",
       }}
     >
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-2 overflow-y-auto pb-2">
         {models.map((model) => {
           const label = modelLabel(model);
           const selected = model.id === selectedModelId;
+          const online = Boolean(model.window_open && model.of_user_id);
           return (
             <div key={model.id} className="relative">
               <button
@@ -900,37 +804,37 @@ function ModelRail({
                 className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full text-xs font-semibold text-white transition-all"
                 style={{
                   backgroundColor: avatarColor(model.id),
-                  boxShadow: selected
-                    ? `0 0 0 2px var(--bg-elevated), 0 0 0 4px var(--brand-500)`
-                    : "none",
+                  border: selected ? "2px solid var(--text-primary)" : "2px solid transparent",
                   opacity: selected ? 1 : 0.85,
                 }}
                 onClick={() => onSelect(model.id)}
               >
                 <AvatarFace model={model} label={label} />
               </button>
+              {online ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -bottom-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
+                  style={{
+                    background: "var(--status-success)",
+                    boxShadow: "0 0 0 2px var(--bg-sidebar)",
+                  }}
+                />
+              ) : null}
             </div>
           );
         })}
 
         <button
           type="button"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-dashed transition-colors"
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-dashed transition-colors hover:text-[var(--text-primary)] hover:border-[var(--text-primary)]"
           style={{
-            borderColor: "var(--nav-text)",
-            color: "var(--nav-text)",
+            borderColor: "var(--border-strong)",
+            color: "var(--text-secondary)",
           }}
           aria-label="Ir a Modelos"
           title="Modelos"
           onClick={onOpenModels}
-          onMouseEnter={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.borderColor = "#fff";
-            (e.currentTarget as HTMLButtonElement).style.color = "#fff";
-          }}
-          onMouseLeave={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.borderColor = "var(--nav-text)";
-            (e.currentTarget as HTMLButtonElement).style.color = "var(--nav-text)";
-          }}
         >
           <Plus size={16} strokeWidth={2} />
         </button>

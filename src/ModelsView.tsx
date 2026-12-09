@@ -183,7 +183,7 @@ export function ModelsView({
             noticeTone === "green"
               ? {
                   background: "var(--success-bg)",
-                  border: "1px solid var(--success)",
+                  border: "1px solid var(--status-success)",
                   color: "var(--text-primary)",
                 }
               : {
@@ -218,7 +218,7 @@ export function ModelsView({
         </div>
       ) : (
         <div className="cf-card overflow-hidden">
-          <ul className="divide-y" style={{ "--divide-color": "var(--border-muted)" } as React.CSSProperties}>
+          <ul>
             {models.map((model) => {
               const label = modelLabel(model);
               const selected = model.id === selectedModelId;
@@ -231,20 +231,19 @@ export function ModelsView({
               return (
                 <li
                   key={model.id}
-                  className="flex flex-wrap items-center gap-4 px-5 py-4 transition-colors"
-                  style={{
-                    background: selected
-                      ? "color-mix(in srgb, var(--brand-500) 5%, transparent)"
-                      : "transparent",
-                    borderBottom: "1px solid var(--border-muted)",
-                  }}
+                  className="cf-row flex flex-wrap items-center gap-4 px-5 py-4"
+                  style={
+                    selected
+                      ? { background: "var(--bg-surface-subtle)" }
+                      : undefined
+                  }
                 >
                   {/* Avatar */}
                   <span
                     className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full text-xs font-semibold text-white"
                     style={{
                       backgroundColor: avatarColor(model.id),
-                      boxShadow: selected ? `0 0 0 2px var(--brand-400)` : "none",
+                      boxShadow: selected ? `0 0 0 2px var(--bg-surface), 0 0 0 3px var(--text-primary)` : "none",
                     }}
                     aria-hidden="true"
                   >
@@ -283,7 +282,7 @@ export function ModelsView({
                       <button
                         type="button"
                         disabled={rowDisabled}
-                        className="cf-btn-primary"
+                        className="cf-btn-secondary"
                         style={{ padding: "0.375rem 0.75rem" }}
                         onClick={() => onOpenMessages(model.id)}
                       >
@@ -295,7 +294,7 @@ export function ModelsView({
                     <button
                       type="button"
                       disabled={rowDisabled}
-                      className="cf-btn-secondary"
+                      className="cf-btn-ghost"
                       style={{ padding: "0.375rem 0.75rem" }}
                       onClick={() => void openSession(model.id)}
                     >
@@ -306,7 +305,7 @@ export function ModelsView({
                     <button
                       type="button"
                       disabled={rowDisabled}
-                      className="cf-btn-live"
+                      className="cf-btn-ghost"
                       style={{ padding: "0.375rem 0.75rem" }}
                       onClick={() => void sync(model.id)}
                     >
@@ -319,7 +318,7 @@ export function ModelsView({
                         <button
                           type="button"
                           disabled={rowDisabled}
-                          className="cf-btn-danger"
+                          className="cf-btn-danger-confirm"
                           style={{ padding: "0.375rem 0.75rem" }}
                           onClick={() => void remove(model.id)}
                         >
@@ -339,8 +338,8 @@ export function ModelsView({
                       <button
                         type="button"
                         disabled={rowDisabled}
-                        className="cf-btn-secondary"
-                        style={{ padding: "0.375rem 0.75rem", color: "var(--text-tertiary)" }}
+                        className="cf-btn-danger"
+                        style={{ padding: "0.375rem 0.75rem" }}
                         onClick={() => setPendingDeleteId(model.id)}
                       >
                         <Trash2 size={13} strokeWidth={2} />
@@ -362,7 +361,7 @@ function SessionBadge({ model }: { model: Model }) {
   if (model.window_open && model.of_user_id) {
     return (
       <span className="cf-badge cf-badge-live">
-        <span className="h-1.5 w-1.5 rounded-full bg-orange-400 animate-pulse" aria-hidden="true" />
+        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: "var(--status-success)" }} aria-hidden="true" />
         Sesión abierta
       </span>
     );
@@ -370,7 +369,7 @@ function SessionBadge({ model }: { model: Model }) {
   if (model.window_open) {
     return (
       <span className="cf-badge cf-badge-brand">
-        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: "var(--brand-500)" }} aria-hidden="true" />
+        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: "var(--text-secondary)" }} aria-hidden="true" />
         Esperando login
       </span>
     );

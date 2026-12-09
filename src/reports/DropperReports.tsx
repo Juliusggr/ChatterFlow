@@ -270,7 +270,7 @@ function DropperReportView({
                       dataKey={`s${index}`}
                       name={series.name}
                       stroke={SERIES[index] ?? INK}
-                      strokeWidth={2}
+                      strokeWidth={1.75}
                       dot={singlePoint ? { r: 3.5, strokeWidth: 2, fill: CARD } : false}
                       activeDot={{ r: 3, strokeWidth: 0 }}
                       isAnimationActive={false}
@@ -313,7 +313,7 @@ function DropperReportView({
                       {formatPlural(person.fans, "suscriptor", "suscriptores")}
                     </span>
                     <span
-                      className="flex h-[34px] w-7 shrink-0 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-sm font-medium tabular-nums"
                       style={{ background: rank.background, color: rank.color }}
                     >
                       {index + 1}
@@ -649,8 +649,8 @@ function ShiftGroupRow({
             <span
               className="rounded-md px-1.5 py-0.5 text-[11px] font-medium"
               style={{
-                background: PILL,
-                color: active ? "var(--live, #16a34a)" : MUTED,
+                background: active ? "var(--status-success-bg)" : PILL,
+                color: active ? "var(--status-success)" : MUTED,
               }}
             >
               {active ? "En turno" : "Finalizado"}
@@ -687,11 +687,7 @@ function ShiftGroupRow({
                   <button
                     type="button"
                     disabled={deleting}
-                    className="cursor-pointer whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium"
-                    style={{
-                      background: "var(--danger, #dc2626)",
-                      color: "#fff",
-                    }}
+                    className="cf-btn-danger-confirm !h-7 !px-2 !text-xs"
                     onClick={(event) => {
                       event.stopPropagation();
                       onConfirmDelete();
@@ -702,12 +698,7 @@ function ShiftGroupRow({
                   <button
                     type="button"
                     disabled={deleting}
-                    className="cursor-pointer whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium"
-                    style={{
-                      background: "var(--report-control)",
-                      color: INK,
-                      border: `1px solid ${LINE}`,
-                    }}
+                    className="cf-btn-secondary !h-7 !px-2 !text-xs"
                     onClick={(event) => {
                       event.stopPropagation();
                       onCancelDelete();
@@ -722,12 +713,7 @@ function ShiftGroupRow({
                   disabled={deleting}
                   title={`Eliminar turno de ${group.dropperName}`}
                   aria-label={`Eliminar turno de ${group.dropperName}`}
-                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors"
-                  style={{
-                    background: "var(--report-control)",
-                    color: "var(--danger, #dc2626)",
-                    border: `1px solid ${LINE}`,
-                  }}
+                  className="cf-btn-danger !h-7 !px-2 !text-xs"
                   onClick={(event) => {
                     event.stopPropagation();
                     onRequestDelete();

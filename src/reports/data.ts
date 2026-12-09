@@ -345,10 +345,18 @@ export async function loadEmployeeShiftsForDate(
  * Merges recorded public.sales with real model_transactions attributed through
  * assignment + schedule + check-in, so it matches Employee Reports.
  */
+export type RankedEmployee = {
+  employeeId: string;
+  name: string;
+  amount: number;
+  salesCount: number;
+  shifts: number;
+};
+
 export async function loadChatterRankings(
   window: { from: string; to: string },
   timeZone: string,
-): Promise<{ net: { employeeId: string; name: string; amount: number }[]; gross: { employeeId: string; name: string; amount: number }[] }> {
+): Promise<{ net: RankedEmployee[]; gross: RankedEmployee[] }> {
   const profile = await loadMyProfile();
   if (!profile) return { net: [], gross: [] };
   const manager = isManager(profile.role);
@@ -371,17 +379,24 @@ export async function loadChatterRankings(
     shifts: chatterShifts,
     timeZone,
   });
-  const totals = new Map<string, { name: string; gross: number; net: number }>();
+  const totals = new Map<string, { name: string; gross: number; net: number; count: number }>();
   for (const sale of sales) {
     if (sale.role !== "chatter") continue;
-    const current = totals.get(sale.employeeId) ?? { name: sale.name, gross: 0, net: 0 };
+    const current = totals.get(sale.employeeId) ?? { name: sale.name, gross: 0, net: 0, count: 0 };
+    current.count += 1;
     current.gross = roundMoney(current.gross + (Number.isFinite(sale.gross) ? sale.gross : 0));
     current.net = roundMoney(current.net + (Number.isFinite(sale.net) ? sale.net : 0));
     totals.set(sale.employeeId, current);
   }
   const rank = (pick: "gross" | "net") =>
     [...totals.entries()]
-      .map(([employeeId, row]) => ({ employeeId, name: row.name, amount: row[pick] }))
+      .map(([employeeId, row]) => ({
+        employeeId,
+        name: row.name,
+        amount: row[pick],
+        salesCount: row.count,
+        shifts: chatterShifts.filter((shift) => shift.userId === employeeId).length,
+      }))
       .filter((row) => row.amount > 0)
       .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name, "es"));
   return { net: rank("net"), gross: rank("gross") };

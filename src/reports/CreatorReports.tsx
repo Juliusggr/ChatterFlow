@@ -91,7 +91,7 @@ export function CreatorReportView({ report }: { report: CreatorReport }) {
                     tickFormatter={(value: number) => formatReportMoney(value)}
                   />
                   <Tooltip content={<MoneyTooltip />} cursor={false} />
-                  <Bar dataKey="amount" name="Earnings" fill={INK} barSize={12} radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="amount" name="Earnings" fill={INK} barSize={12} radius={[4, 4, 0, 0]} isAnimationActive={false} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
