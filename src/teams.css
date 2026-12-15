@@ -1,0 +1,236 @@
+.team-view {
+  container-type: inline-size;
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.team-toolbar,
+.team-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .625rem;
+  padding: .75rem 1rem;
+}
+
+.team-toolbar {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.team-toolbar .cf-input {
+  padding-left: 2.125rem;
+}
+
+.team-toolbar .cf-seg {
+  padding: 3px;
+}
+
+.team-toolbar .cf-seg button {
+  padding: 4px 10px;
+}
+
+.team-table {
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+}
+
+.team-table .cf-th {
+  padding: .625rem .5rem;
+  background: var(--bg-surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.team-table .cf-th:last-child {
+  text-align: right;
+}
+
+.team-row > * {
+  padding: .5rem;
+}
+
+.team-table tr > :first-child { padding-left: 1rem; }
+.team-table tr > :last-child { padding-right: 1rem; }
+
+.team-name {
+  width: 17%;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.team-role, .team-actions, .team-status {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.team-role [data-role="chatter"] {
+  background: color-mix(in srgb, #5280d6 14%, var(--bg-surface));
+  color: color-mix(in srgb, #5280d6 55%, var(--text-primary));
+}
+
+.team-role [data-role="dropper"] {
+  background: color-mix(in srgb, var(--accent-amber) 18%, var(--bg-surface));
+  color: color-mix(in srgb, #bf7014 55%, var(--text-primary));
+}
+
+.team-schedule {
+  width: 26%;
+}
+
+.team-hours {
+  display: grid;
+  grid-template-columns: minmax(4rem, max-content) max-content;
+  align-items: center;
+  gap: .25rem .75rem;
+}
+
+.team-warning {
+  color: color-mix(in srgb, var(--accent-terracotta) 68%, var(--text-primary));
+  font-weight: 500;
+}
+
+.team-model {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: .35rem;
+  padding: 2px .5rem 2px 2px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 2rem;
+  font-size: 12px;
+}
+
+button.team-icon {
+  padding: 0;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .5rem;
+}
+
+.team-dialog {
+  margin: auto;
+  max-width: calc(100vw - 1.5rem);
+  max-height: calc(100dvh - 2rem);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.team-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.team-dialog::backdrop {
+  background: rgb(15 14 12 / 44%);
+}
+
+.team-dialog header, .team-footer { flex-shrink: 0; }
+.team-footer {
+  justify-content: flex-end;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.team-week {
+  display: grid;
+  grid-template-columns: 8rem repeat(7, minmax(0, 1fr));
+  gap: .375rem;
+  align-items: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.team-week button, .team-option {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: .5rem;
+  cursor: pointer;
+}
+
+.team-week button {
+  justify-content: center;
+  height: 2rem;
+  background: var(--bg-surface-subtle);
+}
+
+.team-week button:hover:enabled, .team-option:hover {
+  border-color: var(--text-secondary);
+}
+
+.team-week button[aria-pressed="true"] {
+  background: var(--action-primary-bg);
+  color: var(--action-primary-fg);
+}
+
+.team-option {
+  padding: .45rem .625rem;
+  font-size: 13px;
+  gap: .5rem;
+}
+
+.team-option:has(:checked) {
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-strong);
+}
+
+.team-week button:disabled, .team-option:has(:disabled) {
+  background: transparent;
+  cursor: not-allowed;
+  color: var(--text-secondary);
+}
+
+@container (min-width: 52rem) and (max-width: 60rem) {
+  .team-name { width: 15%; }
+  .team-schedule { width: 23%; }
+  .team-actions .team-icon { width: 1.875rem; }
+}
+
+@container (max-width: 52rem) {
+  .team-table, .team-table tbody { display: block; }
+  .team-table thead { display: none; }
+  .team-row {
+    display: grid;
+    grid-template-columns: minmax(7rem, 1fr) 5rem minmax(12rem, 1.5fr) auto;
+    grid-template-areas: "name role schedule actions" "name status models actions";
+    gap: .375rem .75rem;
+    align-items: center;
+    padding: .75rem 1rem;
+  }
+  .team-table tr.team-row > * {
+    width: auto;
+    padding: 0;
+    min-width: 0;
+  }
+  .team-name { grid-area: name; }
+  .team-role { grid-area: role; }
+  .team-schedule { grid-area: schedule; }
+  .team-assignments { grid-area: models; }
+  .team-status { grid-area: status; font-size: 12px; }
+  .team-actions { grid-area: actions; }
+  .team-toolbar > label { min-width: min(100%, 15rem); }
+  .team-toolbar .cf-seg { flex-wrap: wrap; }
+}
+
+@container (max-width: 39rem) {
+  .team-row {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "name actions" "role status" "schedule schedule" "models models";
+  }
+  .team-status { text-align: right; }
+  .team-toolbar .cf-seg button { font-size: 12px; padding: 4px 6px; }
+}
+
+@media (max-width: 34rem) {
+  .team-week {
+    grid-template-columns: 6.5rem repeat(7, minmax(0, 1fr));
+    font-size: 11px;
+    gap: 3px;
+  }
+  .team-footer [role="alert"]:not(:empty) { flex-basis: 100%; }
+}

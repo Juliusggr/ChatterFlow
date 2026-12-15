@@ -1,5 +1,5 @@
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
-import type { ScheduleDay } from "./types";
+import { WEEKDAYS, type ScheduleDay } from "./types";
 
 export type ShiftPreset = {
   start: string;
@@ -21,13 +21,54 @@ export const CHATTER_SHIFTS: ShiftPreset[] = [
 
 const PRESETS = [...DROPPER_SHIFTS, ...CHATTER_SHIFTS];
 const WEEK_MINUTES = 7 * 1440;
-const WEEKDAY_LABELS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 
 export function shiftsForRole(role: string): ShiftPreset[] | null {
   if (role === "dropper") return DROPPER_SHIFTS;
   if (role === "chatter") return CHATTER_SHIFTS;
   if (role === "owner" || role === "admin") return PRESETS;
   return null;
+}
+
+export function requiresSchedule(role: string): boolean {
+  return role === "chatter" || role === "dropper";
+}
+
+export function scheduleError(role: string, days: ScheduleDay[]): string | null {
+  if (!requiresSchedule(role)) return null;
+  const shifts = shiftsForRole(role);
+  let hasShift = false;
+  for (const day of days) {
+    if (!day.enabled) continue;
+    if (!shifts?.some((shift) => shift.start === day.start && shift.end === day.end)) {
+      const label = WEEKDAYS.find((item) => item.day === day.day)?.label ?? day.day;
+      return `Elige un turno válido para el ${label.toLowerCase()}.`;
+    }
+    hasShift = true;
+  }
+  return hasShift ? null : "Selecciona al menos un turno en el horario semanal.";
+}
+
+export function groupSchedule(days: ScheduleDay[]) {
+  const groups = new Map<string, { start: string; end: string; indices: number[] }>();
+  WEEKDAYS.forEach(({ day }, index) => {
+    const slot = days.find((item) => item.day === day);
+    if (!slot?.enabled || !slot.start || !slot.end) return;
+    const key = `${slot.start}-${slot.end}`;
+    const group = groups.get(key) ?? { start: slot.start, end: slot.end, indices: [] };
+    group.indices.push(index);
+    groups.set(key, group);
+  });
+  return Array.from(groups.values(), ({ start, end, indices }) => {
+    const ranges: string[] = [];
+    const short = (index: number) => WEEKDAYS[index].label.slice(0, 3);
+    for (let i = 0; i < indices.length; i++) {
+      const first = indices[i];
+      while (indices[i + 1] === indices[i] + 1) i++;
+      const last = indices[i];
+      ranges.push(first === last ? short(first) : `${short(first)}–${short(last)}`);
+    }
+    return { start, end, label: ranges.join(", ") };
+  });
 }
 
 const LEGACY_SHIFT_LABELS: Record<string, string> = {
@@ -155,7 +196,7 @@ export function findChatterModelConflicts(params: {
               modelName: modelNameById.get(modelId) ?? "Modelo",
               otherChatterId: other.id,
               otherChatterName: other.name,
-              dayLabel: WEEKDAY_LABELS[indexA] ?? dayA.day,
+              dayLabel: WEEKDAYS[indexA]?.label ?? dayA.day,
               shiftLabel: shiftLabel(s, e) ?? `${s}–${e}`,
             };
             break;

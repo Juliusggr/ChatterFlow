@@ -1,837 +1,296 @@
-import { KeyRound, Trash2, UserPlus } from "lucide-react";
-import { Fragment, useEffect, useState, type FormEvent } from "react";
+import { CalendarClock, KeyRound, Pencil, Search, Trash2, UserCheck, UserPlus, UserRoundMinus } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
 import { errorMessage } from "./api";
 import {
-  changeEmployeePassword,
-  deactivateEmployee,
-  deleteEmployee,
-  listEmployees,
-  roleLabel,
-  saveEmployee,
-  setEmployeeActive,
-  type AgencyEmployee,
-  type AgencyRole,
+  changeEmployeePassword, deactivateEmployee, deleteEmployee, listEmployees, roleLabel, setEmployeeActive,
+  type AgencyEmployee, type AgencyRole,
 } from "./agency";
-import { findChatterModelConflicts, shiftsForRole, type ChatterModelConflict } from "./shifts";
-import { blankSchedule, modelLabel, summarizeSchedule, WEEKDAYS, type Model, type ScheduleDay } from "./types";
-
-const ROLES: AgencyRole[] = ["owner", "admin", "chatter", "dropper"];
+import { SegmentedTabs } from "./components/ui";
+import { findChatterModelConflicts, groupSchedule, requiresSchedule, scheduleError } from "./shifts";
+import { ShiftHours, TEAM_ROLES, TeamDialog, TeamEditor } from "./TeamEditor";
+import { avatarColor, initials, modelLabel, type Model } from "./types";
+import "./teams.css";
 
 type StatusFilter = "all" | "active" | "inactive";
+type Action = "password" | "deactivate" | "reactivate" | "delete";
+type Panel = { kind: "add" } | { kind: "edit" | Action; employee: AgencyEmployee };
 
-type Draft = {
-  username: string;
-  password: string;
-  name: string;
-  role: AgencyRole | "";
-  isActive: boolean;
-  days: ScheduleDay[];
-  modelIds: string[];
+const ACTIONS = {
+  password: { label: "Cambiar contraseña", icon: KeyRound },
+  deactivate: { label: "Desactivar", icon: UserRoundMinus },
+  reactivate: { label: "Reactivar", icon: UserCheck },
+  delete: { label: "Eliminar", icon: Trash2 },
+  edit: { label: "Editar", icon: Pencil },
 };
 
-function emptyDraft(): Draft {
-  return {
-    username: "",
-    password: "",
-    name: "",
-    role: "",
-    isActive: true,
-    days: blankSchedule(),
-    modelIds: [],
-  };
+function Schedule({ employee }: { employee: AgencyEmployee }) {
+  const groups = groupSchedule(employee.days);
+  if (!groups.length) {
+    return (
+      <span className={`inline-flex items-center gap-1.5 ${requiresSchedule(employee.role) ? "team-warning" : "text-[var(--text-secondary)]"}`}>
+        <CalendarClock size={15} /> Sin horario
+      </span>
+    );
+  }
+  return (
+    <div className="team-hours">
+      {groups.map(({ start, end, label }) => (
+        <div className="contents" key={`${start}-${end}`}>
+          <span className="text-[var(--text-secondary)]">{label}</span>
+          <ShiftHours start={start} end={end} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ModelTag({ model }: { model: Model }) {
+  const [failed, setFailed] = useState(false);
+  const name = modelLabel(model);
+  return (
+    <span className="team-model" title={model.username}>
+      <span className="grid size-5 shrink-0 place-items-center overflow-hidden rounded-full text-[10px] font-semibold text-white"
+        style={{ background: avatarColor(model.id) }}>
+        {model.avatar_url && !failed
+          ? <img src={model.avatar_url} className="size-full object-cover" alt="" loading="lazy" onError={() => setFailed(true)} />
+          : initials(name)}
+      </span>
+      <span className="wrap-anywhere">{name}</span>
+    </span>
+  );
+}
+
+function searchable(value: string) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
 export function TeamsView({
-  models,
-  currentUserId,
-  currentUserRole = "owner",
+  models, currentUserId, currentUserRole = "owner",
 }: {
   models: Model[];
   currentUserId?: string;
   currentUserRole?: AgencyRole;
 }) {
   const [employees, setEmployees] = useState<AgencyEmployee[]>([]);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [draft, setDraft] = useState<Draft>(emptyDraft());
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<{ id: string; kind: "deactivate" | "delete" } | null>(null);
-  const [passwordTargetId, setPasswordTargetId] = useState<string | null>(null);
-  const [inlinePassword, setInlinePassword] = useState("");
-  const [formError, setFormError] = useState<string | null>(null);
-  const [formNotice, setFormNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<StatusFilter>("all");
+  const [role, setRole] = useState("");
+  const [query, setQuery] = useState("");
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const isOwner = currentUserRole === "owner";
+  const modelById = new Map(models.map((model) => [model.id, model]));
 
   async function reload() {
-    const all = await listEmployees();
-    all.sort(
-      (a, b) =>
-        Number(b.is_active) - Number(a.is_active) ||
-        a.name.localeCompare(b.name, "es"),
-    );
-    setEmployees(all);
+    try {
+      const all = await listEmployees();
+      setEmployees(all.sort((a, b) => Number(b.is_active) - Number(a.is_active) || a.name.localeCompare(b.name, "es")));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
   }
 
-  useEffect(() => {
-    void reload().catch((caught) => setFormError(errorMessage(caught)));
-  }, []);
+  useEffect(() => { void reload(); }, []);
 
-  function updateDay(index: number, patch: Partial<ScheduleDay>) {
-    setDraft((current) => ({
-      ...current,
-      days: current.days.map((day, dayIndex) => {
-        if (dayIndex !== index) return day;
-        const next = { ...day, ...patch };
-        if (patch.enabled === false) {
-          next.start = "";
-          next.end = "";
-        }
-        return next;
-      }),
-    }));
+  function open(next: Panel | null) {
+    setError("");
+    setNotice("");
+    setPanel(next);
   }
 
-  function beginEdit(employee: AgencyEmployee) {
-    setEditingId(employee.id);
-    setPendingAction(null);
-    setPasswordTargetId(null);
-    setInlinePassword("");
-    setFormError(null);
-    setFormNotice(null);
-    setDraft({
-      username: employee.username,
-      password: "",
-      name: employee.name,
-      role: employee.role,
-      isActive: employee.is_active,
-      days: employee.days,
-      modelIds: employee.modelIds,
-    });
+  function finish(message: string) {
+    open(null);
+    setNotice(message);
+    setLoading(true);
+    void reload();
   }
 
-  function cancelEdit() {
-    setEditingId(null);
-    setDraft(emptyDraft());
-    setFormError(null);
-  }
-
-  async function submit(event: FormEvent) {
+  async function confirm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const problem = validateDraft(draft, editingId != null);
-    if (problem || !draft.role) {
-      setFormError(problem ?? "Selecciona un rol.");
-      return;
+    if (busy || !panel || panel.kind === "add" || panel.kind === "edit") return;
+    const { kind, employee } = panel;
+    setBusy(true);
+    setError("");
+    try {
+      if (kind === "password") {
+        const password = String(new FormData(event.currentTarget).get("password") ?? "");
+        await changeEmployeePassword(employee.id, password);
+        open(null);
+        setNotice(`Contraseña actualizada para ${employee.name}.`);
+      } else if (kind === "delete") {
+        await deleteEmployee(employee.id);
+        finish(`Se eliminó la cuenta de ${employee.name}.`);
+      } else if (kind === "deactivate") {
+        await deactivateEmployee(employee.id);
+        finish(`Se desactivó la cuenta de ${employee.name}.`);
+      } else {
+        const problem = scheduleError(employee.role, employee.days);
+        if (problem) throw new Error("Edita el horario semanal antes de reactivar esta cuenta. " + problem);
+        const [conflict] = findChatterModelConflicts({
+          candidateUserId: employee.id, role: employee.role, isActive: true, days: employee.days,
+          modelIds: employee.modelIds, employees, models,
+        });
+        if (conflict) {
+          throw new Error(`${conflict.modelName} ya está asignada a ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel}).`);
+        }
+        await setEmployeeActive(employee.id, true);
+        finish(`Se reactivó la cuenta de ${employee.name}.`);
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy(false);
     }
-    const draftActive = editingId == null ? true : draft.isActive;
-    const conflicts = findChatterModelConflicts({
-      candidateUserId: editingId,
-      role: draft.role,
-      isActive: draftActive,
-      days: draft.days,
-      modelIds: draft.modelIds,
-      employees,
-      models,
+  }
+
+  const active = employees.filter((employee) => employee.is_active).length;
+  const term = searchable(query.trim());
+  const visible = employees.filter((employee) => {
+    if (status === "active" && !employee.is_active) return false;
+    if (status === "inactive" && employee.is_active) return false;
+    if (role && role !== employee.role) return false;
+    if (!term || searchable(`${employee.name} @${employee.username}`).includes(term)) return true;
+    return employee.modelIds.some((id) => {
+      const model = modelById.get(id);
+      return model && searchable(`${modelLabel(model)} @${model.username}`).includes(term);
     });
-    if (conflicts.length > 0) {
-      const first = conflicts[0];
-      setFormError(
-        `No se puede asignar a ${first.modelName}: ya está asignada a ${first.otherChatterName} en el mismo turno (${first.dayLabel} · ${first.shiftLabel}).`,
-      );
-      return;
-    }
-    setBusy(editingId == null ? "save" : `save:${editingId}`);
-    setFormError(null);
-    setFormNotice(null);
-    try {
-      const changedPw = editingId != null && isOwner && draft.password.trim().length > 0;
-      const savedName = draft.name;
-      await saveEmployee({
-        id: editingId ?? undefined,
-        username: draft.username,
-        password: editingId == null || isOwner ? draft.password : "",
-        fullName: draft.name,
-        role: draft.role,
-        isActive: editingId == null ? true : draft.isActive,
-        days: draft.days,
-        modelIds: draft.modelIds,
-      });
-      setDraft(emptyDraft());
-      setEditingId(null);
-      if (changedPw) {
-        setFormNotice(`Cambios y nueva contraseña guardados para ${savedName}.`);
-      }
-      await reload();
-    } catch (caught) {
-      setFormError(errorMessage(caught));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function saveInlinePassword(employee: AgencyEmployee) {
-    const nextPassword = inlinePassword.trim();
-    if (nextPassword.length < 6) {
-      setFormError("La contraseña debe tener al menos 6 caracteres.");
-      return;
-    }
-    setBusy(`password:${employee.id}`);
-    setFormError(null);
-    setFormNotice(null);
-    try {
-      await changeEmployeePassword(employee.id, nextPassword);
-      setPasswordTargetId(null);
-      setInlinePassword("");
-      setFormNotice(`Contraseña actualizada para ${employee.name}.`);
-    } catch (caught) {
-      setFormError(errorMessage(caught));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function deactivate(id: string) {
-    setBusy(`deactivate:${id}`);
-    setFormError(null);
-    try {
-      await deactivateEmployee(id);
-      if (editingId === id) cancelEdit();
-      setPendingAction(null);
-      await reload();
-    } catch (caught) {
-      setFormError(errorMessage(caught));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function reactivate(id: string) {
-    const employee = employees.find((item) => item.id === id);
-    if (employee) {
-      const conflicts = findChatterModelConflicts({
-        candidateUserId: employee.id,
-        role: employee.role,
-        isActive: true,
-        days: employee.days,
-        modelIds: employee.modelIds,
-        employees,
-        models,
-      });
-      if (conflicts.length > 0) {
-        const first = conflicts[0];
-        setFormError(
-          `No se puede reactivar a ${employee.name}: la modelo ${first.modelName} ya está asignada a ${first.otherChatterName} en el mismo turno (${first.dayLabel} · ${first.shiftLabel}).`,
-        );
-        return;
-      }
-    }
-    setBusy(`reactivate:${id}`);
-    setFormError(null);
-    try {
-      await setEmployeeActive(id, true);
-      setPendingAction(null);
-      await reload();
-    } catch (caught) {
-      setFormError(errorMessage(caught));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function permanentlyDelete(id: string) {
-    setBusy(`delete:${id}`);
-    setFormError(null);
-    try {
-      await deleteEmployee(id);
-      if (editingId === id) cancelEdit();
-      setPendingAction(null);
-      await reload();
-    } catch (caught) {
-      setFormError(errorMessage(caught));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const saving = busy === "save" || (editingId != null && busy === `save:${editingId}`);
-  const assignable = draft.role === "chatter" || draft.role === "dropper";
-  const conflictByModelId = new Map<string, ChatterModelConflict>(
-    (draft.role === "chatter" || draft.role === "dropper") && (editingId == null || draft.isActive)
-      ? findChatterModelConflicts({
-          candidateUserId: editingId,
-          role: draft.role,
-          isActive: true,
-          days: draft.days,
-          modelIds: models.map((model) => model.id),
-          employees,
-          models,
-        }).map((conflict) => [conflict.modelId, conflict])
-      : [],
-  );
-  const activeCount = employees.filter((e) => e.is_active).length;
-  const inactiveCount = employees.length - activeCount;
-  const visibleEmployees = employees.filter((employee) => {
-    if (statusFilter === "active") return employee.is_active;
-    if (statusFilter === "inactive") return !employee.is_active;
-    return true;
   });
 
   return (
-    <section className="flex flex-col gap-6">
-      <header>
-        <h1 className="text-2xl font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
-          Equipos y Roles
-        </h1>
-        <p className="mt-1 max-w-2xl text-sm" style={{ color: "var(--text-secondary)" }}>
-          Crea cuentas con usuario y contraseña sin cerrar tu sesión. El check-in lo hace cada persona desde el Dashboard.
-        </p>
+    <section className="team-view">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-semibold tracking-tight">Equipos y Roles</h1>
+        <button type="button" className="cf-btn-primary" disabled={loading} onClick={() => open({ kind: "add" })}>
+          <UserPlus size={16} /> Agregar empleado
+        </button>
       </header>
-
-      <form onSubmit={(event) => void submit(event)} className="cf-card" style={{ padding: "1.5rem" }}>
-        <h2 className="flex items-center gap-2 text-base font-semibold" style={{ color: "var(--text-primary)" }}>
-          <UserPlus size={16} strokeWidth={2} style={{ color: "var(--text-secondary)" }} />
-          {editingId == null ? "Agregar empleado" : "Editar rol y horario"}
-        </h2>
-        <div className="mt-5 grid gap-4 sm:grid-cols-2">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>Usuario</span>
-            <input
-              value={draft.username}
-              readOnly={editingId != null}
-              required={editingId == null}
-              autoComplete="off"
-              className="cf-input"
-              onChange={(event) => setDraft((current) => ({ ...current, username: event.target.value }))}
-            />
+      {notice && <p role="status" className="text-sm text-[var(--text-secondary)]">{notice}</p>}
+      {!panel && error && (
+        <div role="alert" className="flex items-center gap-2 text-[var(--status-danger)]">
+          {error}
+          <button type="button" className="cf-btn-secondary" onClick={() => { setError(""); void reload(); }}>Reintentar</button>
+        </div>
+      )}
+      <div className="cf-card">
+        <div className="team-toolbar">
+          <label className="relative min-w-40 flex-1">
+            <Search size={16} aria-hidden="true" className="absolute top-1/2 left-3 -translate-y-1/2 text-[var(--text-secondary)]" />
+            <input type="search" value={query} className="cf-input" placeholder="Buscar empleado o modelo"
+              aria-label="Buscar empleado o modelo" onChange={(e) => setQuery(e.target.value)} />
           </label>
-          {editingId == null || isOwner ? (
-            <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                {editingId == null ? "Contraseña" : "Nueva contraseña (opcional)"}
-              </span>
-              <input
-                value={draft.password}
-                required={editingId == null}
-                type="password"
-                placeholder={editingId == null ? undefined : "Dejar en blanco para no cambiar"}
-                autoComplete="new-password"
-                className="cf-input"
-                onChange={(event) => setDraft((current) => ({ ...current, password: event.target.value }))}
-              />
-            </label>
-          ) : null}
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>Nombre</span>
-            <input
-              value={draft.name}
-              required
-              autoComplete="name"
-              className="cf-input"
-              onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
-            />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>Rol</span>
-            <select
-              value={draft.role}
-              required
-              className="cf-input"
-              onChange={(event) => {
-                const role = event.target.value as AgencyRole | "";
-                setDraft((current) => ({
-                  ...current,
-                  role,
-                  days: current.days.map((day) => {
-                    const shifts = shiftsForRole(role);
-                    if (!shifts) return day;
-                    const match = shifts.some((shift) => shift.start === day.start && shift.end === day.end);
-                    if (day.enabled && match) return day;
-                    return { ...day, enabled: false, start: "", end: "" };
-                  }),
-                }));
-              }}
-            >
-              <option value="">Selecciona un rol</option>
-              {ROLES.map((role) => (
-                <option key={role} value={role}>
-                  {roleLabel(role)}
-                </option>
+          <select className="cf-select" aria-label="Filtrar por rol" value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="">Todos los roles</option>
+            {TEAM_ROLES.map((item) => <option key={item} value={item}>{roleLabel(item)}</option>)}
+          </select>
+          <SegmentedTabs<StatusFilter> value={status} onChange={setStatus} label="Filtrar empleados por estado" options={[
+            { id: "all", label: `Todos (${employees.length})` },
+            { id: "active", label: `Activos (${active})` },
+            { id: "inactive", label: `Desactivados (${employees.length - active})` },
+          ]} />
+        </div>
+        <table className="team-table" aria-busy={loading}>
+          <caption className="sr-only">Empleados registrados</caption>
+          <thead>
+            <tr>
+              {["Empleado", "Rol", "Horario semanal", "Modelos asignadas", "Estado", "Acciones"].map((title) => (
+                <th key={title} scope="col" className="cf-th">{title}</th>
               ))}
-            </select>
-          </label>
-        </div>
-
-        <fieldset className="mt-6">
-          <legend className="mb-3 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-            Horario semanal
-          </legend>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {draft.days.map((day, index) => {
-              const label = WEEKDAYS.find((item) => item.day === day.day)?.label ?? day.day;
-              const shifts = shiftsForRole(draft.role);
-              return (
-                <div
-                  key={day.day}
-                  className={`grid items-center gap-2 rounded-lg px-3 py-2 ${shifts ? "grid-cols-[auto_5.5rem_1fr]" : "grid-cols-[auto_5.5rem_1fr_1fr]"}`}
-                  style={{
-                    border: "1px solid var(--border)",
-                    background: day.enabled ? "var(--bg-elevated)" : "var(--bg-subtle)",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={day.enabled}
-                    aria-label={`${label} trabaja`}
-                    onChange={(event) => updateDay(index, { enabled: event.target.checked })}
-                  />
-                  <span className="text-sm font-medium" style={{ color: day.enabled ? "var(--text-primary)" : "var(--text-disabled)" }}>
-                    {label}
-                  </span>
-                  {shifts ? (
-                    <select
-                      value={shifts.some((shift) => shift.start === day.start && shift.end === day.end) ? `${day.start}|${day.end}` : ""}
-                      disabled={!day.enabled}
-                      aria-label={`Turno ${label}`}
-                      className="cf-input min-w-0"
-                      onChange={(event) => {
-                        const [start, end] = event.target.value.split("|");
-                        if (!start || !end) return;
-                        updateDay(index, { start, end });
-                      }}
-                    >
-                      <option value="" disabled>Elige un turno</option>
-                      {(["Droppers", "Chatters"] as const).filter((group) => shifts.some((shift) => shift.group === group)).map((group) => (
-                        <optgroup key={group} label={group}>
-                          {shifts.filter((shift) => shift.group === group).map((shift) => (
-                            <option key={`${shift.start}-${shift.end}`} value={`${shift.start}|${shift.end}`}>
-                              {shift.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  ) : (
-                    <>
-                      <input
-                        type="time"
-                        value={day.start}
-                        disabled={!day.enabled}
-                        aria-label={`Inicio ${label}`}
-                        className="cf-input min-w-0"
-                        onChange={(event) => updateDay(index, { start: event.target.value })}
-                      />
-                      <input
-                        type="time"
-                        value={day.end}
-                        disabled={!day.enabled}
-                        aria-label={`Fin ${label}`}
-                        className="cf-input min-w-0"
-                        onChange={(event) => updateDay(index, { end: event.target.value })}
-                      />
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </fieldset>
-
-        {assignable ? (
-          <fieldset className="mt-6">
-            <legend className="mb-3 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-              Modelos asignadas
-            </legend>
-            <div className="flex flex-col gap-2">
-              {models.length === 0 ? (
-                <p className="text-sm" style={{ color: "var(--text-tertiary)" }}>
-                  Todavía no hay modelos sincronizadas.
-                </p>
-              ) : (
-                models.map((model) => {
-                  const checked = draft.modelIds.includes(model.id);
-                  const conflict = conflictByModelId.get(model.id);
-                  const blockedUnchecked = Boolean(conflict && !checked);
-                  return (
-                    <label
-                      key={model.id}
-                      className={`flex flex-wrap items-center gap-2 text-sm ${blockedUnchecked ? "cursor-not-allowed opacity-60" : ""}`}
-                      style={{ color: "var(--text-primary)" }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={blockedUnchecked}
-                        onChange={(event) => {
-                          if (event.target.checked && conflict) return;
-                          setDraft((current) => ({
-                            ...current,
-                            modelIds: event.target.checked
-                              ? [...current.modelIds, model.id]
-                              : current.modelIds.filter((item) => item !== model.id),
-                          }));
-                        }}
-                      />
-                      <span>{modelLabel(model)}</span>
-                      {conflict ? (
-                        <span
-                          className="text-xs"
-                          style={{ color: checked ? "var(--danger)" : "var(--text-tertiary)" }}
-                        >
-                          {checked
-                            ? `Conflicto: ya asignada a ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel}) — desmarca o cambia el turno`
-                            : `En uso por ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel})`}
-                        </span>
-                      ) : null}
-                    </label>
-                  );
-                })
-              )}
-            </div>
-          </fieldset>
-        ) : null}
-
-        {formError ? (
-          <p role="alert" className="mt-4 text-sm" style={{ color: "var(--danger)" }}>
-            {formError}
-          </p>
-        ) : null}
-        {formNotice ? (
-          <p role="status" className="mt-4 text-sm" style={{ color: "var(--live)" }}>
-            {formNotice}
-          </p>
-        ) : null}
-        <div className="mt-5 flex flex-wrap gap-2">
-          <button type="submit" disabled={saving} className="cf-btn-primary">
-            {editingId == null ? "Agregar empleado" : "Guardar cambios"}
-          </button>
-          {editingId != null ? (
-            <button type="button" className="cf-btn-secondary" onClick={cancelEdit}>
-              Cancelar
-            </button>
-          ) : null}
-        </div>
-      </form>
-
-      <div className="cf-card overflow-hidden">
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-          style={{ borderBottom: "1px solid var(--border)" }}
-        >
-          <span className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
-            Cuentas registradas
-          </span>
-          <div
-            className="cf-seg"
-            role="group"
-            aria-label="Filtrar empleados por estado"
-          >
-            {(
-              [
-                { id: "all", label: `Todos (${employees.length})` },
-                { id: "active", label: `Activos (${activeCount})` },
-                { id: "inactive", label: `Desactivados (${inactiveCount})` },
-              ] as const
-            ).map((tab) => {
-              const selected = statusFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => setStatusFilter(tab.id)}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[44rem] text-left text-sm">
-            <caption className="sr-only">Empleados registrados</caption>
-            <thead style={{ borderBottom: "1px solid var(--border)" }}>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.length === 0 && (
               <tr>
-                {["Nombre", "Usuario", "Rol", "Horario", "Turno", "Acciones"].map((heading) => (
-                  <th key={heading} className="cf-th px-5 py-3.5" style={{ color: "var(--text-muted)" }}>
-                    {heading}
-                  </th>
-                ))}
+                <td colSpan={6} className="py-10 text-center text-[var(--text-secondary)]">
+                  {loading ? "Cargando equipo…" : error ? "No se pudo cargar el equipo." :
+                    employees.length ? "No hay empleados que coincidan con los filtros." : "No hay empleados registrados."}
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {visibleEmployees.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-sm" style={{ color: "var(--text-tertiary)" }}>
-                    {statusFilter === "inactive"
-                      ? "No hay usuarios desactivados."
-                      : "No hay empleados registrados."}
+            )}
+            {visible.map((employee) => {
+              const self = currentUserId === employee.id;
+              const actions: Array<keyof typeof ACTIONS> = [];
+              if (isOwner || employee.role !== "owner") {
+                actions.push("edit");
+                if (isOwner) actions.push("password");
+                if (!self) actions.push(employee.is_active ? "deactivate" : "reactivate");
+                if (!self && isOwner) actions.push("delete");
+              }
+              return (
+                <tr key={employee.id} className="team-row cf-row">
+                  <th scope="row" className="team-name">
+                    <div className="font-semibold">{employee.name}</div>
+                    <div className="text-xs font-normal text-[var(--text-secondary)]">@{employee.username}</div>
+                  </th>
+                  <td className="team-role">
+                    <span className="cf-badge cf-badge-neutral" data-role={employee.role}>{roleLabel(employee.role)}</span>
+                  </td>
+                  <td className="team-schedule"><Schedule employee={employee} /></td>
+                  <td className="team-assignments">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {employee.modelIds.length ? employee.modelIds.map((id) => {
+                        const model = modelById.get(id);
+                        return model ? <ModelTag key={id} model={model} /> :
+                          <span key={id} className="text-xs text-[var(--text-secondary)]">Modelo no disponible</span>;
+                      }) : <span className="text-[var(--text-secondary)]">{requiresSchedule(employee.role) ? "Sin asignar" : "—"}</span>}
+                    </div>
+                  </td>
+                  <td className="team-status">
+                    {!employee.is_active ? <span className="text-[var(--status-danger)]">Desactivado</span> :
+                      employee.is_clocked_in ? <span className="cf-badge cf-badge-live">En turno</span> :
+                      <span className="text-[var(--text-secondary)]">Fuera</span>}
+                  </td>
+                  <td className="team-actions">
+                    <div className="flex justify-end">
+                      {actions.map((kind) => {
+                        const { label, icon: Icon } = ACTIONS[kind];
+                        const title = `${label} · ${employee.name}`;
+                        return (
+                          <button key={kind} type="button" disabled={loading} title={title} aria-label={title}
+                            className={`team-icon ${kind === "delete" ? "cf-btn-danger" : "cf-btn-ghost"}`}
+                            onClick={() => open({ kind, employee })}>
+                            <Icon size={16} />
+                          </button>
+                        );
+                      })}
+                    </div>
                   </td>
                 </tr>
-              ) : (
-                visibleEmployees.map((employee) => {
-                  const isSelf = currentUserId != null && employee.id === currentUserId;
-                  const protectedOwner = employee.role === "owner" && !isOwner;
-                  const rowBusy =
-                    busy === `deactivate:${employee.id}` ||
-                    busy === `reactivate:${employee.id}` ||
-                    busy === `delete:${employee.id}` ||
-                    busy === `password:${employee.id}`;
-                  const confirmingDeactivate =
-                    pendingAction?.id === employee.id && pendingAction.kind === "deactivate";
-                  const confirmingDelete =
-                    pendingAction?.id === employee.id && pendingAction.kind === "delete";
-                  const changingPassword = passwordTargetId === employee.id;
-                  return (
-                    <Fragment key={employee.id}>
-                      <tr
-                        className="transition-colors hover:bg-[var(--bg-surface-subtle)]"
-                        style={{
-                          borderBottom: changingPassword ? "none" : "1px solid var(--border-muted)",
-                          opacity: employee.is_active ? 1 : 0.72,
-                        }}
-                      >
-                        <th scope="row" className="px-5 py-4 text-left font-semibold" style={{ color: "var(--text-primary)" }}>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span>{employee.name}</span>
-                            {!employee.is_active ? (
-                              <span
-                                className="rounded-md px-2 py-0.5 text-[11px] font-medium"
-                                style={{
-                                  background: "var(--danger-bg)",
-                                  color: "var(--danger)",
-                                  border: "1px solid var(--danger-border)",
-                                }}
-                              >
-                                Desactivado
-                              </span>
-                            ) : null}
-                          </div>
-                        </th>
-                        <td className="px-5 py-4" style={{ color: "var(--text-secondary)" }}>{employee.username}</td>
-                        <td className="px-5 py-4">
-                          <span className="cf-badge cf-badge-brand">{roleLabel(employee.role)}</span>
-                        </td>
-                        <td className="px-5 py-4 text-xs" style={{ color: "var(--text-secondary)" }}>
-                          {summarizeSchedule(employee.days)}
-                        </td>
-                        <td className="px-5 py-4 text-sm">
-                          {!employee.is_active ? (
-                            <span className="text-sm" style={{ color: "var(--text-disabled)" }}>Inactivo</span>
-                          ) : employee.is_clocked_in ? (
-                            <span className="cf-badge cf-badge-live">En turno</span>
-                          ) : (
-                            <span className="text-sm" style={{ color: "var(--text-muted)" }}>Fuera</span>
-                          )}
-                        </td>
-                        <td className="px-5 py-4">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={rowBusy || protectedOwner}
-                              className="cf-btn-secondary"
-                              style={{ padding: "0.375rem 0.75rem" }}
-                              onClick={() => beginEdit(employee)}
-                            >
-                              Editar
-                            </button>
-
-                            {isOwner ? (
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                className="cf-btn-ghost inline-flex items-center gap-1"
-                                style={{ padding: "0.375rem 0.75rem" }}
-                                title={`Cambiar contraseña de ${employee.name}`}
-                                onClick={() => {
-                                  setPendingAction(null);
-                                  setFormError(null);
-                                  setFormNotice(null);
-                                  if (changingPassword) {
-                                    setPasswordTargetId(null);
-                                    setInlinePassword("");
-                                  } else {
-                                    setPasswordTargetId(employee.id);
-                                    setInlinePassword("");
-                                  }
-                                }}
-                              >
-                                <KeyRound size={14} strokeWidth={1.9} />
-                                Contraseña
-                              </button>
-                            ) : null}
-
-                            {employee.is_active ? (
-                              confirmingDeactivate ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={rowBusy}
-                                    className="cf-btn-danger-confirm"
-                                    style={{ padding: "0.375rem 0.75rem" }}
-                                    onClick={() => void deactivate(employee.id)}
-                                  >
-                                    Confirmar baja
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={rowBusy}
-                                    className="cf-btn-secondary"
-                                    style={{ padding: "0.375rem 0.75rem" }}
-                                    onClick={() => setPendingAction(null)}
-                                  >
-                                    Cancelar
-                                  </button>
-                                </>
-                              ) : !isSelf && !protectedOwner ? (
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  className="cf-btn-ghost"
-                                  style={{ padding: "0.375rem 0.75rem" }}
-                                  onClick={() => {
-                                    setPasswordTargetId(null);
-                                    setPendingAction({ id: employee.id, kind: "deactivate" });
-                                  }}
-                                >
-                                  Desactivar
-                                </button>
-                              ) : null
-                            ) : !protectedOwner ? (
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                className="cf-btn-secondary"
-                                style={{ padding: "0.375rem 0.75rem" }}
-                                onClick={() => void reactivate(employee.id)}
-                              >
-                                Reactivar
-                              </button>
-                            ) : null}
-
-                            {isOwner && !isSelf ? (
-                              confirmingDelete ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={rowBusy}
-                                    className="cf-btn-danger-confirm"
-                                    style={{ padding: "0.375rem 0.75rem" }}
-                                    onClick={() => void permanentlyDelete(employee.id)}
-                                  >
-                                    Confirmar eliminar
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={rowBusy}
-                                    className="cf-btn-secondary"
-                                    style={{ padding: "0.375rem 0.75rem" }}
-                                    onClick={() => setPendingAction(null)}
-                                  >
-                                    Cancelar
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  className="cf-btn-danger inline-flex items-center gap-1"
-                                  style={{ padding: "0.375rem 0.75rem" }}
-                                  title={`Eliminar cuenta de ${employee.name}`}
-                                  onClick={() => {
-                                    setPasswordTargetId(null);
-                                    setPendingAction({ id: employee.id, kind: "delete" });
-                                  }}
-                                >
-                                  <Trash2 size={14} strokeWidth={1.9} />
-                                  Eliminar
-                                </button>
-                              )
-                            ) : null}
-                          </div>
-                        </td>
-                      </tr>
-                      {isOwner && changingPassword ? (
-                        <tr style={{ borderBottom: "1px solid var(--border-muted)", background: "var(--bg-subtle)" }}>
-                          <td colSpan={6} className="px-5 py-3">
-                            <div className="flex flex-wrap items-center gap-2.5">
-                              <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                                Nueva contraseña para <strong>{employee.name}</strong> ({employee.username}):
-                              </span>
-                              <input
-                                type="password"
-                                value={inlinePassword}
-                                placeholder="Mínimo 6 caracteres"
-                                autoComplete="new-password"
-                                className="cf-input max-w-xs"
-                                onChange={(event) => setInlinePassword(event.target.value)}
-                                onKeyDown={(event) => {
-                                  if (event.key === "Enter") {
-                                    event.preventDefault();
-                                    void saveInlinePassword(employee);
-                                  }
-                                }}
-                              />
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                className="cf-btn-primary"
-                                style={{ padding: "0.375rem 0.75rem" }}
-                                onClick={() => void saveInlinePassword(employee)}
-                              >
-                                {busy === `password:${employee.id}` ? "Guardando…" : "Guardar contraseña"}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                className="cf-btn-secondary"
-                                style={{ padding: "0.375rem 0.75rem" }}
-                                onClick={() => {
-                                  setPasswordTargetId(null);
-                                  setInlinePassword("");
-                                }}
-                              >
-                                Cancelar
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ) : null}
-                    </Fragment>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
+      {panel && (panel.kind === "add" || panel.kind === "edit" ? (
+        <TeamEditor employee={panel.kind === "edit" ? panel.employee : undefined} employees={employees}
+          models={models} isOwner={isOwner} onCancel={() => open(null)} onSaved={finish} />
+      ) : (
+        <TeamDialog title={ACTIONS[panel.kind].label} busy={busy} onCancel={() => open(null)}>
+          <form onSubmit={confirm} className="overflow-y-auto">
+            <div className="grid gap-3 px-5 py-4">
+              <p className="wrap-anywhere"><strong>{panel.employee.name}</strong> · @{panel.employee.username}</p>
+              {panel.kind === "password" ? (
+                <label className="grid gap-1">Nueva contraseña
+                  <input className="cf-input" type="password" name="password" required minLength={6}
+                    placeholder="Mínimo 6 caracteres" autoComplete="new-password" disabled={busy} />
+                </label>
+              ) : panel.kind === "delete" ? <p>Se eliminará la cuenta de forma permanente.</p> :
+                <p>{panel.kind === "deactivate" ? "Esta persona perderá el acceso a la aplicación." : "Esta persona recuperará el acceso a la aplicación."}</p>}
+              {error && <p role="alert" className="text-[var(--status-danger)]">{error}</p>}
+            </div>
+            <footer className="team-footer">
+              <button type="button" className="cf-btn-secondary" disabled={busy} onClick={() => open(null)}>Cancelar</button>
+              <button type="submit" disabled={busy}
+                className={panel.kind === "delete" || panel.kind === "deactivate" ? "cf-btn-danger-confirm" : "cf-btn-primary"}>
+                {busy ? "Guardando…" : ACTIONS[panel.kind].label}
+              </button>
+            </footer>
+          </form>
+        </TeamDialog>
+      ))}
     </section>
   );
-}
-
-function validateDraft(draft: Draft, editing: boolean): string | null {
-  if (!editing && !/^[a-z0-9_]{3,32}$/.test(draft.username.trim().toLowerCase())) {
-    return "El usuario debe tener 3-32 letras, números o _.";
-  }
-  if (!editing && draft.password.length < 6) return "La contraseña debe tener al menos 6 caracteres.";
-  if (editing && draft.password.trim().length > 0 && draft.password.trim().length < 6) {
-    return "La nueva contraseña debe tener al menos 6 caracteres.";
-  }
-  if (draft.name.trim() === "") return "El nombre es obligatorio.";
-  if (!draft.role) return "Selecciona un rol.";
-  const shifts = shiftsForRole(draft.role);
-  const optionalSchedule = draft.role === "owner" || draft.role === "admin";
-  for (const day of draft.days) {
-    if (!day.enabled) continue;
-    const label = WEEKDAYS.find((item) => item.day === day.day)?.label ?? day.day;
-    if (shifts) {
-      const match = shifts.some((shift) => shift.start === day.start && shift.end === day.end);
-      if (!match && !optionalSchedule) return `Elige un turno para ${label}.`;
-      continue;
-    }
-    if (!day.start || !day.end) {
-      if (optionalSchedule) continue;
-      return `Indica inicio y fin para ${label}.`;
-    }
-    if (day.start >= day.end) return `La hora de inicio de ${label} debe ser anterior a la de fin.`;
-  }
-  return null;
 }

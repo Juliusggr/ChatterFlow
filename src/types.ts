@@ -1,5 +1,3 @@
-import { shiftLabel } from "./shifts";
-
 export type EmployeeRole = "Owner" | "Admin" | "Chatter" | "Dropper";
 
 export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
@@ -67,19 +65,6 @@ export function scheduleFromJson(value: unknown): ScheduleDay[] {
     };
   }
   return days;
-}
-
-export function summarizeSchedule(days: ScheduleDay[]): string {
-  const active = days.filter((day) => day.enabled && day.start && day.end);
-  if (active.length === 0) {
-    return "No data";
-  }
-  return active
-    .map((day) => {
-      const label = WEEKDAYS.find((item) => item.day === day.day)?.label ?? day.day;
-      return `${label} ${shiftLabel(day.start, day.end) ?? `${day.start}–${day.end}`}`;
-    })
-    .join(", ");
 }
 
 export function modelLabel(model: Model): string {

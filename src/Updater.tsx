@@ -630,6 +630,20 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.7.3": {
+    headline: "Novedades en CreatorFloww v0.7.3",
+    subtitle: "Consulta los horarios y las modelos asignadas desde la lista de Equipos y Roles.",
+    items: [
+      {
+        title: "Horarios semanales obligatorios",
+        description: "Para agregar o editar un Chatter o Dropper, selecciona al menos un turno en la cuadrícula semanal.",
+      },
+      {
+        title: "Vista de equipo más compacta",
+        description: "Los días con el mismo turno aparecen agrupados. Busca por empleado o modelo y filtra por rol o estado.",
+      },
+    ],
+  },
   "0.7.1": {
     headline: "Novedades en CreatorFloww v0.7.1",
     subtitle: "Los mensajes que envías ya no avisan, y puedes silenciar todas las notificaciones desde la campana.",

@@ -1,6 +1,6 @@
 import type { EarningsBasis, FanCounts } from "./api";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
-import { scheduledShiftEndForClockIn } from "./shifts";
+import { scheduleError, scheduledShiftEndForClockIn } from "./shifts";
 import type { ScheduleDay, Weekday } from "./types";
 import { WEEKDAYS } from "./types";
 import { supabase, usernameToEmail } from "./supabase";
@@ -226,7 +226,7 @@ function blankDays(): ScheduleDay[] {
   return WEEKDAYS.map(({ day }) => ({ day, enabled: false, start: "", end: "" }));
 }
 
-export async function saveEmployee(input: {
+type EmployeeInput = {
   id?: string;
   username: string;
   password?: string;
@@ -235,8 +235,9 @@ export async function saveEmployee(input: {
   isActive: boolean;
   days: ScheduleDay[];
   modelIds: string[];
-}): Promise<void> {
-  const trimmedPassword = (input.password ?? "").trim();
+};
+
+async function saveProfile(input: Omit<EmployeeInput, "days" | "modelIds">): Promise<string> {
   const body = input.id
     ? {
         action: "update",
@@ -248,7 +249,7 @@ export async function saveEmployee(input: {
     : {
         action: "create",
         username: input.username,
-        password: trimmedPassword,
+        password: (input.password ?? "").trim(),
         fullName: input.fullName,
         role: input.role,
       };
@@ -260,6 +261,14 @@ export async function saveEmployee(input: {
   if (payload?.error) throw new Error(payload.error);
   const userId = input.id ?? payload?.id;
   if (!userId) throw new Error("No se recibió el id del empleado");
+  if (userId === cachedProfileUserId) cachedProfileAt = 0;
+  return userId;
+}
+
+export async function saveEmployee(input: EmployeeInput): Promise<void> {
+  const problem = scheduleError(input.role, input.days);
+  if (problem) throw new Error(problem);
+  const userId = await saveProfile(input);
   const scheduleRows = input.days
     .map((day, index) => ({ day, index }))
     .filter(({ day }) => day.enabled && day.start && day.end)
@@ -286,11 +295,8 @@ export async function saveEmployee(input: {
       replaceModels ? replaceAssignments(userId, input.modelIds) : Promise.resolve(),
     ]);
   }
-  if (input.id && trimmedPassword.length > 0) {
-    await changeEmployeePassword(userId, trimmedPassword);
-  }
-  if (userId === cachedProfileUserId) {
-    cachedProfileAt = 0;
+  if (input.id && input.password?.trim()) {
+    await changeEmployeePassword(userId, input.password);
   }
 }
 
@@ -403,14 +409,13 @@ export async function setEmployeeActive(id: string, isActive: boolean): Promise<
   const current = await listEmployees();
   const employee = current.find((item) => item.id === id);
   if (!employee) return;
-  await saveEmployee({
+  // A status-only change must also work for legacy accounts without a schedule.
+  await saveProfile({
     id,
     username: employee.username,
     fullName: employee.name,
     role: employee.role,
     isActive,
-    days: employee.days,
-    modelIds: employee.modelIds,
   });
 }
 
