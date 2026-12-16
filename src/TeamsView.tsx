@@ -6,7 +6,7 @@ import {
   type AgencyEmployee, type AgencyRole,
 } from "./agency";
 import { SegmentedTabs } from "./components/ui";
-import { findChatterModelConflicts, groupSchedule, requiresSchedule, scheduleError } from "./shifts";
+import { findEmployeeModelConflicts, groupSchedule, requiresSchedule, scheduleError } from "./shifts";
 import { ShiftHours, TEAM_ROLES, TeamDialog, TeamEditor } from "./TeamEditor";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 import "./teams.css";
@@ -130,12 +130,13 @@ export function TeamsView({
       } else {
         const problem = scheduleError(employee.role, employee.days);
         if (problem) throw new Error("Edita el horario semanal antes de reactivar esta cuenta. " + problem);
-        const [conflict] = findChatterModelConflicts({
+        const [conflict] = findEmployeeModelConflicts({
           candidateUserId: employee.id, role: employee.role, isActive: true, days: employee.days,
           modelIds: employee.modelIds, employees, models,
         });
         if (conflict) {
-          throw new Error(`${conflict.modelName} ya está asignada a ${conflict.otherChatterName} (${conflict.dayLabel} · ${conflict.shiftLabel}).`);
+          const shift = conflict.shift ? ` (${conflict.shift})` : "";
+          throw new Error(`${conflict.modelName} ya está asignada a ${conflict.assignee}${shift}.`);
         }
         await setEmployeeActive(employee.id, true);
         finish(`Se reactivó la cuenta de ${employee.name}.`);
@@ -266,7 +267,10 @@ export function TeamsView({
       </div>
       {panel && (panel.kind === "add" || panel.kind === "edit" ? (
         <TeamEditor employee={panel.kind === "edit" ? panel.employee : undefined} employees={employees}
-          models={models} isOwner={isOwner} onCancel={() => open(null)} onSaved={finish} />
+          models={models} isOwner={isOwner} onCancel={() => {
+            open(null);
+            if (panel.kind === "add") void reload();
+          }} onSaved={finish} />
       ) : (
         <TeamDialog title={ACTIONS[panel.kind].label} busy={busy} onCancel={() => open(null)}>
           <form onSubmit={confirm} className="overflow-y-auto">

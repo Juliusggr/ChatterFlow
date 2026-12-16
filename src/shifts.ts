@@ -132,16 +132,14 @@ export function scheduleSlotsOverlap(
   return false;
 }
 
-export type ChatterModelConflict = {
+export type EmployeeModelConflict = {
   modelId: string;
   modelName: string;
-  otherChatterId: string;
-  otherChatterName: string;
-  dayLabel: string;
-  shiftLabel: string;
+  assignee: string;
+  shift: string | null;
 };
 
-export function findChatterModelConflicts(params: {
+export function findEmployeeModelConflicts(params: {
   candidateUserId?: string | null;
   role: string;
   isActive: boolean;
@@ -156,17 +154,23 @@ export function findChatterModelConflicts(params: {
     modelIds: string[];
   }>;
   models: Array<{ id: string; display_name: string; username: string }>;
-}): ChatterModelConflict[] {
-  // Same-role exclusivity: chatter vs chatter, dropper vs dropper.
-  if ((params.role !== "chatter" && params.role !== "dropper") || !params.isActive) return [];
+}): EmployeeModelConflict[] {
+  const { role, isActive, candidateUserId, employees } = params;
+  if (!isActive || (role !== "chatter" && role !== "dropper")) return [];
 
   const candidateSlots = params.days
     .map((day, index) => ({ day, index }))
     .filter(({ day }) => day.enabled && parseHhMmMinutes(day.start) != null && parseHhMmMinutes(day.end) != null && day.start.slice(0, 5) !== day.end.slice(0, 5));
 
-  if (candidateSlots.length === 0) return [];
+  if (role === "chatter" && candidateSlots.length === 0) return [];
 
-  const uniqueModelIds = [...new Set(params.modelIds.filter(Boolean))];
+  // Existing dropper assignments can be kept when editing unrelated details.
+  const currentDropper = role === "dropper"
+    ? employees.find((employee) => employee.id === candidateUserId && employee.role === role && employee.is_active)
+    : undefined;
+  const uniqueModelIds = [...new Set(params.modelIds.filter(
+    (modelId) => modelId && !currentDropper?.modelIds.includes(modelId),
+  ))];
   if (uniqueModelIds.length === 0) return [];
 
   const modelNameById = new Map<string, string>();
@@ -175,38 +179,35 @@ export function findChatterModelConflicts(params: {
     modelNameById.set(model.id, label);
   }
 
-  const otherActiveChatters = params.employees.filter(
-    (emp) => emp.id !== params.candidateUserId && emp.role === params.role && emp.is_active,
+  const otherEmployees = employees.filter(
+    (employee) => employee.id !== candidateUserId && employee.role === role && employee.is_active,
   );
 
-  const conflicts: ChatterModelConflict[] = [];
+  const conflicts: EmployeeModelConflict[] = [];
   for (const modelId of uniqueModelIds) {
-    let found: ChatterModelConflict | null = null;
-    for (const other of otherActiveChatters) {
+    for (const other of otherEmployees) {
       if (!other.modelIds.includes(modelId)) continue;
-      for (const { day: dayA, index: indexA } of candidateSlots) {
-        for (let indexB = 0; indexB < other.days.length; indexB += 1) {
-          const dayB = other.days[indexB];
-          if (!dayB?.enabled) continue;
-          if (scheduleSlotsOverlap(indexA, dayA.start, dayA.end, indexB, dayB.start, dayB.end)) {
-            const s = dayA.start.slice(0, 5);
-            const e = dayA.end.slice(0, 5);
-            found = {
-              modelId,
-              modelName: modelNameById.get(modelId) ?? "Modelo",
-              otherChatterId: other.id,
-              otherChatterName: other.name,
-              dayLabel: WEEKDAYS[indexA]?.label ?? dayA.day,
-              shiftLabel: shiftLabel(s, e) ?? `${s}–${e}`,
-            };
-            break;
-          }
-        }
-        if (found) break;
+      let shift: string | null = null;
+      if (role === "chatter") {
+        const overlap = candidateSlots.find(({ day, index }) =>
+          other.days.some((otherDay, otherIndex) => otherDay.enabled &&
+            scheduleSlotsOverlap(index, day.start, day.end, otherIndex, otherDay.start, otherDay.end)),
+        );
+        if (!overlap) continue;
+
+        const { day, index } = overlap;
+        const start = day.start.slice(0, 5);
+        const end = day.end.slice(0, 5);
+        shift = `${WEEKDAYS[index]?.label ?? day.day} · ${shiftLabel(start, end) ?? `${start}–${end}`}`;
       }
-      if (found) break;
+      conflicts.push({
+        modelId,
+        modelName: modelNameById.get(modelId) ?? "Modelo",
+        assignee: other.name,
+        shift,
+      });
+      break;
     }
-    if (found) conflicts.push(found);
   }
   return conflicts;
 }

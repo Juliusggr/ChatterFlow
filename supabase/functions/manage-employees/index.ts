@@ -74,9 +74,24 @@ Deno.serve(async (req) => {
         },
       });
       if (error || !data.user) {
+        if (error?.code === "email_exists") {
+          return json({ error: "Este usuario ya está registrado. Búscalo en Cuentas registradas y pulsa Editar." }, 409);
+        }
         return json({ error: error?.message ?? "No se pudo crear la cuenta" }, 400);
       }
-      return json({ id: data.user.id }, 200);
+      // Auth can insert the user before applying app_metadata. The profile trigger
+      // may therefore have used the default role and username as display name.
+      const { error: profileError } = await admin
+        .from("profiles")
+        .update({ role, full_name: fullName })
+        .eq("id", data.user.id)
+        .select("id")
+        .single();
+      if (profileError) {
+        // Auth already committed. Return its ID so the form can retry as an edit.
+        return json({ id: data.user.id, error: profileError.message }, 200);
+      }
+      return json({ id: data.user.id, profileSaved: true }, 200);
     }
 
     if (body.action === "update") {
@@ -119,7 +134,9 @@ Deno.serve(async (req) => {
           role,
           is_active: body.isActive !== false,
         })
-        .eq("id", body.userId);
+        .eq("id", body.userId)
+        .select("id")
+        .single();
       if (profileError) {
         return json({ error: profileError.message }, 400);
       }

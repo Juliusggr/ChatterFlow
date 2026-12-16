@@ -1,8 +1,8 @@
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { errorMessage } from "./api";
-import { roleLabel, saveEmployee, type AgencyEmployee, type AgencyRole } from "./agency";
-import { findChatterModelConflicts, groupSchedule, requiresSchedule, scheduleError, shiftsForRole } from "./shifts";
+import { EmployeeSetupError, roleLabel, saveEmployee, type AgencyEmployee, type AgencyRole } from "./agency";
+import { findEmployeeModelConflicts, groupSchedule, requiresSchedule, scheduleError, shiftsForRole } from "./shifts";
 import { blankSchedule, modelLabel, WEEKDAYS, type Model, type ScheduleDay } from "./types";
 
 export const TEAM_ROLES: AgencyRole[] = ["owner", "admin", "chatter", "dropper"];
@@ -128,11 +128,14 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
   const [modelIds, setModelIds] = useState(employee?.modelIds ?? []);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [createdId, setCreatedId] = useState<string>();
+  const employeeId = employee?.id ?? createdId;
+  const editing = employeeId != null;
   const isActive = employee?.is_active ?? true;
   const assignable = requiresSchedule(role);
   const problem = scheduleError(role, days);
-  const conflicts = findChatterModelConflicts({
-    candidateUserId: employee?.id,
+  const conflicts = findEmployeeModelConflicts({
+    candidateUserId: employeeId,
     role,
     isActive,
     days,
@@ -141,7 +144,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
     models,
   });
   const conflict = conflicts.find((item) => modelIds.includes(item.modelId));
-  const unavailable = conflict && `${conflict.modelName} ya está asignada a ${conflict.otherChatterName} el ${conflict.dayLabel.toLowerCase()} en ese turno.`;
+  const unavailable = conflict && `${conflict.modelName} ya está asignada a ${conflict.assignee}${conflict.shift ? ` (${conflict.shift})` : ""}.`;
   const message = problem || unavailable || error;
 
   function changeRole(next: AgencyRole | "") {
@@ -158,11 +161,11 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (saving || !role || problem || conflict) return;
-    if (!employee && !/^[a-z0-9_]{3,32}$/.test(username.trim().toLowerCase())) {
+    if (!editing && !/^[a-z0-9_]{3,32}$/.test(username.trim().toLowerCase())) {
       setError("El usuario debe tener de 3 a 32 letras, números o guiones bajos.");
       return;
     }
-    if ((!employee || password.trim()) && password.trim().length < 6) {
+    if ((!editing || password.trim()) && password.trim().length < 6) {
       setError("La contraseña debe tener al menos 6 caracteres.");
       return;
     }
@@ -174,19 +177,26 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
     setError("");
     try {
       await saveEmployee({
-        id: employee?.id, username, password, fullName: name, role, isActive, days, modelIds,
+        id: employeeId, username, password, fullName: name, role, isActive, days, modelIds,
       });
       onSaved(!employee ? `Se agregó a ${name}.` : password.trim()
         ? `Cambios y nueva contraseña guardados para ${name}.`
         : `Cambios guardados para ${name}.`);
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (caught instanceof EmployeeSetupError) {
+        setCreatedId(caught.employeeId);
+        setUsername(username.trim().toLowerCase());
+        setPassword("");
+        setError(`${caught.message} ${errorMessage(caught.cause)}`);
+      } else {
+        setError(errorMessage(caught));
+      }
       setSaving(false);
     }
   }
 
   return (
-    <TeamDialog title={employee ? "Editar empleado" : "Agregar empleado"} busy={saving} onCancel={onCancel} wide>
+    <TeamDialog title={editing ? "Editar empleado" : "Agregar empleado"} busy={saving} onCancel={onCancel} wide>
       <form onSubmit={submit} onChange={() => setError("")} className="flex min-h-0 flex-col">
         <div className="min-h-0 overflow-y-auto">
           <fieldset disabled={saving} className="flex min-w-0 flex-col gap-5 px-5 py-4">
@@ -204,14 +214,14 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
               </label>
               <label className="grid gap-1">
                 Usuario
-                <input className="cf-input" required readOnly={!!employee} value={username} autoComplete="off" onChange={(e) => setUsername(e.target.value)} />
+                <input className="cf-input" required readOnly={editing} value={username} autoComplete="off" onChange={(e) => setUsername(e.target.value)} />
               </label>
-              {(!employee || isOwner) && (
+              {(!editing || isOwner) && (
                 <label className="grid gap-1">
-                  {employee ? "Nueva contraseña (opcional)" : "Contraseña"}
+                  {editing ? "Nueva contraseña (opcional)" : "Contraseña"}
                   <input
-                    type="password" className="cf-input" required={!employee} value={password} autoComplete="new-password"
-                    placeholder={employee ? "Dejar en blanco para no cambiar" : "Mínimo 6 caracteres"}
+                    type="password" className="cf-input" required={!editing} value={password} autoComplete="new-password"
+                    placeholder={editing ? "Dejar en blanco para no cambiar" : "Mínimo 6 caracteres"}
                     onChange={(e) => setPassword(e.target.value)}
                   />
                 </label>
@@ -235,7 +245,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
                           {modelLabel(model)}
                           {clash && (
                             <span className="block text-xs">
-                              En uso por {clash.otherChatterName} · {clash.dayLabel} · {clash.shiftLabel}
+                              En uso por {clash.assignee}{clash.shift ? ` · ${clash.shift}` : ""}
                             </span>
                           )}
                         </span>
@@ -251,7 +261,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
           <span role="alert" className="min-w-36 flex-1 text-xs text-[var(--status-danger)]">{message}</span>
           <button type="button" disabled={saving} className="cf-btn-secondary" onClick={onCancel}>Cancelar</button>
           <button type="submit" disabled={saving || !!problem || !!conflict} className="cf-btn-primary">
-            {saving ? "Guardando…" : employee ? "Guardar cambios" : "Agregar empleado"}
+            {saving ? "Guardando…" : editing ? "Guardar cambios" : "Agregar empleado"}
           </button>
         </footer>
       </form>

@@ -237,38 +237,75 @@ type EmployeeInput = {
   modelIds: string[];
 };
 
-async function saveProfile(input: Omit<EmployeeInput, "days" | "modelIds">): Promise<string> {
-  const body = input.id
-    ? {
-        action: "update",
-        userId: input.id,
-        fullName: input.fullName,
-        role: input.role,
-        isActive: input.isActive,
-      }
-    : {
-        action: "create",
-        username: input.username,
-        password: (input.password ?? "").trim(),
-        fullName: input.fullName,
-        role: input.role,
-      };
-  const { data, error } = await supabase.functions.invoke("manage-employees", { body });
-  if (error) {
-    throw new Error(await functionError(error, data));
+export class EmployeeSetupError extends Error {
+  readonly employeeId: string;
+
+  constructor(employeeId: string, cause: unknown) {
+    super("La cuenta ya se creó. Revisa los datos y pulsa Guardar cambios para completar el registro.", { cause });
+    this.employeeId = employeeId;
   }
-  const payload = data as { id?: string; error?: string } | null;
-  if (payload?.error) throw new Error(payload.error);
-  const userId = input.id ?? payload?.id;
-  if (!userId) throw new Error("No se recibió el id del empleado");
+}
+
+async function updateEmployeeProfile(
+  userId: string,
+  input: Pick<EmployeeInput, "fullName" | "role" | "isActive">,
+): Promise<void> {
+  const { data, error } = await supabase.functions.invoke("manage-employees", {
+    body: {
+      action: "update",
+      userId,
+      fullName: input.fullName,
+      role: input.role,
+      isActive: input.isActive,
+    },
+  });
+  if (error) throw new Error(await functionError(error, data));
+  if (data?.error) throw new Error(data.error);
   if (userId === cachedProfileUserId) cachedProfileAt = 0;
-  return userId;
 }
 
 export async function saveEmployee(input: EmployeeInput): Promise<void> {
   const problem = scheduleError(input.role, input.days);
   if (problem) throw new Error(problem);
-  const userId = await saveProfile(input);
+  const trimmedPassword = (input.password ?? "").trim();
+  let userId = input.id;
+  if (userId) {
+    await updateEmployeeProfile(userId, input);
+    await saveScheduleAndAssignments(userId, input);
+    if (trimmedPassword) await changeEmployeePassword(userId, trimmedPassword);
+  } else {
+    const { data, error } = await supabase.functions.invoke("manage-employees", {
+      body: {
+        action: "create",
+        username: input.username,
+        password: trimmedPassword,
+        fullName: input.fullName,
+        role: input.role,
+      },
+    });
+    if (error) {
+      const message = await functionError(error, data);
+      if (/email.*already.*registered/i.test(message)) {
+        throw new Error("Este usuario ya está registrado. Búscalo en Cuentas registradas y pulsa Editar.");
+      }
+      throw new Error(message);
+    }
+    const created = data as { id?: string; profileSaved?: boolean; error?: string } | null;
+    if (!created?.id) throw new Error(created?.error ?? "No se recibió el id del empleado");
+    userId = created.id;
+    try {
+      if (created.error) throw new Error(created.error);
+      // Older manage-employees versions only create the Auth account.
+      if (!created.profileSaved) await updateEmployeeProfile(userId, input);
+      await saveScheduleAndAssignments(userId, input);
+    } catch (cause) {
+      throw new EmployeeSetupError(userId, cause);
+    }
+  }
+  if (userId === cachedProfileUserId) cachedProfileAt = 0;
+}
+
+async function saveScheduleAndAssignments(userId: string, input: EmployeeInput): Promise<void> {
   const scheduleRows = input.days
     .map((day, index) => ({ day, index }))
     .filter(({ day }) => day.enabled && day.start && day.end)
@@ -294,9 +331,6 @@ export async function saveEmployee(input: EmployeeInput): Promise<void> {
       replaceSchedule(userId, input.days),
       replaceModels ? replaceAssignments(userId, input.modelIds) : Promise.resolve(),
     ]);
-  }
-  if (input.id && input.password?.trim()) {
-    await changeEmployeePassword(userId, input.password);
   }
 }
 
@@ -410,9 +444,7 @@ export async function setEmployeeActive(id: string, isActive: boolean): Promise<
   const employee = current.find((item) => item.id === id);
   if (!employee) return;
   // A status-only change must also work for legacy accounts without a schedule.
-  await saveProfile({
-    id,
-    username: employee.username,
+  await updateEmployeeProfile(id, {
     fullName: employee.name,
     role: employee.role,
     isActive,
