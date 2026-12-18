@@ -7,12 +7,15 @@ import { EmployeeReports } from "./reports/EmployeeReports";
 import { REPORT_RANGES, type ReportRangeId } from "./reports/data";
 import { useReportTimeZone } from "./reports/useReportTimeZone";
 
-type ReportPage = "chatters" | "droppers" | "creators";
+import { ResponseReports } from "./reports/ResponseReports";
+
+type ReportPage = "chatters" | "droppers" | "creators" | "activity";
 
 const PAGES: { id: ReportPage; label: string; title: string }[] = [
   { id: "chatters", label: "Chatters", title: "Employee reports" },
   { id: "droppers", label: "Droppers", title: "Dropper reports" },
   { id: "creators", label: "Creators", title: "Creator reports" },
+  { id: "activity", label: "Actividad", title: "Actividad y respuestas" },
 ];
 
 const BASIS_OPTIONS: { id: EarningsBasis; label: string }[] = [
@@ -20,7 +23,7 @@ const BASIS_OPTIONS: { id: EarningsBasis; label: string }[] = [
   { id: "net", label: "Neto" },
 ];
 
-export function AnalyticsView({ canDeleteShifts = false }: { canDeleteShifts?: boolean }) {
+export function AnalyticsView({ canDeleteShifts = false, canManage = false }: { canDeleteShifts?: boolean; canManage?: boolean }) {
   const [page, setPage] = useState<ReportPage>("chatters");
   const [range, setRange] = useState<ReportRangeId>("today");
   // The time zone is chosen once in the global Topbar and shared via localStorage.
@@ -36,7 +39,7 @@ export function AnalyticsView({ canDeleteShifts = false }: { canDeleteShifts?: b
             {title}
           </h1>
           <div className="flex flex-wrap items-center gap-3">
-            <SegmentedTabs label="Report" value={page} options={PAGES} onChange={setPage} />
+            <SegmentedTabs label="Report" value={page} options={PAGES.filter(p => canManage || p.id !== "activity")} onChange={setPage} />
             <Select
               aria-label="Rango de jornada (5:00 a. m. – 5:00 a. m.)"
               title="Filtra por jornada operativa de turnos (5:00 a. m. hasta las 5:00 a. m. del día siguiente)"
@@ -47,11 +50,17 @@ export function AnalyticsView({ canDeleteShifts = false }: { canDeleteShifts?: b
                 <option key={item.id} value={item.id}>{item.label}</option>
               ))}
             </Select>
-            {page === "droppers" ? null : (
+            {page === "droppers" || page === "activity" ? null : (
               <SegmentedTabs label="Earnings basis" value={basis} options={BASIS_OPTIONS} onChange={setBasis} />
             )}
           </div>
         </header>
+        {page === "activity" && canManage && <ResponseReports range={range} timeZone={timeZone} />}
+        {page === "chatters" && canManage && (
+          <div className="mb-6">
+            <ResponseReports compact range={range} timeZone={timeZone} />
+          </div>
+        )}
         {page === "chatters" ? (
           <EmployeeReports range={range} basis={basis} timeZone={timeZone} canDeleteShifts={canDeleteShifts} />
         ) : null}

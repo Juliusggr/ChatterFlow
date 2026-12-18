@@ -9,6 +9,7 @@
   },
   "permissions": [
     "allow-ingest-of-notification-batch",
+    "allow-activity-io",
     "allow-reset-model-notif-state",
     "allow-fan-selected",
     "allow-download-vault-media",

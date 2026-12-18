@@ -117,6 +117,31 @@ pub async fn set_notifications_open(
 }
 
 #[tauri::command]
+pub async fn activity_io(
+    webview: tauri::Webview,
+    store: State<'_, SupabaseStore>,
+    model_id: String,
+    actor: Option<String>,
+    events: Vec<serde_json::Value>,
+    keys: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if !sessions::capture_window_matches(webview.label(), &model_id)
+        || events.len() > 100 || keys.len() > 100 {
+        return Err("Solicitud de actividad inválida".into());
+    }
+    let user = store.active_user_id().ok_or("Sin sesión")?;
+    if actor.is_none() && events.is_empty() && keys.is_empty() {
+        return Ok(serde_json::Value::String(user));
+    }
+    if actor.as_deref() != Some(user.as_str()) {
+        return Err("La sesión cambió".into());
+    }
+    store.activity_io(&sessions::resolve_model_alias(&model_id), &user,
+        serde_json::Value::Array(events), serde_json::Value::Array(keys))
+        .await.map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub fn ingest_of_notification_batch(
     app: AppHandle,
     notif_engine: State<'_, NotifEngine>,

@@ -39,6 +39,7 @@ import {
 } from "./agency";
 import { AuthGate } from "./AuthGate";
 import { AnalyticsView } from "./AnalyticsView";
+import { ResponseReports } from "./reports/ResponseReports";
 import { DashboardView } from "./DashboardView";
 import { FanInsightsPanel } from "./FanInsights";
 import { MessagesTabBar } from "./MessagesTabBar";
@@ -613,7 +614,7 @@ function AppShell({
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
           <UpdateBanner />
           {loaded && section === "analytics" ? (
-            <AnalyticsView canDeleteShifts={profile.role === "owner"} />
+            <AnalyticsView canManage={canManage} canDeleteShifts={profile.role === "owner"} />
           ) : (
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-8">
             {error ? (
@@ -648,6 +649,7 @@ function AppShell({
             ) : null}
 
             {loaded && section === "dashboard" ? <DashboardView canDeleteShifts={profile.role === "owner"} onOpenAnalytics={() => setSection("analytics")} /> : null}
+            {loaded && section === "dashboard" && canManage && <ResponseReports live />}
             {loaded && section === "teams" && canManage ? (
               <TeamsView models={models} currentUserId={profile.id} currentUserRole={profile.role} />
             ) : null}

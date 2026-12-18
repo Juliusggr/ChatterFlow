@@ -630,6 +630,15 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.8.0": {
+    headline: "Novedades en CreatorFloww v0.8.0",
+    subtitle: "Autoría, tiempos de respuesta y asignaciones por turno.",
+    items: [
+      { title: "Autoría de mensajes y publicaciones", description: "Los envíos nuevos con autor confirmado muestran el usuario del equipo." },
+      { title: "Tiempo promedio de respuesta (ART)", description: "Los administradores pueden consultar el ART por chatter y revisar las conversaciones pendientes en el panel." },
+      { title: "Asignaciones por horario", description: "Dos empleados del mismo rol pueden compartir una modelo cuando sus turnos no se solapan." },
+    ],
+  },
   "0.7.3": {
     headline: "Novedades en CreatorFloww v0.7.3",
     subtitle: "Consulta los horarios y las modelos asignadas desde la lista de Equipos y Roles.",

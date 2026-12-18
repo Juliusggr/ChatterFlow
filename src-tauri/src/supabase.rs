@@ -443,6 +443,16 @@ impl SupabaseStore {
             .is_some()
     }
 
+    pub async fn activity_io(&self, model: &str, actor: &str, events: Value, keys: Value) -> Result<Value, DbError> {
+        let request = self.request(Method::POST, "rpc/cf_activity_io")?;
+        if self.active_user_id().as_deref() != Some(actor) {
+            return Err(DbError::Auth);
+        }
+        self.send_json(request.json(&json!({
+            "p_model": model, "p_events": events, "p_keys": keys
+        }))).await
+    }
+
     pub fn active_dropper_id(&self) -> Option<String> {
         let slot = self
             .session

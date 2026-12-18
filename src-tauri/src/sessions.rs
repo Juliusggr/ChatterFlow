@@ -1490,7 +1490,7 @@ async fn try_adopt_duplicate_profile(
     Some(adopted)
 }
 
-fn capture_window_matches(label: &str, model_id: &str) -> bool {
+pub(crate) fn capture_window_matches(label: &str, model_id: &str) -> bool {
     label == window_label(model_id) || label == format!("messages-{model_id}-of")
 }
 
@@ -2988,11 +2988,13 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     let creator_id_json = serde_json::to_string(creator_of_id.unwrap_or("").trim())
         .unwrap_or_else(|_| "\"\"".to_owned());
     let dark = app_is_dark();
+    let activity = include_str!("activity.js");
     let base = format!(
         r##"
 (() => {{
   const modelId = {model_id_json};
   const knownCreatorId = {creator_id_json};
+  const activity = ({activity})(modelId, notifMapChatMessage);
   const stayInChats = {stay_in_chats};
   let ofDark = {dark};
   window.__CF_FORCE_LINK = (force) => {{
@@ -3716,6 +3718,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       const init = arguments[1];
       const url = typeof input === "string" ? input : (input && input.url) || "";
       const method = (init && init.method) || (input && input.method) || "GET";
+      const isScript = activity.scriptRequest(method, url);
       let pending;
       if (init && typeof init.body === "string") {{
         const patchedBody = patchPendingChatMessageBody(method, url, init.body);
@@ -3733,7 +3736,10 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       }}
       return pending.then((response) => {{
         const target = publish ? publishUrl(url) : url;
-        response.clone().text().then((body) => deliver(target, response.status, body)).catch(() => {{}});
+        response.clone().text().then((body) => {{
+          activity.response(method, url, response.status, body, isScript);
+          deliver(target, response.status, body);
+        }}).catch(() => {{}});
         return response;
       }});
     }};
@@ -3760,6 +3766,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     return originalOpen.apply(this, arguments);
   }};
   XMLHttpRequest.prototype.send = function () {{
+    const isScript = activity.scriptRequest(this.__cfMethod, this.__cfUrl);
     this.addEventListener("load", function () {{
       const url = this.__cfUrl || "";
       const publish = isPublish(this.__cfMethod, url);
@@ -3777,6 +3784,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         body = "";
       }}
       const target = publish ? publishUrl(url) : url;
+      activity.response(this.__cfMethod, url, this.status, body, isScript);
       deliver(target, this.status, body);
     }});
     if (typeof arguments[0] === "string") {{
@@ -3977,6 +3985,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         }}
         return;
       }}
+      activity.observe(items);
       internals
         .invoke("ingest_of_notification_batch", {{
           modelId: modelId,
@@ -4124,6 +4133,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       event_type: eventType,
       text: text,
       created_at_unix: notifToUnix(msg.createdAt || msg.created_at),
+      activity_time: msg.createdAt || msg.created_at || null,
+      automated: !!(msg.isFromQueue || msg.is_from_queue || msg.isMassMessage || msg.isAutomated),
       is_from_creator: outgoing,
       from_user_id: outgoing ? (senderId || creatorId) : (notifSameId(senderId, creatorId) ? "" : senderId),
       to_user_id: eventType === "message" ? toId : "",
@@ -5078,6 +5089,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         const response = upper === "POST" ? await client.post(url, payload || {{}}) : await client.get(url);
         const data = response && response.data;
         const text = typeof data === "string" ? data : JSON.stringify(data || {{}});
+        if (upper === "POST") activity.response(upper, url, response.status || 200, text, true);
         reply((response && response.status) || 200, text, "");
       }} catch (err) {{
         const status = err && err.response ? err.response.status : 0;

@@ -1,8 +1,7 @@
--- Active droppers are exclusive per model. Chatters are exclusive per overlapping shift.
+-- Active employees of the same role are exclusive only during overlapping weekly shifts.
+-- Chatters and droppers may share models across roles because their duties differ.
 create or replace function private.assert_no_employee_model_conflict(
-  p_user_id uuid,
-  p_model_id uuid,
-  p_check_dropper boolean
+  p_user_id uuid
 )
 returns void
 language plpgsql
@@ -29,7 +28,7 @@ begin
     and role in ('chatter', 'dropper')
     and is_active;
 
-  if v_role is null or (v_role = 'dropper' and not p_check_dropper) then
+  if v_role is null then
     return;
   end if;
 
@@ -61,27 +60,18 @@ begin
    and other.role = v_role
    and other.is_active
   join public.models as m on m.id = ma1.model_id
-  left join public.schedules as s1 on s1.user_id = ma1.user_id and v_role = 'chatter'
-  left join public.schedules as s2 on s2.user_id = ma2.user_id and v_role = 'chatter'
+  join public.schedules as s1 on s1.user_id = ma1.user_id
+  join public.schedules as s2 on s2.user_id = ma2.user_id
   where ma1.user_id = p_user_id
-    and (v_role = 'chatter' or p_model_id is null or ma1.model_id = p_model_id)
-    and (
-      v_role = 'dropper'
-      or private.schedule_slots_overlap(
-        s1.day_of_week, s1.start_time, s1.end_time,
-        s2.day_of_week, s2.start_time, s2.end_time
-      )
+    and private.schedule_slots_overlap(
+      s1.day_of_week, s1.start_time, s1.end_time,
+      s2.day_of_week, s2.start_time, s2.end_time
     )
   order by s1.day_of_week, s1.start_time, other.username, m.id
   limit 1;
 
   if not found then
     return;
-  end if;
-
-  if v_role = 'dropper' then
-    raise exception 'La modelo % ya está asignada al dropper %.', v_model_name, v_other_name
-      using errcode = '23505';
   end if;
 
   v_day_name := (array['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'])[v_day + 1];
@@ -91,7 +81,7 @@ begin
 end;
 $$;
 
-revoke all on function private.assert_no_employee_model_conflict(uuid, uuid, boolean) from public, anon, authenticated;
+revoke all on function private.assert_no_employee_model_conflict(uuid) from public, anon, authenticated;
 
 create or replace function private.trg_check_chatter_model_shift_conflict()
 returns trigger
@@ -104,12 +94,9 @@ begin
     if tg_op = 'UPDATE' and old.user_id = new.user_id and old.model_id = new.model_id then
       return null;
     end if;
-
-    perform private.assert_no_employee_model_conflict(new.user_id, new.model_id, true);
-  else
-    perform private.assert_no_employee_model_conflict(new.user_id, null, false);
   end if;
 
+  perform private.assert_no_employee_model_conflict(new.user_id);
   return null;
 end;
 $$;
@@ -121,7 +108,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  perform private.assert_no_employee_model_conflict(new.id, null, true);
+  perform private.assert_no_employee_model_conflict(new.id);
   return null;
 end;
 $$;
@@ -183,7 +170,7 @@ begin
     and x.start_time <> x.end_time;
 
   if p_replace_assignments then
-    -- Keep retained rows so edits can proceed with existing shared dropper assignments.
+    -- Preserve retained assignments; schedule changes still revalidate all of them.
     delete from public.model_assignments
     where user_id = p_user_id
       and not (model_id = any(v_model_ids));

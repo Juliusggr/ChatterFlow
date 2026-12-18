@@ -158,19 +158,14 @@ export function findEmployeeModelConflicts(params: {
   const { role, isActive, candidateUserId, employees } = params;
   if (!isActive || (role !== "chatter" && role !== "dropper")) return [];
 
-  const candidateSlots = params.days
-    .map((day, index) => ({ day, index }))
-    .filter(({ day }) => day.enabled && parseHhMmMinutes(day.start) != null && parseHhMmMinutes(day.end) != null && day.start.slice(0, 5) !== day.end.slice(0, 5));
+  const activeSlots = (days: ScheduleDay[]) => days
+    .map((day) => ({ day, index: WEEKDAYS.findIndex((weekday) => weekday.day === day.day) }))
+    .filter(({ day, index }) => index >= 0 && day.enabled && slotWeeklyIntervals(index, day.start, day.end).length > 0);
 
-  if (role === "chatter" && candidateSlots.length === 0) return [];
+  const candidateSlots = activeSlots(params.days);
+  if (candidateSlots.length === 0) return [];
 
-  // Existing dropper assignments can be kept when editing unrelated details.
-  const currentDropper = role === "dropper"
-    ? employees.find((employee) => employee.id === candidateUserId && employee.role === role && employee.is_active)
-    : undefined;
-  const uniqueModelIds = [...new Set(params.modelIds.filter(
-    (modelId) => modelId && !currentDropper?.modelIds.includes(modelId),
-  ))];
+  const uniqueModelIds = [...new Set(params.modelIds.filter(Boolean))];
   if (uniqueModelIds.length === 0) return [];
 
   const modelNameById = new Map<string, string>();
@@ -187,19 +182,17 @@ export function findEmployeeModelConflicts(params: {
   for (const modelId of uniqueModelIds) {
     for (const other of otherEmployees) {
       if (!other.modelIds.includes(modelId)) continue;
-      let shift: string | null = null;
-      if (role === "chatter") {
-        const overlap = candidateSlots.find(({ day, index }) =>
-          other.days.some((otherDay, otherIndex) => otherDay.enabled &&
-            scheduleSlotsOverlap(index, day.start, day.end, otherIndex, otherDay.start, otherDay.end)),
-        );
-        if (!overlap) continue;
+      // Both roles use the same weekly overlap rule, including retained assignments.
+      const overlap = activeSlots(other.days).find(({ day, index }) =>
+        candidateSlots.some(({ day: candidateDay, index: candidateIndex }) =>
+          scheduleSlotsOverlap(index, day.start, day.end, candidateIndex, candidateDay.start, candidateDay.end)),
+      );
+      if (!overlap) continue;
 
-        const { day, index } = overlap;
-        const start = day.start.slice(0, 5);
-        const end = day.end.slice(0, 5);
-        shift = `${WEEKDAYS[index]?.label ?? day.day} · ${shiftLabel(start, end) ?? `${start}–${end}`}`;
-      }
+      const { day, index } = overlap;
+      const start = day.start.slice(0, 5);
+      const end = day.end.slice(0, 5);
+      const shift = `${WEEKDAYS[index].label} · ${start}–${end}${end < start ? " (+1)" : ""}`;
       conflicts.push({
         modelId,
         modelName: modelNameById.get(modelId) ?? "Modelo",

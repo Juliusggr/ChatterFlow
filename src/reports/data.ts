@@ -2601,7 +2601,7 @@ function mergeAttributedModelSales(input: {
   return dedupeChatterSales(merged);
 }
 
-function queryWindow(range: ReportRangeId, timeZone: string, now = new Date()): { from: string | null; to: string } {
+export function queryWindow(range: ReportRangeId, timeZone: string, now = new Date()): { from: string | null; to: string } {
   const opToday = operationalDayParts(now, timeZone);
   const nextShiftDay = addShiftDays(opToday, 1, timeZone).toISOString();
   const todayShiftStart = shiftDayStart(opToday, timeZone).toISOString();

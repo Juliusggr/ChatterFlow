@@ -231,6 +231,9 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
             {assignable && (
               <fieldset>
                 <legend className="mb-2 font-semibold">Modelos asignadas ({modelIds.length})</legend>
+                <p className="mb-2 text-xs text-[var(--text-secondary)]">
+                  Una modelo puede compartirse con otro empleado del mismo rol si sus horarios no se solapan.
+                </p>
                 <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2">
                   {!models.length && <p className="text-[var(--text-secondary)]">Todavía no hay modelos sincronizadas.</p>}
                   {models.map((model) => {
@@ -245,7 +248,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
                           {modelLabel(model)}
                           {clash && (
                             <span className="block text-xs">
-                              En uso por {clash.assignee}{clash.shift ? ` · ${clash.shift}` : ""}
+                              Turno ocupado por {clash.assignee}{clash.shift ? ` · ${clash.shift}` : ""}
                             </span>
                           )}
                         </span>

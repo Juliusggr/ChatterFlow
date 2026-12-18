@@ -1150,6 +1150,7 @@
     setTimeout(() => {
       const sendBtn = helpers.findSendButton();
       if (sendBtn && !sendBtn.disabled) {
+        window.__CF_TEXT_SCRIPT = { fanId, expiresAt: Date.now() + 1500 };
         helpers.safeClick(sendBtn);
       }
       if (fanId) {
