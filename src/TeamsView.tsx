@@ -1,16 +1,34 @@
-import { CalendarClock, KeyRound, Pencil, Search, Trash2, UserCheck, UserPlus, UserRoundMinus } from "lucide-react";
+import { CalendarClock, KeyRound, Pencil, Plus, Search, Trash2, UserCheck, UserPlus, UserRoundMinus } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { errorMessage } from "./api";
 import {
-  changeEmployeePassword, deactivateEmployee, deleteEmployee, listEmployees, roleLabel, setEmployeeActive,
-  type AgencyEmployee, type AgencyRole,
+  changeEmployeePassword,
+  deactivateEmployee,
+  deleteEmployee,
+  listEmployees,
+  listShiftTemplates,
+  roleLabel,
+  setEmployeeActive,
+  subscribeShiftTemplates,
+  type AgencyEmployee,
+  type AgencyRole,
 } from "./agency";
 import { SegmentedTabs } from "./components/ui";
-import { findEmployeeModelConflicts, groupSchedule, requiresSchedule, scheduleError } from "./shifts";
+import {
+  defaultShiftTemplates,
+  findEmployeeModelConflicts,
+  groupSchedule,
+  normalizeShiftTime,
+  requiresSchedule,
+  scheduleError,
+  type ShiftTemplate,
+} from "./shifts";
+import { ShiftTemplatesPanel, type ShiftPanel } from "./ShiftTemplatesPanel";
 import { ShiftHours, TEAM_ROLES, TeamDialog, TeamEditor } from "./TeamEditor";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 import "./teams.css";
 
+type TeamTab = "employees" | "shifts";
 type StatusFilter = "all" | "active" | "inactive";
 type Action = "password" | "deactivate" | "reactivate" | "delete";
 type Panel = { kind: "add" } | { kind: "edit" | Action; employee: AgencyEmployee };
@@ -23,7 +41,7 @@ const ACTIONS = {
   edit: { label: "Editar", icon: Pencil },
 };
 
-function Schedule({ employee }: { employee: AgencyEmployee }) {
+function Schedule({ employee, shiftTemplates }: { employee: AgencyEmployee; shiftTemplates: ShiftTemplate[] }) {
   const groups = groupSchedule(employee.days);
   if (!groups.length) {
     return (
@@ -34,12 +52,22 @@ function Schedule({ employee }: { employee: AgencyEmployee }) {
   }
   return (
     <div className="team-hours">
-      {groups.map(({ start, end, label }) => (
-        <div className="contents" key={`${start}-${end}`}>
-          <span className="text-[var(--text-secondary)]">{label}</span>
-          <ShiftHours start={start} end={end} />
-        </div>
-      ))}
+      {groups.map(({ start, end, label }) => {
+        const s = normalizeShiftTime(start) || start;
+        const e = normalizeShiftTime(end) || end;
+        const matched = shiftTemplates.find(
+          (item) => (item.role === employee.role || !requiresSchedule(employee.role)) && item.start === s && item.end === e,
+        );
+        return (
+          <div className="contents" key={`${start}-${end}`}>
+            <span className="text-[var(--text-secondary)]">{label}</span>
+            <span className="inline-flex flex-wrap items-center gap-x-1.5">
+              {matched && <span className="text-xs font-medium text-[var(--text-secondary)]">{matched.name}</span>}
+              <ShiftHours start={start} end={end} />
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -71,30 +99,44 @@ export function TeamsView({
   currentUserId?: string;
   currentUserRole?: AgencyRole;
 }) {
+  const [tab, setTab] = useState<TeamTab>("employees");
   const [employees, setEmployees] = useState<AgencyEmployee[]>([]);
+  const [shiftTemplates, setShiftTemplates] = useState<ShiftTemplate[]>(() => defaultShiftTemplates());
+  const [shiftsPersisted, setShiftsPersisted] = useState(true);
+  const [shiftsGraceSupported, setShiftsGraceSupported] = useState(true);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<StatusFilter>("all");
   const [role, setRole] = useState("");
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [shiftPanel, setShiftPanel] = useState<ShiftPanel | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const isOwner = currentUserRole === "owner";
   const modelById = new Map(models.map((model) => [model.id, model]));
 
-  async function reload() {
+  async function reload(silent = false) {
+    if (!silent) setLoading(true);
     try {
-      const all = await listEmployees();
+      const [all, shiftsResult] = await Promise.all([listEmployees(), listShiftTemplates()]);
       setEmployees(all.sort((a, b) => Number(b.is_active) - Number(a.is_active) || a.name.localeCompare(b.name, "es")));
+      setShiftTemplates(shiftsResult.templates);
+      setShiftsPersisted(shiftsResult.persisted);
+      setShiftsGraceSupported(shiftsResult.graceSupported);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
-  useEffect(() => { void reload(); }, []);
+  useEffect(() => {
+    void reload();
+    return subscribeShiftTemplates(() => {
+      void reload(true);
+    });
+  }, []);
 
   function open(next: Panel | null) {
     setError("");
@@ -102,10 +144,16 @@ export function TeamsView({
     setPanel(next);
   }
 
+  function openShift(next: ShiftPanel | null) {
+    setError("");
+    setNotice("");
+    setShiftPanel(next);
+  }
+
   function finish(message: string) {
     open(null);
+    setShiftPanel(null);
     setNotice(message);
-    setLoading(true);
     void reload();
   }
 
@@ -128,7 +176,7 @@ export function TeamsView({
         await deactivateEmployee(employee.id);
         finish(`Se desactivó la cuenta de ${employee.name}.`);
       } else {
-        const problem = scheduleError(employee.role, employee.days);
+        const problem = scheduleError(employee.role, employee.days, shiftTemplates);
         if (problem) throw new Error("Edita el horario semanal antes de reactivar esta cuenta. " + problem);
         const [conflict] = findEmployeeModelConflicts({
           candidateUserId: employee.id, role: employee.role, isActive: true, days: employee.days,
@@ -164,18 +212,54 @@ export function TeamsView({
   return (
     <section className="team-view">
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">Equipos y Roles</h1>
-        <button type="button" className="cf-btn-primary" disabled={loading} onClick={() => open({ kind: "add" })}>
-          <UserPlus size={16} /> Agregar empleado
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold tracking-tight">Equipos y Roles</h1>
+          <SegmentedTabs<TeamTab>
+            value={tab}
+            onChange={(next) => { setError(""); setNotice(""); setPanel(null); setShiftPanel(null); setTab(next); }}
+            label="Secciones de Equipos y Roles"
+            options={[
+              { id: "employees", label: `Empleados (${employees.length})` },
+              { id: "shifts", label: `Turnos (${shiftTemplates.length})` },
+            ]}
+          />
+        </div>
+        {tab === "employees" ? (
+          <button type="button" className="cf-btn-primary" disabled={loading} onClick={() => open({ kind: "add" })}>
+            <UserPlus size={16} /> Agregar empleado
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="cf-btn-primary"
+            disabled={loading || !shiftsPersisted}
+            title={!shiftsPersisted ? "Aplica la migración shift_templates en Supabase para gestionar turnos" : undefined}
+            onClick={() => openShift({ kind: "add" })}
+          >
+            <Plus size={16} /> Nuevo turno
+          </button>
+        )}
       </header>
       {notice && <p role="status" className="text-sm text-[var(--text-secondary)]">{notice}</p>}
-      {!panel && error && (
+      {!panel && !shiftPanel && error && (
         <div role="alert" className="flex items-center gap-2 text-[var(--status-danger)]">
           {error}
           <button type="button" className="cf-btn-secondary" onClick={() => { setError(""); void reload(); }}>Reintentar</button>
         </div>
       )}
+      {tab === "shifts" ? (
+        <ShiftTemplatesPanel
+          templates={shiftTemplates}
+          persisted={shiftsPersisted}
+          graceSupported={shiftsGraceSupported}
+          employees={employees}
+          models={models}
+          loading={loading}
+          panel={shiftPanel}
+          onOpenPanel={openShift}
+          onSaved={finish}
+        />
+      ) : (
       <div className="cf-card">
         <div className="team-toolbar">
           <label className="relative min-w-40 flex-1">
@@ -229,7 +313,7 @@ export function TeamsView({
                   <td className="team-role">
                     <span className="cf-badge cf-badge-neutral" data-role={employee.role}>{roleLabel(employee.role)}</span>
                   </td>
-                  <td className="team-schedule"><Schedule employee={employee} /></td>
+                  <td className="team-schedule"><Schedule employee={employee} shiftTemplates={shiftTemplates} /></td>
                   <td className="team-assignments">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {employee.modelIds.length ? employee.modelIds.map((id) => {
@@ -265,9 +349,10 @@ export function TeamsView({
           </tbody>
         </table>
       </div>
+      )}
       {panel && (panel.kind === "add" || panel.kind === "edit" ? (
         <TeamEditor employee={panel.kind === "edit" ? panel.employee : undefined} employees={employees}
-          models={models} isOwner={isOwner} onCancel={() => {
+          models={models} shiftTemplates={shiftTemplates} isOwner={isOwner} onCancel={() => {
             open(null);
             if (panel.kind === "add") void reload();
           }} onSaved={finish} />

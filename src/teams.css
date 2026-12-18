@@ -92,6 +92,29 @@
   font-weight: 500;
 }
 
+.team-migration-banner {
+  display: flex;
+  align-items: center;
+  gap: .625rem;
+  padding: .75rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--accent-amber) 45%, var(--border-subtle));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent-amber) 12%, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.team-shift-name {
+  width: 28%;
+  font-size: 14px;
+}
+
+.team-shift-duration,
+.team-shift-grace,
+.team-shift-assigned {
+  white-space: nowrap;
+}
+
 .team-model {
   display: inline-flex;
   align-items: center;
@@ -207,6 +230,23 @@ button.team-icon {
     padding: 0;
     min-width: 0;
   }
+  .team-shift-row {
+    display: grid;
+    grid-template-columns: minmax(9rem, 1fr) 5rem minmax(7rem, auto) auto;
+    grid-template-areas: "shift role duration actions" "shift assigned grace actions";
+    gap: .25rem .75rem;
+    align-items: center;
+    padding: .75rem 1rem;
+  }
+  .team-table tr.team-shift-row > * {
+    width: auto;
+    padding: 0;
+    min-width: 0;
+  }
+  .team-shift-name { grid-area: shift; }
+  .team-shift-duration { grid-area: duration; font-size: 12px; }
+  .team-shift-grace { grid-area: grace; font-size: 12px; }
+  .team-shift-assigned { grid-area: assigned; font-size: 12px; }
   .team-name { grid-area: name; }
   .team-role { grid-area: role; }
   .team-schedule { grid-area: schedule; }
@@ -221,6 +261,10 @@ button.team-icon {
   .team-row {
     grid-template-columns: 1fr auto;
     grid-template-areas: "name actions" "role status" "schedule schedule" "models models";
+  }
+  .team-shift-row {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "shift actions" "role duration" "grace assigned";
   }
   .team-status { text-align: right; }
   .team-toolbar .cf-seg button { font-size: 12px; padding: 4px 6px; }

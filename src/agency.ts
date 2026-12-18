@@ -1,6 +1,18 @@
 import type { EarningsBasis, FanCounts } from "./api";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
-import { scheduleError, scheduledShiftEndForClockIn } from "./shifts";
+import {
+  defaultShiftTemplates,
+  makeShiftTemplate,
+  MAX_GRACE_MINUTES,
+  normalizeShiftName,
+  normalizeShiftTime,
+  scheduleError,
+  scheduledShiftEndForClockIn,
+  sortShiftTemplates,
+  type ShiftName,
+  type ShiftRole,
+  type ShiftTemplate,
+} from "./shifts";
 import type { ScheduleDay, Weekday } from "./types";
 import { WEEKDAYS } from "./types";
 import { supabase, usernameToEmail } from "./supabase";
@@ -25,6 +37,7 @@ export type AgencyEmployee = {
   last_clock_in: string | null;
   days: ScheduleDay[];
   modelIds: string[];
+  shiftTemplates?: ShiftTemplate[];
 };
 
 export type ActiveShift = {
@@ -235,6 +248,7 @@ type EmployeeInput = {
   isActive: boolean;
   days: ScheduleDay[];
   modelIds: string[];
+  shiftTemplates?: ShiftTemplate[];
 };
 
 export class EmployeeSetupError extends Error {
@@ -265,7 +279,8 @@ async function updateEmployeeProfile(
 }
 
 export async function saveEmployee(input: EmployeeInput): Promise<void> {
-  const problem = scheduleError(input.role, input.days);
+  const templates = input.shiftTemplates ?? (await listShiftTemplates()).templates;
+  const problem = scheduleError(input.role, input.days, templates);
   if (problem) throw new Error(problem);
   const trimmedPassword = (input.password ?? "").trim();
   let userId = input.id;
@@ -487,6 +502,218 @@ export async function deleteEmployee(id: string): Promise<void> {
 
 function isMissingRpcError(message: string): boolean {
   return /could not find the function|pgrst202|404/i.test(message);
+}
+
+function isMissingTableError(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === "PGRST205" ||
+    error.code === "42P01" ||
+    /could not find the table|relation .* does not exist|pgrst205|42p01/i.test(error.message ?? "")
+  );
+}
+
+function isMissingColumnError(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === "42703" ||
+    error.code === "PGRST204" ||
+    /column .* does not exist|could not find the .* column|pgrst204|42703/i.test(error.message ?? "")
+  );
+}
+
+const SHIFT_TEMPLATES_MIGRATION_HINT =
+  "Falta la tabla shift_templates en Supabase. Ejecuta la migración supabase/migrations/20261218222500_shift_templates.sql.";
+const SHIFT_GRACE_MIGRATION_HINT =
+  "Faltan las columnas de período de gracia en Supabase. Ejecuta la migración supabase/migrations/20261218223500_shift_template_grace_periods.sql.";
+
+export type ShiftTemplatesResult = {
+  templates: ShiftTemplate[];
+  persisted: boolean;
+  graceSupported: boolean;
+};
+
+type ShiftTemplateRow = {
+  id: string;
+  role: string;
+  name: string | null;
+  start_time: string;
+  end_time: string;
+  grace_before_minutes?: number | null;
+  grace_after_minutes?: number | null;
+};
+
+function defaultGraceForRow(role: ShiftRole, start: string, end: string): { before: number; after: number } {
+  const s = normalizeShiftTime(start);
+  const e = normalizeShiftTime(end);
+  if (role === "dropper" && s === "18:00" && e === "02:00") {
+    return { before: 0, after: 120 };
+  }
+  if (role === "chatter" && s === "21:00" && e === "04:00") {
+    return { before: 0, after: 60 };
+  }
+  return { before: 0, after: 0 };
+}
+
+function rowToShiftTemplate(row: ShiftTemplateRow, fallbackGrace = false): ShiftTemplate {
+  const role: ShiftRole = row.role === "dropper" ? "dropper" : "chatter";
+  const defaults = defaultGraceForRow(role, String(row.start_time), String(row.end_time));
+  return makeShiftTemplate({
+    id: row.id,
+    role,
+    name: row.name ?? "",
+    start: String(row.start_time),
+    end: String(row.end_time),
+    graceBeforeMinutes: role === "chatter"
+      ? 0
+      : fallbackGrace || row.grace_before_minutes == null
+        ? defaults.before
+        : Number(row.grace_before_minutes),
+    graceAfterMinutes: fallbackGrace || row.grace_after_minutes == null
+      ? defaults.after
+      : Number(row.grace_after_minutes),
+  });
+}
+
+function validateGracePair(role: ShiftRole, graceBeforeMinutes: number, graceAfterMinutes: number): { before: number; after: number } {
+  const before = role === "chatter" ? 0 : Math.round(Number(graceBeforeMinutes));
+  const after = Math.round(Number(graceAfterMinutes));
+  if (!Number.isInteger(before) || before < 0 || before > MAX_GRACE_MINUTES) {
+    throw new Error(`El período de gracia antes debe estar entre 0 y ${MAX_GRACE_MINUTES} minutos.`);
+  }
+  if (!Number.isInteger(after) || after < 0 || after > MAX_GRACE_MINUTES) {
+    throw new Error(`El período de gracia después debe estar entre 0 y ${MAX_GRACE_MINUTES} minutos.`);
+  }
+  if (role === "chatter" && Math.round(Number(graceBeforeMinutes)) !== 0) {
+    throw new Error("En Chatters el período de gracia solo aplica después del turno.");
+  }
+  return { before, after };
+}
+
+export async function listShiftTemplates(): Promise<ShiftTemplatesResult> {
+  const { data, error } = await supabase
+    .from("shift_templates")
+    .select("id,role,name,start_time,end_time,grace_before_minutes,grace_after_minutes");
+  if (error) {
+    if (isMissingTableError(error)) {
+      return { templates: defaultShiftTemplates(), persisted: false, graceSupported: false };
+    }
+    if (isMissingColumnError(error)) {
+      const legacy = await supabase
+        .from("shift_templates")
+        .select("id,role,name,start_time,end_time");
+      if (legacy.error) throw new Error(legacy.error.message);
+      const templates = sortShiftTemplates(
+        ((legacy.data ?? []) as ShiftTemplateRow[])
+          .filter((row) => row.role === "chatter" || row.role === "dropper")
+          .map((row) => rowToShiftTemplate(row, true))
+          .filter((item) => item.start && item.end && item.start !== item.end),
+      );
+      return { templates, persisted: true, graceSupported: false };
+    }
+    throw new Error(error.message);
+  }
+  const templates = sortShiftTemplates(
+    ((data ?? []) as ShiftTemplateRow[])
+      .filter((row) => row.role === "chatter" || row.role === "dropper")
+      .map((row) => rowToShiftTemplate(row))
+      .filter((item) => item.start && item.end && item.start !== item.end),
+  );
+  return { templates, persisted: true, graceSupported: true };
+}
+
+export async function createShiftTemplate(input: {
+  role: ShiftRole;
+  name: ShiftName;
+  start: string;
+  end: string;
+  graceBeforeMinutes?: number;
+  graceAfterMinutes?: number;
+}): Promise<ShiftTemplate> {
+  const start = normalizeShiftTime(input.start);
+  const end = normalizeShiftTime(input.end);
+  const name = normalizeShiftName(input.name);
+  if (!name) {
+    throw new Error("El nombre del turno debe ser Diurno, Tarde o Noche.");
+  }
+  const grace = validateGracePair(input.role, input.graceBeforeMinutes ?? 0, input.graceAfterMinutes ?? 0);
+  const { data, error } = await supabase
+    .from("shift_templates")
+    .insert({
+      role: input.role,
+      name,
+      start_time: start,
+      end_time: end,
+      grace_before_minutes: grace.before,
+      grace_after_minutes: grace.after,
+    })
+    .select("id,role,name,start_time,end_time,grace_before_minutes,grace_after_minutes")
+    .single();
+  if (error) {
+    if (isMissingTableError(error)) throw new Error(SHIFT_TEMPLATES_MIGRATION_HINT);
+    if (isMissingColumnError(error)) throw new Error(SHIFT_GRACE_MIGRATION_HINT);
+    if (error.code === "23505") {
+      throw new Error(`Ya existe un turno ${start} – ${end} para ${input.role === "dropper" ? "Droppers" : "Chatters"}.`);
+    }
+    throw new Error(error.message);
+  }
+  return rowToShiftTemplate(data as ShiftTemplateRow);
+}
+
+export async function updateShiftTemplate(input: {
+  id: string;
+  role: ShiftRole;
+  name: ShiftName;
+  start: string;
+  end: string;
+  updateSchedules: boolean;
+  graceBeforeMinutes?: number;
+  graceAfterMinutes?: number;
+}): Promise<number> {
+  const start = normalizeShiftTime(input.start);
+  const end = normalizeShiftTime(input.end);
+  const name = normalizeShiftName(input.name);
+  if (!name) {
+    throw new Error("El nombre del turno debe ser Diurno, Tarde o Noche.");
+  }
+  const grace = validateGracePair(input.role, input.graceBeforeMinutes ?? 0, input.graceAfterMinutes ?? 0);
+  const { data, error } = await supabase.rpc("update_shift_template", {
+    p_id: input.id,
+    p_role: input.role,
+    p_name: name,
+    p_start_time: start,
+    p_end_time: end,
+    p_update_schedules: input.updateSchedules,
+    p_grace_before_minutes: grace.before,
+    p_grace_after_minutes: grace.after,
+  });
+  if (error) {
+    if (isMissingRpcError(error.message)) {
+      throw new Error(SHIFT_GRACE_MIGRATION_HINT);
+    }
+    throw new Error(error.message);
+  }
+  return typeof data === "number" ? data : Number(data) || 0;
+}
+
+export async function deleteShiftTemplate(id: string): Promise<void> {
+  const { error } = await supabase.rpc("delete_shift_template", { p_id: id });
+  if (error) {
+    if (isMissingRpcError(error.message)) throw new Error(SHIFT_TEMPLATES_MIGRATION_HINT);
+    throw new Error(error.message);
+  }
+}
+
+export function subscribeShiftTemplates(onChange: () => void): () => void {
+  const channel = supabase
+    .channel(`shift-templates-live-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "shift_templates" },
+      () => onChange(),
+    )
+    .subscribe();
+  return () => {
+    void supabase.removeChannel(channel);
+  };
 }
 
 function isUuidString(value: string): boolean {

@@ -2,11 +2,12 @@ import type { EarningsBasis } from "../api";
 import {
   deleteShift,
   isManager,
+  listShiftTemplates,
   loadMyProfile,
   readLocalDismissedShifts,
   type LocalDismissedShift,
 } from "../agency";
-import { shiftLabel } from "../shifts";
+import { normalizeShiftTime, shiftLabel, type ShiftRole } from "../shifts";
 import { supabase } from "../supabase";
 import { roundMoney } from "./format";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts, type ZonedParts } from "./timeZone";
@@ -247,7 +248,7 @@ export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBa
 
   const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
     listChatterSales(range, timeZone, seesAllChatters ? null : profile.id),
-    listScheduleSlots(chatterIds),
+    listScheduleSlots(chatterIds, "chatter"),
     listAssignedAccounts(chatterIds),
     listChatterShifts(chatterIds, range, timeZone),
     chatterIds.length > 0 ? listModelSaleTransactions(range, timeZone) : Promise.resolve([]),
@@ -306,7 +307,7 @@ export async function loadEmployeeShiftsForDate(
   const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] =
     await Promise.all([
       listChatterSales(customWindow, timeZone, seesAllChatters ? null : profile.id),
-      listScheduleSlots(chatterIds),
+      listScheduleSlots(chatterIds, "chatter"),
       listAssignedAccounts(chatterIds),
       listChatterShifts(chatterIds, customWindow, timeZone),
       chatterIds.length > 0 ? listModelSaleTransactions(customWindow, timeZone) : Promise.resolve([]),
@@ -365,7 +366,7 @@ export async function loadChatterRankings(
   const chatterIds = chatters.map((chatter) => chatter.id);
   const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx] = await Promise.all([
     listChatterSales(window, timeZone, seesAllChatters ? null : profile.id),
-    listScheduleSlots(chatterIds),
+    listScheduleSlots(chatterIds, "chatter"),
     listAssignedAccounts(chatterIds),
     listChatterShifts(chatterIds, window, timeZone),
     chatterIds.length > 0 ? listModelSaleTransactions(window, timeZone) : Promise.resolve([]),
@@ -1024,7 +1025,13 @@ type AssignedAccount = {
   name: string;
 };
 
-type ScheduleSlot = { day: number; start: number; end: number };
+type ScheduleSlot = {
+  day: number;
+  start: number;
+  end: number;
+  graceBeforeMinutes?: number;
+  graceAfterMinutes?: number;
+};
 
 type DropperShiftRow = {
   id: string;
@@ -1065,7 +1072,7 @@ export async function loadDropperReport(range: ReportRangeId, timeZone: string):
   }
 
   const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
-    listScheduleSlots(ids),
+    listScheduleSlots(ids, "dropper"),
     listDropperReportAccounts(ids),
     listDropperShifts(ids, range, timeZone),
     listDropperActivity(range, timeZone),
@@ -1121,7 +1128,7 @@ export async function loadDropperShiftsForDate(dateKey: string, timeZone: string
   if (ids.length === 0) return [];
 
   const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
-    listScheduleSlots(ids),
+    listScheduleSlots(ids, "dropper"),
     listDropperReportAccounts(ids),
     listDropperShifts(ids, customWindow, timeZone),
     listDropperActivity(customWindow, timeZone),
@@ -1263,6 +1270,7 @@ export function buildDropperReport(input: {
     endMs: number;
     slotStartMs: number | null;
     slotEndMs: number | null;
+    fanSlotStartMs: number | null;
     fanSlotEndMs: number | null;
     livePosts: number;
     liveFans: number;
@@ -1320,6 +1328,7 @@ export function buildDropperReport(input: {
         endMs,
         slotStartMs: slotMatch?.start ?? null,
         slotEndMs: slotMatch?.end ?? null,
+        fanSlotStartMs: slotMatch?.fanStart ?? null,
         fanSlotEndMs: slotMatch?.fanEnd ?? null,
         livePosts: 0,
         liveFans: 0,
@@ -1361,9 +1370,9 @@ export function buildDropperReport(input: {
     const bySchedule = (actualShiftsByPerson.get(personId) ?? []).filter(
       (entry) =>
         entry.modelId === account.modelId &&
-        entry.slotStartMs !== null &&
+        entry.fanSlotStartMs !== null &&
         entry.fanSlotEndMs !== null &&
-        whenMs >= entry.slotStartMs &&
+        whenMs >= entry.fanSlotStartMs &&
         whenMs < entry.fanSlotEndMs,
     );
     if (bySchedule.length === 0) return null;
@@ -1493,6 +1502,7 @@ export function buildDropperReport(input: {
         endMs,
         slotStartMs: null,
         slotEndMs: null,
+        fanSlotStartMs: null,
         fanSlotEndMs: null,
         livePosts: 0,
         liveFans: 0,
@@ -1731,6 +1741,7 @@ export function buildDropperReport(input: {
           endMs: _e,
           slotStartMs: _ss,
           slotEndMs: _se,
+          fanSlotStartMs: _fss,
           fanSlotEndMs: _fse,
           livePosts: _lp,
           liveFans: _lf,
@@ -1766,21 +1777,46 @@ function droppersForPublication(
 
 const NIGHT_DROPPER_START_MINUTES = 18 * 60;
 const NIGHT_DROPPER_END_MINUTES = 2 * 60;
-const NIGHT_DROPPER_FAN_END_MINUTES = 4 * 60;
+const NIGHT_DROPPER_LEGACY_GRACE_AFTER_MINUTES = 120;
 const NIGHT_CHATTER_SALE_END_MINUTES = 5 * 60;
 
-function fanEndMinutesForSlot(slot: ScheduleSlot): number {
-  if (slot.start === NIGHT_DROPPER_START_MINUTES && slot.end === NIGHT_DROPPER_END_MINUTES) {
-    return NIGHT_DROPPER_FAN_END_MINUTES;
+type ShiftOccurrenceWindow = {
+  start: number;
+  end: number;
+  fanStart: number;
+  fanEnd: number;
+  saleEnd: number;
+  label: string;
+};
+
+function fanBeforeMinutesForSlot(slot: ScheduleSlot): number {
+  const value = slot.graceBeforeMinutes;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.round(value));
   }
-  return slot.end;
+  return 0;
 }
 
-function chatterSaleEndMinutesForSlot(slot: ScheduleSlot): number {
-  if (slot.start > slot.end && slot.end > 0 && slot.end < NIGHT_CHATTER_SALE_END_MINUTES) {
-    return NIGHT_CHATTER_SALE_END_MINUTES;
+function fanAfterMinutesForSlot(slot: ScheduleSlot): number {
+  const value = slot.graceAfterMinutes;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.round(value));
   }
-  return slot.end;
+  if (slot.start === NIGHT_DROPPER_START_MINUTES && slot.end === NIGHT_DROPPER_END_MINUTES) {
+    return NIGHT_DROPPER_LEGACY_GRACE_AFTER_MINUTES;
+  }
+  return 0;
+}
+
+function chatterSaleAfterMinutesForSlot(slot: ScheduleSlot): number {
+  const value = slot.graceAfterMinutes;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.round(value));
+  }
+  if (slot.start > slot.end && slot.end > 0 && slot.end < NIGHT_CHATTER_SALE_END_MINUTES) {
+    return NIGHT_CHATTER_SALE_END_MINUTES - slot.end;
+  }
+  return 0;
 }
 
 function findShiftScheduleWindow(
@@ -1788,7 +1824,7 @@ function findShiftScheduleWindow(
   endMs: number,
   slots: ScheduleSlot[],
   timeZone: string,
-): { start: number; end: number; fanEnd: number; saleEnd: number; label: string } | null {
+): ShiftOccurrenceWindow | null {
   const atStart = shiftWindow(new Date(startMs), slots, timeZone);
   if (atStart) return atStart;
   const earlyGraceMs = 90 * 60_000;
@@ -1804,60 +1840,54 @@ function findShiftScheduleWindow(
   return null;
 }
 
+function matchingShiftWindows(
+  when: Date,
+  slots: ScheduleSlot[],
+  timeZone: string,
+  mode: "default" | "dropperFans" | "chatterSales" = "default",
+): ShiftOccurrenceWindow[] {
+  const whenMs = when.getTime();
+  if (!Number.isFinite(whenMs)) return [];
+  const baseParts = zonedParts(when, timeZone);
+  const matches: ShiftOccurrenceWindow[] = [];
+
+  for (const dayOffset of [-1, 0, 1]) {
+    const occParts = dayOffset === 0 ? baseParts : zonedParts(addZonedDays(baseParts, dayOffset, timeZone), timeZone);
+    const occDow = (new Date(Date.UTC(occParts.year, occParts.month - 1, occParts.day)).getUTCDay() + 6) % 7;
+    const nextParts = zonedParts(addZonedDays(occParts, 1, timeZone), timeZone);
+
+    for (const slot of slots) {
+      if (slot.start === slot.end || slot.day !== occDow) continue;
+      const start = atMinutes(occParts, slot.start, timeZone).getTime();
+      const end = atMinutes(slot.end > slot.start ? occParts : nextParts, slot.end, timeZone).getTime();
+      const fanStart = start - fanBeforeMinutesForSlot(slot) * 60_000;
+      const fanEnd = end + fanAfterMinutesForSlot(slot) * 60_000;
+      const saleEnd = end + chatterSaleAfterMinutesForSlot(slot) * 60_000;
+      const matchStart = mode === "dropperFans" ? fanStart : start;
+      const matchEnd = mode === "dropperFans" ? fanEnd : mode === "chatterSales" ? saleEnd : end;
+
+      if (whenMs >= matchStart && whenMs < matchEnd) {
+        matches.push({
+          start,
+          end,
+          fanStart,
+          fanEnd,
+          saleEnd,
+          label: formatSlotLabel(slot),
+        });
+      }
+    }
+  }
+  return matches;
+}
+
 function shiftWindow(
   when: Date,
   slots: ScheduleSlot[],
   timeZone: string,
   mode: "default" | "dropperFans" | "chatterSales" = "default",
-): { start: number; end: number; fanEnd: number; saleEnd: number; label: string } | null {
-  const parts = zonedParts(when, timeZone);
-  const day = (new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay() + 6) % 7;
-  const minutes = parts.hour * 60 + parts.minute;
-  const previous = (day + 6) % 7;
-  for (const slot of slots) {
-    if (slot.start === slot.end) continue;
-    const label = formatSlotLabel(slot);
-    const fanEndMinutes = fanEndMinutesForSlot(slot);
-    const saleEndMinutes = chatterSaleEndMinutesForSlot(slot);
-    const matchEndMinutes =
-      mode === "dropperFans" ? fanEndMinutes : mode === "chatterSales" ? saleEndMinutes : slot.end;
-    if (slot.start < slot.end && slot.day === day && minutes >= slot.start && minutes < matchEndMinutes) {
-      const start = atMinutes(parts, slot.start, timeZone).getTime();
-      const end = atMinutes(parts, slot.end, timeZone).getTime();
-      const fanEnd = atMinutes(parts, fanEndMinutes, timeZone).getTime();
-      const saleEnd = atMinutes(parts, saleEndMinutes, timeZone).getTime();
-      return { start, end, fanEnd, saleEnd, label };
-    }
-    if (slot.start > slot.end && slot.day === day && minutes >= slot.start) {
-      const start = atMinutes(parts, slot.start, timeZone);
-      const nextDay = zonedParts(addZonedDays(parts, 1, timeZone), timeZone);
-      const end = atMinutes(nextDay, slot.end, timeZone);
-      const fanEnd = atMinutes(nextDay, fanEndMinutes, timeZone);
-      const saleEnd = atMinutes(nextDay, saleEndMinutes, timeZone);
-      return {
-        start: start.getTime(),
-        end: end.getTime(),
-        fanEnd: fanEnd.getTime(),
-        saleEnd: saleEnd.getTime(),
-        label,
-      };
-    }
-    if (slot.start > slot.end && slot.day === previous && minutes < matchEndMinutes) {
-      const prevDay = zonedParts(addZonedDays(parts, -1, timeZone), timeZone);
-      const start = atMinutes(prevDay, slot.start, timeZone);
-      const end = atMinutes(parts, slot.end, timeZone);
-      const fanEnd = atMinutes(parts, fanEndMinutes, timeZone);
-      const saleEnd = atMinutes(parts, saleEndMinutes, timeZone);
-      return {
-        start: start.getTime(),
-        end: end.getTime(),
-        fanEnd: fanEnd.getTime(),
-        saleEnd: saleEnd.getTime(),
-        label,
-      };
-    }
-  }
-  return null;
+): ShiftOccurrenceWindow | null {
+  return matchingShiftWindows(when, slots, timeZone, mode)[0] ?? null;
 }
 
 function formatSlotLabel(slot: ScheduleSlot): string {
@@ -2149,21 +2179,36 @@ async function listDropperReportAccounts(ids: string[]): Promise<Map<string, Ass
   return assigned;
 }
 
-async function listScheduleSlots(ids: string[]): Promise<Map<string, ScheduleSlot[]>> {
+async function listScheduleSlots(ids: string[], role?: ShiftRole): Promise<Map<string, ScheduleSlot[]>> {
   const slots = new Map<string, ScheduleSlot[]>();
   if (ids.length === 0) return slots;
-  const { data, error } = await supabase
-    .from("schedules")
-    .select("user_id,day_of_week,start_time,end_time")
-    .in("user_id", ids);
+  const [{ data, error }, templatesResult] = await Promise.all([
+    supabase
+      .from("schedules")
+      .select("user_id,day_of_week,start_time,end_time")
+      .in("user_id", ids),
+    role ? listShiftTemplates() : Promise.resolve(null),
+  ]);
   if (error) throw error;
+  const templates = templatesResult?.templates ?? [];
   for (const row of data ?? []) {
     const id = row.user_id as string;
+    const startStr = normalizeShiftTime(String(row.start_time));
+    const endStr = normalizeShiftTime(String(row.end_time));
+    const matched = role
+      ? templates.find((item) => item.role === role && item.start === startStr && item.end === endStr)
+      : undefined;
     const list = slots.get(id) ?? [];
     list.push({
       day: Number(row.day_of_week),
       start: minutesOf(String(row.start_time)),
       end: minutesOf(String(row.end_time)),
+      ...(matched
+        ? {
+          graceBeforeMinutes: role === "chatter" ? 0 : matched.graceBeforeMinutes,
+          graceAfterMinutes: matched.graceAfterMinutes,
+        }
+        : {}),
     });
     slots.set(id, list);
   }
@@ -2380,20 +2425,20 @@ function chatterAllowedAt(
     return { allowed: inClockSpan, inClockSpan };
   }
 
-  const win = shiftWindow(new Date(atMs), slots, timeZone, "chatterSales");
-  if (!win) {
+  const windows = matchingShiftWindows(new Date(atMs), slots, timeZone, "chatterSales");
+  if (windows.length === 0) {
     return { allowed: false, inClockSpan };
   }
 
-  // Same scheduled occurrence as a real check-in. A sale at 00:21 belongs to the
-  // overnight window that started the previous evening, not to a shift that
-  // clocks in at 21:00 later that calendar day.
+  // Same scheduled occurrence as a real check-in. Checking all matching windows
+  // ensures a sale during Shift A's grace period still matches Shift A even if
+  // Shift B begins immediately when Shift A ends.
   const allowed = shifts.some((shift) => {
     const startMs = new Date(shift.clockIn).getTime();
     if (!Number.isFinite(startMs) || startMs < minCaracasMs) return false;
     const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
     const shiftWin = findShiftScheduleWindow(startMs, Number.isFinite(endRaw) ? endRaw : nowMs, slots, timeZone);
-    return shiftWin !== null && shiftWin.start === win.start;
+    return shiftWin !== null && windows.some((win) => shiftWin.start === win.start);
   });
   return { allowed, inClockSpan };
 }

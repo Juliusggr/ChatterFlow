@@ -1,31 +1,291 @@
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
 import { WEEKDAYS, type ScheduleDay } from "./types";
 
+export const SHIFT_NAMES = ["Diurno", "Tarde", "Noche"] as const;
+export type ShiftName = (typeof SHIFT_NAMES)[number];
+
+export type ShiftRole = "chatter" | "dropper";
+
+export const MAX_GRACE_MINUTES = 720;
+
 export type ShiftPreset = {
+  id?: string;
+  role?: ShiftRole;
+  name?: ShiftName | "";
   start: string;
   end: string;
   label: string;
   group: "Droppers" | "Chatters";
+  graceBeforeMinutes?: number;
+  graceAfterMinutes?: number;
+};
+
+export type ShiftTemplate = {
+  id: string;
+  role: ShiftRole;
+  name: ShiftName;
+  start: string;
+  end: string;
+  label: string;
+  group: "Droppers" | "Chatters";
+  graceBeforeMinutes: number;
+  graceAfterMinutes: number;
 };
 
 export const DROPPER_SHIFTS: ShiftPreset[] = [
-  { start: "09:00", end: "18:00", label: "9:00 a. m. – 6:00 p. m.", group: "Droppers" },
-  { start: "18:00", end: "02:00", label: "6:00 p. m. – 2:00 a. m.", group: "Droppers" },
+  { name: "Diurno", start: "09:00", end: "18:00", label: "9:00 a. m. – 6:00 p. m.", group: "Droppers", graceBeforeMinutes: 0, graceAfterMinutes: 0 },
+  { name: "Noche", start: "18:00", end: "02:00", label: "6:00 p. m. – 2:00 a. m.", group: "Droppers", graceBeforeMinutes: 0, graceAfterMinutes: 120 },
 ];
 
 export const CHATTER_SHIFTS: ShiftPreset[] = [
-  { start: "08:00", end: "14:00", label: "8:00 a. m. – 2:00 p. m.", group: "Chatters" },
-  { start: "14:00", end: "21:00", label: "2:00 p. m. – 9:00 p. m.", group: "Chatters" },
-  { start: "21:00", end: "04:00", label: "9:00 p. m. – 4:00 a. m.", group: "Chatters" },
+  { name: "Diurno", start: "08:00", end: "14:00", label: "8:00 a. m. – 2:00 p. m.", group: "Chatters", graceBeforeMinutes: 0, graceAfterMinutes: 0 },
+  { name: "Tarde", start: "14:00", end: "21:00", label: "2:00 p. m. – 9:00 p. m.", group: "Chatters", graceBeforeMinutes: 0, graceAfterMinutes: 0 },
+  { name: "Noche", start: "21:00", end: "04:00", label: "9:00 p. m. – 4:00 a. m.", group: "Chatters", graceBeforeMinutes: 0, graceAfterMinutes: 60 },
 ];
 
 const PRESETS = [...DROPPER_SHIFTS, ...CHATTER_SHIFTS];
 const WEEK_MINUTES = 7 * 1440;
+const HH_MM_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
-export function shiftsForRole(role: string): ShiftPreset[] | null {
-  if (role === "dropper") return DROPPER_SHIFTS;
-  if (role === "chatter") return CHATTER_SHIFTS;
-  if (role === "owner" || role === "admin") return PRESETS;
+export function shiftGroupForRole(role: ShiftRole): "Droppers" | "Chatters" {
+  return role === "dropper" ? "Droppers" : "Chatters";
+}
+
+export function normalizeShiftTime(value: string): string {
+  const match = /^(\d{1,2}):(\d{2})/.exec(value.trim());
+  if (!match) return "";
+  const candidate = `${match[1].padStart(2, "0")}:${match[2]}`;
+  return HH_MM_PATTERN.test(candidate) ? candidate : "";
+}
+
+export function formatShiftTime12h(value: string): string {
+  const normalized = normalizeShiftTime(value);
+  if (!normalized) return value;
+  const [hourStr, minuteStr] = normalized.split(":");
+  const hour24 = Number(hourStr);
+  const suffix = hour24 < 12 ? "a. m." : "p. m.";
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${hour12}:${minuteStr} ${suffix}`;
+}
+
+export function formatShiftRangeLabel(start: string, end: string): string {
+  return `${formatShiftTime12h(start)} – ${formatShiftTime12h(end)}`;
+}
+
+export function shiftDurationMinutes(start: string, end: string): number | null {
+  const startMin = parseHhMmMinutes(start);
+  const endMin = parseHhMmMinutes(end);
+  if (startMin == null || endMin == null || startMin === endMin) return null;
+  return endMin > startMin ? endMin - startMin : endMin + 1440 - startMin;
+}
+
+export function formatShiftDuration(start: string, end: string): string {
+  const total = shiftDurationMinutes(start, end);
+  if (total == null) return "";
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  if (hours === 0) return `${minutes} min`;
+  return minutes === 0 ? `${hours} h` : `${hours} h ${minutes} min`;
+}
+
+export function isShiftName(value: string): value is ShiftName {
+  return (SHIFT_NAMES as readonly string[]).includes(value);
+}
+
+export function normalizeShiftName(value: string | null | undefined): ShiftName | null {
+  const clean = (value ?? "").trim().toLowerCase();
+  if (clean === "diurno") return "Diurno";
+  if (clean === "tarde") return "Tarde";
+  if (clean === "noche") return "Noche";
+  return null;
+}
+
+export function inferShiftName(start: string, end: string): ShiftName {
+  const startMin = parseHhMmMinutes(start);
+  const endMin = parseHhMmMinutes(end);
+  if (startMin != null && endMin != null && endMin < startMin) return "Noche";
+  if (startMin == null) return "Diurno";
+  if (startMin >= 18 * 60 || startMin < 5 * 60) return "Noche";
+  if (startMin >= 12 * 60) return "Tarde";
+  return "Diurno";
+}
+
+export function formatGraceMinutes(minutes: number): string {
+  const value = Math.max(0, Math.round(Number.isFinite(minutes) ? minutes : 0));
+  if (value === 0) return "0 min";
+  const hours = Math.floor(value / 60);
+  const rest = value % 60;
+  if (hours === 0) return `${rest} min`;
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
+}
+
+export function formatShiftGraceSummary(
+  role: ShiftRole,
+  graceBeforeMinutes: number,
+  graceAfterMinutes: number,
+): string {
+  const parts: string[] = [];
+  if (role === "dropper" && graceBeforeMinutes > 0) {
+    parts.push(`Antes: ${formatGraceMinutes(graceBeforeMinutes)}`);
+  }
+  if (graceAfterMinutes > 0) {
+    parts.push(`Después: ${formatGraceMinutes(graceAfterMinutes)}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Sin gracia";
+}
+
+export function shiftClockAtOffset(time: string, offsetMinutes: number): string {
+  const base = parseHhMmMinutes(time);
+  if (base == null) return time;
+  const wrapped = ((base + Math.round(offsetMinutes)) % 1440 + 1440) % 1440;
+  const hour = Math.floor(wrapped / 60);
+  const minute = wrapped % 60;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+export function makeShiftTemplate(input: {
+  id: string;
+  role: ShiftRole;
+  name?: string | null;
+  start: string;
+  end: string;
+  graceBeforeMinutes?: number | null;
+  graceAfterMinutes?: number | null;
+}): ShiftTemplate {
+  const start = normalizeShiftTime(input.start);
+  const end = normalizeShiftTime(input.end);
+  const name = normalizeShiftName(input.name) ?? inferShiftName(start, end);
+  const rawBefore = Number(input.graceBeforeMinutes ?? 0);
+  const rawAfter = Number(input.graceAfterMinutes ?? 0);
+  const clampGrace = (value: number) =>
+    Number.isFinite(value) ? Math.min(MAX_GRACE_MINUTES, Math.max(0, Math.round(value))) : 0;
+  return {
+    id: input.id,
+    role: input.role,
+    name,
+    start,
+    end,
+    label: formatShiftRangeLabel(start, end),
+    group: shiftGroupForRole(input.role),
+    graceBeforeMinutes: input.role === "chatter" ? 0 : clampGrace(rawBefore),
+    graceAfterMinutes: clampGrace(rawAfter),
+  };
+}
+
+export function sortShiftTemplates(templates: ShiftTemplate[]): ShiftTemplate[] {
+  const roleRank = (role: ShiftRole) => (role === "chatter" ? 0 : 1);
+  const nameRank = (name: ShiftName) => SHIFT_NAMES.indexOf(name);
+  return [...templates].sort((a, b) => {
+    const byRole = roleRank(a.role) - roleRank(b.role);
+    if (byRole !== 0) return byRole;
+    const byName = nameRank(a.name) - nameRank(b.name);
+    if (byName !== 0) return byName;
+    const startA = parseHhMmMinutes(a.start) ?? 0;
+    const startB = parseHhMmMinutes(b.start) ?? 0;
+    if (startA !== startB) return startA - startB;
+    const endA = parseHhMmMinutes(a.end) ?? 0;
+    const endB = parseHhMmMinutes(b.end) ?? 0;
+    return endA - endB;
+  });
+}
+
+export function defaultShiftTemplates(): ShiftTemplate[] {
+  return sortShiftTemplates([
+    ...DROPPER_SHIFTS.map((shift) => makeShiftTemplate({
+      id: `default-dropper-${shift.start.replace(":", "")}-${shift.end.replace(":", "")}`,
+      role: "dropper",
+      name: shift.name,
+      start: shift.start,
+      end: shift.end,
+      graceBeforeMinutes: shift.graceBeforeMinutes ?? 0,
+      graceAfterMinutes: shift.graceAfterMinutes ?? 0,
+    })),
+    ...CHATTER_SHIFTS.map((shift) => makeShiftTemplate({
+      id: `default-chatter-${shift.start.replace(":", "")}-${shift.end.replace(":", "")}`,
+      role: "chatter",
+      name: shift.name,
+      start: shift.start,
+      end: shift.end,
+      graceBeforeMinutes: 0,
+      graceAfterMinutes: shift.graceAfterMinutes ?? 0,
+    })),
+  ]);
+}
+
+export function validateShiftTemplateInput(
+  input: {
+    role: string;
+    name?: string;
+    start: string;
+    end: string;
+    graceBeforeMinutes?: number;
+    graceAfterMinutes?: number;
+  },
+  existing: ShiftTemplate[],
+  editingId?: string,
+): string | null {
+  if (input.role !== "chatter" && input.role !== "dropper") {
+    return "Selecciona el rol para este turno.";
+  }
+  if (!normalizeShiftName(input.name)) {
+    return "Selecciona el nombre del turno (Diurno, Tarde o Noche).";
+  }
+  const start = normalizeShiftTime(input.start);
+  const end = normalizeShiftTime(input.end);
+  if (!start || !end) {
+    return "Indica una hora de inicio y fin válidas (HH:MM).";
+  }
+  if (start === end) {
+    return "La hora de fin debe ser distinta a la de inicio.";
+  }
+  const graceBefore = input.graceBeforeMinutes ?? 0;
+  const graceAfter = input.graceAfterMinutes ?? 0;
+  if (!Number.isInteger(graceBefore) || graceBefore < 0 || graceBefore > MAX_GRACE_MINUTES) {
+    return `El período de gracia antes debe estar entre 0 y ${MAX_GRACE_MINUTES} minutos.`;
+  }
+  if (!Number.isInteger(graceAfter) || graceAfter < 0 || graceAfter > MAX_GRACE_MINUTES) {
+    return `El período de gracia después debe estar entre 0 y ${MAX_GRACE_MINUTES} minutos.`;
+  }
+  if (input.role === "chatter" && graceBefore !== 0) {
+    return "En Chatters el período de gracia solo aplica después del turno.";
+  }
+  const duplicate = existing.some(
+    (item) =>
+      item.id !== editingId &&
+      item.role === input.role &&
+      item.start === start &&
+      item.end === end,
+  );
+  if (duplicate) {
+    return `Ya existe un turno ${start} – ${end} para ${shiftGroupForRole(input.role)}.`;
+  }
+  return null;
+}
+
+export function shiftAssignedEmployees<T extends { role: string; days: ScheduleDay[] }>(
+  template: ShiftTemplate,
+  employees: T[],
+  allTemplates: ShiftTemplate[],
+): T[] {
+  const otherSharesHours = allTemplates.some(
+    (item) => item.id !== template.id && item.start === template.start && item.end === template.end,
+  );
+  return employees.filter((employee) => {
+    const appliesToRole =
+      employee.role === template.role ||
+      (!otherSharesHours && (employee.role === "owner" || employee.role === "admin"));
+    if (!appliesToRole) return false;
+    return employee.days.some(
+      (day) => day.enabled && normalizeShiftTime(day.start) === template.start && normalizeShiftTime(day.end) === template.end,
+    );
+  });
+}
+
+export function shiftsForRole(role: string, templates?: ShiftPreset[]): ShiftPreset[] | null {
+  const source = templates ?? PRESETS;
+  if (role === "dropper") return templates ? source.filter((shift) => shift.group === "Droppers") : DROPPER_SHIFTS;
+  if (role === "chatter") return templates ? source.filter((shift) => shift.group === "Chatters") : CHATTER_SHIFTS;
+  if (role === "owner" || role === "admin") return source;
   return null;
 }
 
@@ -33,13 +293,15 @@ export function requiresSchedule(role: string): boolean {
   return role === "chatter" || role === "dropper";
 }
 
-export function scheduleError(role: string, days: ScheduleDay[]): string | null {
+export function scheduleError(role: string, days: ScheduleDay[], templates?: ShiftPreset[]): string | null {
   if (!requiresSchedule(role)) return null;
-  const shifts = shiftsForRole(role);
+  const shifts = shiftsForRole(role, templates);
   let hasShift = false;
   for (const day of days) {
     if (!day.enabled) continue;
-    if (!shifts?.some((shift) => shift.start === day.start && shift.end === day.end)) {
+    const start = normalizeShiftTime(day.start);
+    const end = normalizeShiftTime(day.end);
+    if (!shifts?.some((shift) => shift.start === start && shift.end === end)) {
       const label = WEEKDAYS.find((item) => item.day === day.day)?.label ?? day.day;
       return `Elige un turno válido para el ${label.toLowerCase()}.`;
     }
@@ -75,10 +337,11 @@ const LEGACY_SHIFT_LABELS: Record<string, string> = {
   "09:00-17:00": "9:00 a. m. – 5:00 p. m.",
 };
 
-export function shiftLabel(start: string, end: string): string | null {
-  const s = start.slice(0, 5);
-  const e = end.slice(0, 5);
-  const match = PRESETS.find((shift) => shift.start === s && shift.end === e);
+export function shiftLabel(start: string, end: string, templates?: ShiftPreset[]): string | null {
+  const s = normalizeShiftTime(start) || start.slice(0, 5);
+  const e = normalizeShiftTime(end) || end.slice(0, 5);
+  const match = templates?.find((shift) => shift.start === s && shift.end === e)
+    ?? PRESETS.find((shift) => shift.start === s && shift.end === e);
   return match?.label ?? LEGACY_SHIFT_LABELS[`${s}-${e}`] ?? null;
 }
 

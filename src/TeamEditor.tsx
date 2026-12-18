@@ -2,7 +2,16 @@ import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { errorMessage } from "./api";
 import { EmployeeSetupError, roleLabel, saveEmployee, type AgencyEmployee, type AgencyRole } from "./agency";
-import { findEmployeeModelConflicts, groupSchedule, requiresSchedule, scheduleError, shiftsForRole } from "./shifts";
+import {
+  findEmployeeModelConflicts,
+  groupSchedule,
+  normalizeShiftTime,
+  requiresSchedule,
+  scheduleError,
+  shiftsForRole,
+  type ShiftPreset,
+  type ShiftTemplate,
+} from "./shifts";
 import { blankSchedule, modelLabel, WEEKDAYS, type Model, type ScheduleDay } from "./types";
 
 export const TEAM_ROLES: AgencyRole[] = ["owner", "admin", "chatter", "dropper"];
@@ -53,15 +62,38 @@ export function ShiftHours({ start, end }: { start: string; end: string }) {
   );
 }
 
-function WeekPicker({ role, days, onChange }: {
+function dedupeShiftRows(shifts: ShiftPreset[]) {
+  const byHours = new Map<string, { start: string; end: string; names: string[] }>();
+  for (const shift of shifts) {
+    const start = normalizeShiftTime(shift.start) || shift.start.slice(0, 5);
+    const end = normalizeShiftTime(shift.end) || shift.end.slice(0, 5);
+    const key = `${start}-${end}`;
+    const entry = byHours.get(key) ?? { start, end, names: [] };
+    const cleanName = (shift.name ?? "").trim();
+    if (cleanName && !entry.names.includes(cleanName)) entry.names.push(cleanName);
+    byHours.set(key, entry);
+  }
+  return Array.from(byHours.values(), ({ start, end, names }) => ({
+    start,
+    end,
+    name: names.join(" / "),
+  }));
+}
+
+function WeekPicker({ role, days, shiftTemplates, onChange }: {
   role: AgencyRole;
   days: ScheduleDay[];
+  shiftTemplates?: ShiftTemplate[];
   onChange: (days: ScheduleDay[]) => void;
 }) {
-  const shifts = shiftsForRole(role) ?? [];
-  const previous = groupSchedule(days).filter(({ start, end }) =>
-    !shifts.some((shift) => shift.start === start && shift.end === end),
-  );
+  const shifts = dedupeShiftRows(shiftsForRole(role, shiftTemplates) ?? []);
+  const previous = groupSchedule(days)
+    .filter(({ start, end }) => {
+      const s = normalizeShiftTime(start) || start.slice(0, 5);
+      const e = normalizeShiftTime(end) || end.slice(0, 5);
+      return !shifts.some((shift) => shift.start === s && shift.end === e);
+    })
+    .map(({ start, end }) => ({ start: normalizeShiftTime(start) || start.slice(0, 5), end: normalizeShiftTime(end) || end.slice(0, 5), name: "" }));
   const required = requiresSchedule(role);
   const count = days.filter((day) => day.enabled).length;
   return (
@@ -75,21 +107,33 @@ function WeekPicker({ role, days, onChange }: {
       <div className="team-week">
         <span className="text-left">Turno</span>
         {WEEKDAYS.map(({ day, label }) => <span key={day}>{label.slice(0, 3)}</span>)}
-        {[...shifts, ...previous].map(({ start, end }, row) => (
+        {[...shifts, ...previous].map(({ start, end, name }, row) => (
           <div className="contents" key={`${start}-${end}`}>
             <div className="text-left text-[var(--text-primary)]">
-              <ShiftHours start={start} end={end} />
-              {row >= shifts.length && <span className="block text-xs">Anterior</span>}
+              {row >= shifts.length ? (
+                <>
+                  <ShiftHours start={start} end={end} />
+                  <span className="block text-xs text-[var(--text-secondary)]">Anterior</span>
+                </>
+              ) : (
+                <>
+                  {name && <span className="block font-semibold">{name}</span>}
+                  <span className="block text-xs text-[var(--text-secondary)]">
+                    <ShiftHours start={start} end={end} />
+                  </span>
+                </>
+              )}
             </div>
             {days.map((day, index) => {
-              const checked = day.enabled && day.start === start && day.end === end;
+              const checked = day.enabled && (normalizeShiftTime(day.start) || day.start) === start && (normalizeShiftTime(day.end) || day.end) === end;
               const label = WEEKDAYS[index].label;
+              const ariaShift = name ? `${name} ${start} – ${end}` : `${start} – ${end}`;
               return (
                 <button
                   type="button"
                   key={day.day}
                   aria-pressed={checked}
-                  aria-label={`${label} ${start} – ${end}`}
+                  aria-label={`${label} ${ariaShift}`}
                   disabled={!checked && row >= shifts.length}
                   onClick={() => onChange(days.map((item) => item.day !== day.day ? item : {
                     day: day.day,
@@ -112,10 +156,11 @@ function WeekPicker({ role, days, onChange }: {
   );
 }
 
-export function TeamEditor({ employee, employees, models, isOwner, onCancel, onSaved }: {
+export function TeamEditor({ employee, employees, models, shiftTemplates, isOwner, onCancel, onSaved }: {
   employee?: AgencyEmployee;
   employees: AgencyEmployee[];
   models: Model[];
+  shiftTemplates?: ShiftTemplate[];
   isOwner: boolean;
   onCancel: () => void;
   onSaved: (notice: string) => void;
@@ -133,7 +178,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
   const editing = employeeId != null;
   const isActive = employee?.is_active ?? true;
   const assignable = requiresSchedule(role);
-  const problem = scheduleError(role, days);
+  const problem = scheduleError(role, days, shiftTemplates);
   const conflicts = findEmployeeModelConflicts({
     candidateUserId: employeeId,
     role,
@@ -149,13 +194,15 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
 
   function changeRole(next: AgencyRole | "") {
     setRole(next);
-    const presets = shiftsForRole(next);
+    const presets = shiftsForRole(next, shiftTemplates);
     if (!presets) return;
-    setDays(days.map((day) =>
-      presets.some((shift) => shift.start === day.start && shift.end === day.end)
+    setDays(days.map((day) => {
+      const s = normalizeShiftTime(day.start) || day.start;
+      const e = normalizeShiftTime(day.end) || day.end;
+      return presets.some((shift) => shift.start === s && shift.end === e)
         ? day
-        : { ...day, enabled: false, start: "", end: "" },
-    ));
+        : { ...day, enabled: false, start: "", end: "" };
+    }));
   }
 
   async function submit(event: FormEvent) {
@@ -177,7 +224,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
     setError("");
     try {
       await saveEmployee({
-        id: employeeId, username, password, fullName: name, role, isActive, days, modelIds,
+        id: employeeId, username, password, fullName: name, role, isActive, days, modelIds, shiftTemplates,
       });
       onSaved(!employee ? `Se agregó a ${name}.` : password.trim()
         ? `Cambios y nueva contraseña guardados para ${name}.`
@@ -227,7 +274,7 @@ export function TeamEditor({ employee, employees, models, isOwner, onCancel, onS
                 </label>
               )}
             </div>
-            {role && <WeekPicker role={role} days={days} onChange={(next) => { setDays(next); setError(""); }} />}
+            {role && <WeekPicker role={role} days={days} shiftTemplates={shiftTemplates} onChange={(next) => { setDays(next); setError(""); }} />}
             {assignable && (
               <fieldset>
                 <legend className="mb-2 font-semibold">Modelos asignadas ({modelIds.length})</legend>
