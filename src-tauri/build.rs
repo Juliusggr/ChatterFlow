@@ -2,6 +2,10 @@ fn main() {
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(
             tauri_build::AppManifest::new().commands(&[
+                "list_saved_accounts",
+                "save_account_credentials",
+                "get_saved_account_credentials",
+                "remove_saved_account",
                 "set_supabase_session",
                 "get_models",
                 "refresh_models",

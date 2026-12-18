@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-saved-accounts"
+description = "Enables the list_saved_accounts command without any pre-configured scope."
+commands.allow = ["list_saved_accounts"]
+
+[[permission]]
+identifier = "deny-list-saved-accounts"
+description = "Denies the list_saved_accounts command without any pre-configured scope."
+commands.deny = ["list_saved_accounts"]

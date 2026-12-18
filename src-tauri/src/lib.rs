@@ -2,6 +2,7 @@ mod commands;
 mod notif_logger;
 mod notifications;
 mod of_api;
+mod saved_accounts;
 mod sessions;
 pub mod supabase;
 mod sync;
@@ -18,6 +19,7 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir()?;
             let app_log_dir = app.path().app_log_dir()?;
             app.manage(supabase::SupabaseStore::new());
+            app.manage(saved_accounts::SavedAccountsStore::new(app_data_dir.clone()));
             app.manage(sessions::SyncBus::new());
             app.manage(notifications::NotifEngine::new(app_data_dir, app_log_dir));
             sessions::warm_session_environment(app.handle());
@@ -33,6 +35,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::list_saved_accounts,
+            commands::save_account_credentials,
+            commands::get_saved_account_credentials,
+            commands::remove_saved_account,
             commands::set_supabase_session,
             commands::get_models,
             commands::refresh_models,

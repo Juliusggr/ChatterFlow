@@ -36,6 +36,44 @@ export type FanCounts = {
   accounts: FanAccountCount[];
 };
 
+export type SavedAccountRole = "owner" | "admin" | "chatter" | "dropper";
+
+export type SavedAccountSummary = {
+  id: string;
+  username: string;
+  fullName: string;
+  role: SavedAccountRole;
+  lastUsedAt: string;
+};
+
+export type SavedAccountCredentials = {
+  id: string;
+  username: string;
+  password: string;
+};
+
+export function listSavedAccounts(): Promise<SavedAccountSummary[]> {
+  return invoke("list_saved_accounts");
+}
+
+export function saveAccountCredentials(input: {
+  id: string;
+  username: string;
+  fullName: string;
+  role: SavedAccountRole;
+  password: string;
+}): Promise<void> {
+  return invoke("save_account_credentials", input);
+}
+
+export function getSavedAccountCredentials(id: string): Promise<SavedAccountCredentials | null> {
+  return invoke("get_saved_account_credentials", { id });
+}
+
+export function removeSavedAccount(id: string): Promise<void> {
+  return invoke("remove_saved_account", { id });
+}
+
 export function setSupabaseSession(
   accessToken: string | null,
   userId: string | null,

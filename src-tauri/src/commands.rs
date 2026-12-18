@@ -2,12 +2,48 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::notifications::{IncomingNotifEvent, NotifEngine, NotifSource, StoredNotification};
 use crate::of_api;
+use crate::saved_accounts::{SavedAccountCredentials, SavedAccountSummary, SavedAccountsStore};
 use crate::sessions::{self, MessageBarPlacement, ModelAccount, SyncBus, SyncReport};
 use crate::supabase::{ScriptFolder, ScriptItem, ScriptMediaItem, ScriptsBundle, SupabaseStore};
 use crate::vault::{
     self, VaultDownloadFile, VaultDownloadReport, VaultPage, ViewerDownloadRequest,
     ViewerDownloadResult,
 };
+
+#[tauri::command]
+pub fn list_saved_accounts(
+    store: State<'_, SavedAccountsStore>,
+) -> Result<Vec<SavedAccountSummary>, String> {
+    store.list()
+}
+
+#[tauri::command]
+pub fn save_account_credentials(
+    store: State<'_, SavedAccountsStore>,
+    id: String,
+    username: String,
+    full_name: String,
+    role: String,
+    password: String,
+) -> Result<(), String> {
+    store.save(id, username, full_name, role, password)
+}
+
+#[tauri::command]
+pub fn get_saved_account_credentials(
+    store: State<'_, SavedAccountsStore>,
+    id: String,
+) -> Result<Option<SavedAccountCredentials>, String> {
+    store.get_credentials(&id)
+}
+
+#[tauri::command]
+pub fn remove_saved_account(
+    store: State<'_, SavedAccountsStore>,
+    id: String,
+) -> Result<(), String> {
+    store.remove(&id)
+}
 
 #[tauri::command]
 pub fn set_supabase_session(

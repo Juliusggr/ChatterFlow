@@ -6,6 +6,10 @@
   "permissions": [
     "core:default",
     "core:event:default",
+    "allow-list-saved-accounts",
+    "allow-save-account-credentials",
+    "allow-get-saved-account-credentials",
+    "allow-remove-saved-account",
     "allow-set-supabase-session",
     "allow-get-models",
     "allow-refresh-models",

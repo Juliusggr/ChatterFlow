@@ -89,6 +89,21 @@ let cachedProfileUserId: string | null = null;
 let cachedProfileAt = 0;
 let inFlightProfile: Promise<AgencyProfile | null> | null = null;
 
+export class InvalidCredentialsError extends Error {
+  constructor() {
+    super("Usuario o contraseña incorrectos");
+  }
+}
+
+export class AccountDeactivatedError extends Error {
+  readonly userId: string | null;
+
+  constructor(userId: string | null) {
+    super("Esta cuenta está desactivada");
+    this.userId = userId;
+  }
+}
+
 supabase.auth.onAuthStateChange((event, session) => {
   const nextId = session?.user?.id ?? null;
   if (event === "SIGNED_OUT" || nextId !== cachedProfileUserId) {
@@ -112,17 +127,28 @@ export function roleLabel(role: AgencyRole): string {
 }
 
 export async function signInWithUsername(username: string, password: string): Promise<AgencyProfile> {
-  const { error } = await supabase.auth.signInWithPassword({
+  const { data, error } = await supabase.auth.signInWithPassword({
     email: usernameToEmail(username),
     password,
   });
   if (error) {
-    throw new Error("Usuario o contraseña incorrectos");
+    const status =
+      typeof (error as { status?: unknown }).status === "number"
+        ? (error as { status: number }).status
+        : null;
+    if (
+      error.name === "AuthRetryableFetchError" ||
+      status === 0 ||
+      (status !== null && status >= 500)
+    ) {
+      throw new Error("No se pudo conectar. Revisa tu conexión e intenta de nuevo.");
+    }
+    throw new InvalidCredentialsError();
   }
   const profile = await loadMyProfile(true);
   if (!profile?.is_active) {
     await supabase.auth.signOut();
-    throw new Error("Esta cuenta está desactivada");
+    throw new AccountDeactivatedError(data.user?.id ?? profile?.id ?? null);
   }
   return profile;
 }
@@ -131,6 +157,7 @@ export async function signOut(): Promise<void> {
   cachedProfile = null;
   cachedProfileUserId = null;
   cachedProfileAt = 0;
+  inFlightProfile = null;
   const { error } = await supabase.auth.signOut();
   if (error) throw error;
 }
