@@ -23,6 +23,7 @@ pub fn run() {
             app.manage(sessions::SyncBus::new());
             app.manage(notifications::NotifEngine::new(app_data_dir, app_log_dir));
             sessions::warm_session_environment(app.handle());
+            sessions::start_pending_fans_flusher(app.handle().clone());
             notifications::start_notification_poller(app.handle().clone());
             Ok(())
         })

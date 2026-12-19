@@ -21,7 +21,9 @@ pub const ONLYFANS_NET_RATIO: f64 = 0.8;
 const MODELS_LIST_TTL: Duration = Duration::from_secs(120);
 const BALANCE_TOUCH_INTERVAL: Duration = Duration::from_secs(45);
 const SEEN_FANS_TTL: Duration = Duration::from_secs(30 * 60);
-const SEEN_FANS_MAX: usize = 20_000;
+const SEEN_FANS_MAX: usize = 10_000;
+const PENDING_FANS_MAX: usize = 5_000;
+const FANS_FLUSH_INTERVAL: Duration = Duration::from_secs(20);
 const SCRIPTS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 static PARTITION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -350,6 +352,7 @@ struct ModelsCache {
 }
 
 type ScriptsCacheEntry = (Instant, Vec<ScriptFolder>, Vec<ScriptItem>);
+type SeenFanEntry = (FanUpsertOwned, u64, Instant);
 
 pub struct SupabaseStore {
     client: reqwest::Client,
@@ -359,7 +362,10 @@ pub struct SupabaseStore {
     models_cache: RwLock<ModelsCache>,
     models_list_gate: tokio::sync::Mutex<()>,
     synced_session_fps: Mutex<HashMap<String, String>>,
-    seen_fans: Mutex<HashMap<(String, String), (u64, Instant)>>,
+    seen_fans: Mutex<HashMap<(String, String), SeenFanEntry>>,
+    pending_fans: Mutex<HashMap<String, HashMap<String, FanUpsertOwned>>>,
+    fans_flush_notify: tokio::sync::Notify,
+    fans_epoch: AtomicU64,
     scripts_cache: RwLock<HashMap<String, ScriptsCacheEntry>>,
     seen_publications: Mutex<HashSet<(String, String, bool)>>,
     seen_arrivals: Mutex<HashSet<(String, String)>>,
@@ -384,6 +390,9 @@ impl SupabaseStore {
             models_list_gate: tokio::sync::Mutex::new(()),
             synced_session_fps: Mutex::new(HashMap::new()),
             seen_fans: Mutex::new(HashMap::new()),
+            pending_fans: Mutex::new(HashMap::new()),
+            fans_flush_notify: tokio::sync::Notify::new(),
+            fans_epoch: AtomicU64::new(0),
             scripts_cache: RwLock::new(HashMap::new()),
             seen_publications: Mutex::new(HashSet::new()),
             seen_arrivals: Mutex::new(HashSet::new()),
@@ -438,6 +447,11 @@ impl SupabaseStore {
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = ModelsCache::default();
         self.synced_session_fps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        self.fans_epoch.fetch_add(1, Ordering::SeqCst);
+        self.pending_fans
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
@@ -830,6 +844,10 @@ impl SupabaseStore {
         cache.list_fetched_at = None;
         drop(cache);
         self.forget_session_fp(id);
+        self.pending_fans
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(id);
         self.seen_fans
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1241,77 +1259,155 @@ impl SupabaseStore {
         Ok(inserted)
     }
 
+    pub fn queue_fans_batch(&self, model_id: &str, fans: &[FanUpsertOwned]) {
+        if fans.is_empty() || !self.has_session() {
+            return;
+        }
+        let staged = self.prepare_changed_fans(model_id, fans);
+        if staged.is_empty() {
+            return;
+        }
+        let mut notify = false;
+        {
+            let mut pending = self
+                .pending_fans
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let total_existing: usize = pending.values().map(HashMap::len).sum();
+            let was_empty = total_existing == 0;
+            if total_existing > PENDING_FANS_MAX {
+                pending.clear();
+            }
+            let by_fan = pending.entry(model_id.to_owned()).or_default();
+            for (of_fan_id, _, fan, _) in staged {
+                if let Some(existing) = by_fan.get_mut(&of_fan_id) {
+                    merge_fan_upsert(existing, &fan);
+                } else {
+                    by_fan.insert(of_fan_id, fan);
+                }
+            }
+            if was_empty && !pending.is_empty() {
+                notify = true;
+            }
+        }
+        if notify {
+            self.fans_flush_notify.notify_one();
+        }
+    }
+
+    pub async fn wait_for_pending_fans_flush(&self) {
+        let has_pending = !self
+            .pending_fans
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty();
+        if !has_pending {
+            self.fans_flush_notify.notified().await;
+        }
+        tokio::time::sleep(FANS_FLUSH_INTERVAL).await;
+    }
+
+    pub async fn flush_pending_fans(&self) -> Vec<String> {
+        let epoch = self.fans_epoch.load(Ordering::SeqCst);
+        let drained = {
+            let mut pending = self
+                .pending_fans
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        if drained.is_empty() || !self.has_session() {
+            return Vec::new();
+        }
+        let mut revoked_models = Vec::new();
+        for (model_id, by_fan) in drained {
+            if self.fans_epoch.load(Ordering::SeqCst) != epoch {
+                break;
+            }
+            let batch: Vec<FanUpsertOwned> = by_fan.into_values().collect();
+            if let Err(err) = self.send_fans_batch(&model_id, &batch, epoch).await {
+                if is_forbidden_error(&err) {
+                    revoked_models.push(model_id);
+                }
+            }
+        }
+        revoked_models
+    }
+
+    fn prepare_changed_fans(
+        &self,
+        model_id: &str,
+        fans: &[FanUpsertOwned],
+    ) -> Vec<(String, u64, FanUpsertOwned, Value)> {
+        let mut by_id: HashMap<String, FanUpsertOwned> = HashMap::with_capacity(fans.len());
+        for fan in fans {
+            let clean = fan.of_fan_id.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(existing) = by_id.get_mut(clean) {
+                merge_fan_upsert(existing, fan);
+            } else {
+                let mut owned = fan.clone();
+                owned.of_fan_id = clean.to_owned();
+                owned.username = owned.username.trim().to_owned();
+                by_id.insert(clean.to_owned(), owned);
+            }
+        }
+        if by_id.is_empty() {
+            return Vec::new();
+        }
+
+        let mut pending = Vec::with_capacity(by_id.len());
+        let seen = self
+            .seen_fans
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (of_fan_id, incoming) in by_id {
+            let key = (model_id.to_owned(), of_fan_id.clone());
+            let (merged, prev_match) = match seen.get(&key) {
+                Some((prev_fan, prev_hash, seen_at)) if seen_at.elapsed() < SEEN_FANS_TTL => {
+                    let mut next = prev_fan.clone();
+                    merge_fan_upsert(&mut next, &incoming);
+                    (next, Some(*prev_hash))
+                }
+                _ => (incoming, None),
+            };
+            let item = fan_json_item(&of_fan_id, &merged);
+            let hash = hash_fan_item(&of_fan_id, &item);
+            if prev_match == Some(hash) {
+                continue;
+            }
+            pending.push((of_fan_id, hash, merged, item));
+        }
+        pending
+    }
+
     pub async fn upsert_fans_batch(
         &self,
         model_id: &str,
         fans: &[FanUpsertOwned],
     ) -> Result<(), DbError> {
+        let epoch = self.fans_epoch.load(Ordering::SeqCst);
+        self.send_fans_batch(model_id, fans, epoch).await
+    }
+
+    async fn send_fans_batch(
+        &self,
+        model_id: &str,
+        fans: &[FanUpsertOwned],
+        epoch: u64,
+    ) -> Result<(), DbError> {
         if fans.is_empty() {
             return Ok(());
         }
-        let mut by_id: HashMap<String, &FanUpsertOwned> = HashMap::with_capacity(fans.len());
-        for fan in fans {
-            let clean = fan.of_fan_id.trim();
-            if !clean.is_empty() {
-                by_id.insert(clean.to_owned(), fan);
-            }
-        }
-        if by_id.is_empty() {
-            return Ok(());
-        }
-
-        let mut pending: Vec<(String, u64, Value)> = Vec::with_capacity(by_id.len());
-        {
-            let seen = self
-                .seen_fans
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            for (of_fan_id, fan) in &by_id {
-                let lists_json = if fan.lists.is_empty() {
-                    Value::Null
-                } else {
-                    json!(FanLists {
-                        fans: fan.lists.clone(),
-                        following: Vec::new(),
-                    })
-                };
-                let item = json!({
-                    "of_fan_id": of_fan_id,
-                    "username": fan.username.trim(),
-                    "sub_status": fan.sub_status,
-                    "sub_cost": fan.sub_cost.filter(|v| v.is_finite()).map(round2),
-                    "sub_duration": fan.sub_duration,
-                    "auto_renewal": fan.auto_renewal,
-                    "total_spend": fan.total_spend.filter(|v| v.is_finite()).map(round2),
-                    "ppv_total": fan.messages_summ.filter(|v| v.is_finite()).map(round2),
-                    "tip_total": fan.tips_summ.filter(|v| v.is_finite()).map(round2),
-                    "official_spend": fan.official_spend,
-                    "last_spend_at": fan.last_spend_at.as_deref().and_then(normalize_timestamp_rfc3339),
-                    "highest_spend": fan.highest_spend.filter(|v| v.is_finite()).map(round2),
-                    "lists_json": lists_json,
-                });
-                let mut hasher = DefaultHasher::new();
-                if let Ok(encoded) = serde_json::to_string(&item) {
-                    encoded.hash(&mut hasher);
-                } else {
-                    of_fan_id.hash(&mut hasher);
-                }
-                let hash = hasher.finish();
-                let key = (model_id.to_owned(), of_fan_id.clone());
-                if let Some((prev_hash, seen_at)) = seen.get(&key) {
-                    if *prev_hash == hash && seen_at.elapsed() < SEEN_FANS_TTL {
-                        continue;
-                    }
-                }
-                pending.push((of_fan_id.clone(), hash, item));
-            }
-        }
+        let pending = self.prepare_changed_fans(model_id, fans);
         if pending.is_empty() {
             return Ok(());
         }
 
         for chunk in pending.chunks(200) {
-            let chunk_items: Vec<&Value> = chunk.iter().map(|(_, _, item)| item).collect();
+            let chunk_items: Vec<&Value> = chunk.iter().map(|(_, _, _, item)| item).collect();
             let req = self
                 .request(Method::POST, "rpc/upsert_fans_batch")?
                 .json(&json!({
@@ -1320,26 +1416,31 @@ impl SupabaseStore {
                 }));
             match self.send_empty(req).await {
                 Ok(()) => {
-                    let now = Instant::now();
-                    let mut seen = self
-                        .seen_fans
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    if seen.len() + chunk.len() > SEEN_FANS_MAX {
-                        seen.retain(|_, (_, ts)| ts.elapsed() < SEEN_FANS_TTL);
+                    if self.fans_epoch.load(Ordering::SeqCst) == epoch {
+                        let now = Instant::now();
+                        let mut seen = self
+                            .seen_fans
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
                         if seen.len() + chunk.len() > SEEN_FANS_MAX {
-                            seen.clear();
+                            seen.retain(|_, (_, _, ts)| ts.elapsed() < SEEN_FANS_TTL);
+                            if seen.len() + chunk.len() > SEEN_FANS_MAX {
+                                seen.clear();
+                            }
                         }
-                    }
-                    for (fan_id, hash, _) in chunk {
-                        seen.insert((model_id.to_owned(), fan_id.clone()), (*hash, now));
+                        for (fan_id, hash, merged, _) in chunk {
+                            seen.insert(
+                                (model_id.to_owned(), fan_id.clone()),
+                                (merged.clone(), *hash, now),
+                            );
+                        }
                     }
                 }
                 Err(err) if is_missing_rpc(&err) => {
-                    let now = utc_now();
-                    let fallback_rows: Vec<Value> = by_id
+                    let now_iso = utc_now();
+                    let fallback_rows: Vec<Value> = pending
                         .iter()
-                        .map(|(of_fan_id, fan)| {
+                        .map(|(of_fan_id, _, fan, _)| {
                             json!({
                                 "model_id": model_id,
                                 "of_fan_id": of_fan_id,
@@ -1358,7 +1459,7 @@ impl SupabaseStore {
                                     fans: fan.lists.clone(),
                                     following: Vec::new(),
                                 },
-                                "updated_at": now,
+                                "updated_at": now_iso,
                             })
                         })
                         .collect();
@@ -1370,16 +1471,21 @@ impl SupabaseStore {
                             .json(&fb_chunk);
                         self.send_empty(fb_req).await?;
                     }
-                    let inserted_at = Instant::now();
-                    let mut seen = self
-                        .seen_fans
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    if seen.len() + pending.len() > SEEN_FANS_MAX {
-                        seen.clear();
-                    }
-                    for (fan_id, hash, _) in &pending {
-                        seen.insert((model_id.to_owned(), fan_id.clone()), (*hash, inserted_at));
+                    if self.fans_epoch.load(Ordering::SeqCst) == epoch {
+                        let inserted_at = Instant::now();
+                        let mut seen = self
+                            .seen_fans
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        if seen.len() + pending.len() > SEEN_FANS_MAX {
+                            seen.clear();
+                        }
+                        for (fan_id, hash, merged, _) in &pending {
+                            seen.insert(
+                                (model_id.to_owned(), fan_id.clone()),
+                                (merged.clone(), *hash, inserted_at),
+                            );
+                        }
                     }
                     break;
                 }
@@ -2325,6 +2431,90 @@ fn is_missing_rpc(err: &DbError) -> bool {
     }
 }
 
+fn merge_fan_upsert(base: &mut FanUpsertOwned, incoming: &FanUpsertOwned) {
+    let incoming_user = incoming.username.trim();
+    if !incoming_user.is_empty() {
+        base.username = incoming_user.to_owned();
+    }
+    if incoming.sub_status.is_some() {
+        base.sub_status = incoming.sub_status.clone();
+    }
+    if let Some(cost) = incoming.sub_cost.filter(|v| v.is_finite()) {
+        base.sub_cost = Some(cost);
+    }
+    if incoming.sub_duration.is_some() {
+        base.sub_duration = incoming.sub_duration.clone();
+    }
+    if incoming.auto_renewal.is_some() {
+        base.auto_renewal = incoming.auto_renewal;
+    }
+    if incoming.official_spend {
+        let next = incoming.total_spend.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let prev = base.total_spend.filter(|v| v.is_finite()).unwrap_or(0.0);
+        base.total_spend = Some(prev.max(next));
+        base.official_spend = true;
+    } else if !base.official_spend {
+        if let Some(next) = incoming.total_spend.filter(|v| v.is_finite() && *v > 0.0) {
+            base.total_spend = Some(next);
+        }
+    }
+    if let Some(v) = incoming.messages_summ.filter(|v| v.is_finite() && *v > 0.0) {
+        base.messages_summ = Some(v);
+    }
+    if let Some(v) = incoming.tips_summ.filter(|v| v.is_finite() && *v > 0.0) {
+        base.tips_summ = Some(v);
+    }
+    if incoming.last_spend_at.is_some() {
+        base.last_spend_at = incoming.last_spend_at.clone();
+    }
+    if let Some(v) = incoming.highest_spend.filter(|v| v.is_finite()) {
+        base.highest_spend = Some(
+            base.highest_spend
+                .filter(|prev| prev.is_finite())
+                .map_or(v, |prev| prev.max(v)),
+        );
+    }
+    if !incoming.lists.is_empty() {
+        base.lists = incoming.lists.clone();
+    }
+}
+
+fn fan_json_item(of_fan_id: &str, fan: &FanUpsertOwned) -> Value {
+    let lists_json = if fan.lists.is_empty() {
+        Value::Null
+    } else {
+        json!(FanLists {
+            fans: fan.lists.clone(),
+            following: Vec::new(),
+        })
+    };
+    json!({
+        "of_fan_id": of_fan_id,
+        "username": fan.username.trim(),
+        "sub_status": fan.sub_status,
+        "sub_cost": fan.sub_cost.filter(|v| v.is_finite()).map(round2),
+        "sub_duration": fan.sub_duration,
+        "auto_renewal": fan.auto_renewal,
+        "total_spend": fan.total_spend.filter(|v| v.is_finite()).map(round2),
+        "ppv_total": fan.messages_summ.filter(|v| v.is_finite()).map(round2),
+        "tip_total": fan.tips_summ.filter(|v| v.is_finite()).map(round2),
+        "official_spend": fan.official_spend,
+        "last_spend_at": fan.last_spend_at.as_deref().and_then(normalize_timestamp_rfc3339),
+        "highest_spend": fan.highest_spend.filter(|v| v.is_finite()).map(round2),
+        "lists_json": lists_json,
+    })
+}
+
+fn hash_fan_item(of_fan_id: &str, item: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Ok(encoded) = serde_json::to_string(item) {
+        encoded.hash(&mut hasher);
+    } else {
+        of_fan_id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -2372,5 +2562,50 @@ mod tests {
         let precise = normalize_timestamp_rfc3339("1795588612.000000").unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(&precise).is_ok());
         assert_eq!(unix_seconds("1795588612.000000"), Some(1795588612));
+    }
+
+    #[test]
+    fn merge_fan_upsert_ignores_partial_empty_updates() {
+        let full = FanUpsertOwned {
+            of_fan_id: "123".to_owned(),
+            username: "fan_a".to_owned(),
+            sub_status: Some("active".to_owned()),
+            sub_cost: Some(9.99),
+            sub_duration: Some("1 month".to_owned()),
+            auto_renewal: Some(true),
+            total_spend: Some(50.0),
+            lists: vec![FanListItem {
+                name: "VIP".to_owned(),
+                checked: true,
+            }],
+            messages_summ: Some(30.0),
+            tips_summ: Some(20.0),
+            official_spend: true,
+            last_spend_at: Some("2026-12-18T12:00:00Z".to_owned()),
+            highest_spend: Some(25.0),
+        };
+        let before = hash_fan_item("123", &fan_json_item("123", &full));
+        let partial = FanUpsertOwned {
+            of_fan_id: "123".to_owned(),
+            username: String::new(),
+            sub_status: None,
+            sub_cost: None,
+            sub_duration: None,
+            auto_renewal: None,
+            total_spend: Some(10.0),
+            lists: Vec::new(),
+            messages_summ: None,
+            tips_summ: None,
+            official_spend: false,
+            last_spend_at: None,
+            highest_spend: Some(5.0),
+        };
+        let mut merged = full.clone();
+        merge_fan_upsert(&mut merged, &partial);
+        let after = hash_fan_item("123", &fan_json_item("123", &merged));
+        assert_eq!(before, after);
+        assert_eq!(merged.username, "fan_a");
+        assert_eq!(merged.total_spend, Some(50.0));
+        assert_eq!(merged.lists.len(), 1);
     }
 }

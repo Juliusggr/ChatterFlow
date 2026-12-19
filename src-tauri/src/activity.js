@@ -100,16 +100,21 @@ function installActivity(modelId, mapMessage) {
       badge.title = [row.role,new Date(row.time).toLocaleString("es"),row.shift && "Turno desde " + new Date(row.shift).toLocaleString("es")].filter(Boolean).join(" · ");
     }
   }
+  const isViewActive = () => window.__CF_VIEW_ACTIVE !== false && !document.hidden;
   async function flush() {
     if (busy) return;
+    const active = isViewActive();
+    if (!queue.size && !active) return;
     busy = true;
     try {
       if (!actor) actor = await invoke([],[]);
-      const entries = targets();
+      const entries = active ? targets() : new Map();
       const batch = [...queue.entries()].slice(0,100);
       for (const [,event] of batch) if (event.source === "sent") cache.delete(event.kind+":"+event.id);
-      const keys = [...entries].filter(([key]) => !(cache.get(key)?.until > Date.now()))
-        .slice(0,100).map(([,v]) => ({kind:v.kind,id:v.id}));
+      const keys = active
+        ? [...entries].filter(([key]) => !(cache.get(key)?.until > Date.now()))
+            .slice(0,100).map(([,v]) => ({kind:v.kind,id:v.id}))
+        : [];
       if (batch.length || keys.length) {
         const rows = await invoke(batch.map(([,e]) => e),keys);
         for (const [key] of batch) {
@@ -121,7 +126,7 @@ function installActivity(modelId, mapMessage) {
         for (const row of rows) cache.set(row.kind+":"+row.id,{row,until:Date.now()+300000});
         while (cache.size>1500) cache.delete(cache.keys().next().value);
       }
-      paint(targets());
+      if (active) paint(targets());
       retry = 1000;
       if (queue.size) schedule();
     } catch (error) {
@@ -142,9 +147,10 @@ function installActivity(modelId, mapMessage) {
     } finally { busy = false; }
   }
   schedule(0);
-  setInterval(() => { if (!document.hidden) schedule(); }, 10000);
-  document.addEventListener("scroll", () => schedule(), true);
-  document.addEventListener("visibilitychange", () => schedule(0));
+  setInterval(() => { if (queue.size || isViewActive()) schedule(); }, 10000);
+  document.addEventListener("scroll", () => { if (isViewActive()) schedule(); }, true);
+  document.addEventListener("visibilitychange", () => { if (queue.size || isViewActive()) schedule(0); });
+  window.__CF_ACTIVITY_WAKE = () => { if (isViewActive()) schedule(0); };
   function scriptRequest(method,url) {
     const pending = window.__CF_PENDING_SEND || window.__CF_TEXT_SCRIPT;
     if (!pending || Date.now() > pending.expiresAt || String(method).toUpperCase() !== "POST") return false;

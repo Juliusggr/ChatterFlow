@@ -117,8 +117,34 @@ fn place_webview(view: &tauri::Webview, x: f64, y: f64, width: f64, height: f64)
     let _ = view.show();
 }
 
+fn active_webview_flags() -> &'static Mutex<HashMap<String, bool>> {
+    static FLAGS: std::sync::OnceLock<Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_webview_active(view: &tauri::Webview, active: bool) {
+    let label = view.label().to_owned();
+    let changed = {
+        let mut flags = active_webview_flags()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let prev = flags.insert(label, active);
+        prev != Some(active)
+    };
+    if !changed {
+        return;
+    }
+    let script = if active {
+        "window.__CF_VIEW_ACTIVE = true; window.__CF_ACTIVITY_WAKE && window.__CF_ACTIVITY_WAKE();"
+    } else {
+        "window.__CF_VIEW_ACTIVE = false;"
+    };
+    let _ = view.eval(script);
+}
+
 fn park_of_webview(view: &tauri::Webview) {
     place_webview(view, -1400.0, 0.0, 1100.0, 760.0);
+    set_webview_active(view, false);
 }
 
 fn park_every_of_webview(app: &AppHandle) {
@@ -729,6 +755,10 @@ pub fn revoke_all_model_access_sync(app: &AppHandle) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clear();
+    active_webview_flags()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
     if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
         engine.reset_all_states();
     }
@@ -742,9 +772,39 @@ pub async fn revoke_model_access(app: &AppHandle, model_id: &str) {
     }
     forget_model_id(model_id);
     mark_model_auth_verified(model_id, false);
+    active_webview_flags()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&messages_of_label(model_id));
     if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
         engine.reset_model_state(model_id);
     }
+}
+
+pub fn start_pending_fans_flusher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if APP_QUITTING.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(store) = app.try_state::<SupabaseStore>() else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
+            store.wait_for_pending_fans_flush().await;
+            if APP_QUITTING.load(Ordering::SeqCst) {
+                break;
+            }
+            let revoked = store.flush_pending_fans().await;
+            if !revoked.is_empty() {
+                store.invalidate_model_list();
+                for model_id in revoked {
+                    revoke_model_access(&app, &model_id).await;
+                }
+                let _ = app.emit("models-changed", ());
+            }
+        }
+    });
 }
 
 pub fn start_background_monitors(app: AppHandle) {
@@ -2372,8 +2432,6 @@ fn layout_messages_hub(app: &AppHandle) {
         if let Some(of_view) = app.get_webview(&messages_of_label(id)) {
             if is_active {
                 active_of = Some(of_view);
-            } else if hub_visible {
-                place_webview(&of_view, -1400.0, 0.0, 1100.0, 760.0);
             } else {
                 park_of_webview(&of_view);
             }
@@ -2394,6 +2452,7 @@ fn layout_messages_hub(app: &AppHandle) {
     }
     if let Some(of_view) = active_of {
         place_webview(&of_view, panes.chat_x, panes.chat_y, panes.chat_width, panes.chat_height);
+        set_webview_active(&of_view, true);
     }
     if let Some(tabs) = app.get_webview(MESSAGES_TABS_LABEL) {
         let _ = tabs.show();

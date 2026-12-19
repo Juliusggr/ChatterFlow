@@ -412,11 +412,8 @@ async fn apply_subscribers_batch(
         return Ok((None, false));
     }
 
-    let (arrival_res, fan_res) = tokio::join!(
-        store.record_fan_arrivals_batch(model_id, &arrivals),
-        store.upsert_fans_batch(model_id, &fans)
-    );
-    let _ = fan_res;
+    store.queue_fans_batch(model_id, &fans);
+    let arrival_res = store.record_fan_arrivals_batch(model_id, &arrivals).await;
     Ok((last_id, arrival_res.unwrap_or(false)))
 }
 
@@ -1034,11 +1031,8 @@ async fn save_subscription_notifications(
     if arrivals.is_empty() && fans.is_empty() {
         return Ok(false);
     }
-    let (arrival_res, fan_res) = tokio::join!(
-        store.record_fan_arrivals_batch(model_id, &arrivals),
-        store.upsert_fans_batch(model_id, &fans)
-    );
-    let _ = fan_res;
+    store.queue_fans_batch(model_id, &fans);
+    let arrival_res = store.record_fan_arrivals_batch(model_id, &arrivals).await;
     Ok(arrival_res.unwrap_or(false))
 }
 
