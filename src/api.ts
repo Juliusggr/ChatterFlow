@@ -86,8 +86,8 @@ export function getModels(): Promise<Model[]> {
   return invoke("get_models");
 }
 
-export function refreshModels(): Promise<Model[]> {
-  return invoke("refresh_models");
+export function refreshModels(force = true): Promise<Model[]> {
+  return invoke("refresh_models", { force });
 }
 
 export function setAppTheme(dark: boolean): Promise<void> {

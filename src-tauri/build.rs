@@ -40,6 +40,7 @@ fn main() {
                 "can_download_media",
                 "download_viewer_media",
                 "prepare_for_update",
+                "list_script_sends",
                 "list_scripts_bundle",
                 "create_script_folder",
                 "update_script_folder",

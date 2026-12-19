@@ -642,12 +642,106 @@ pub async fn delete_model_session(
     Ok(())
 }
 
+pub fn all_tracked_model_ids(app: &AppHandle) -> Vec<String> {
+    let mut ids: Vec<String> = known_model_ids()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for id in &messages_hub_state()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .open_model_ids
+    {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for label in app.webviews().keys() {
+        let extracted = label
+            .strip_prefix("messages-")
+            .and_then(|rest| rest.strip_suffix("-of").or_else(|| rest.strip_suffix("-insights")))
+            .or_else(|| label.strip_prefix("model-"));
+        if let Some(id) = extracted {
+            if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    for label in app.webview_windows().keys() {
+        if let Some(id) = label.strip_prefix("model-") {
+            if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+pub fn revoke_all_model_access_sync(app: &AppHandle) {
+    STARTUP_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
+    HUB_VISIBLE.store(false, Ordering::SeqCst);
+
+    let webview_labels: Vec<String> = app
+        .webviews()
+        .keys()
+        .filter(|label| {
+            label.starts_with("model-")
+                || (label.starts_with("messages-")
+                    && (label.ends_with("-of") || label.ends_with("-insights")))
+        })
+        .cloned()
+        .collect();
+    for label in webview_labels {
+        if let Some(view) = app.get_webview(&label) {
+            let _ = view.close();
+        }
+    }
+    let window_labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| label.starts_with("model-"))
+        .cloned()
+        .collect();
+    for label in window_labels {
+        close_label(app, &label);
+    }
+    {
+        let mut state = messages_hub_state()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.open_model_ids.clear();
+        state.active_model_id = None;
+    }
+    if let Some(window) = app.get_window(MESSAGES_WINDOW_LABEL) {
+        park_messages_hub(&window);
+    }
+    known_model_ids()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    verified_auth_models()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    model_aliases()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
+        engine.reset_all_states();
+    }
+    let _ = app.emit("models-changed", ());
+}
+
 pub async fn revoke_model_access(app: &AppHandle, model_id: &str) {
     let _ = detach_model_from_hub(app, None, model_id).await;
     if let Some(window) = app.get_webview_window(&window_label(model_id)) {
         let _ = window.destroy();
     }
     forget_model_id(model_id);
+    mark_model_auth_verified(model_id, false);
     if let Some(engine) = app.try_state::<crate::notifications::NotifEngine>() {
         engine.reset_model_state(model_id);
     }
@@ -672,6 +766,14 @@ pub fn start_background_monitors(app: AppHandle) {
             store.invalidate_model_list();
             store.list_models().await.unwrap_or_default()
         };
+        let allowed_ids: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+        for tracked_id in all_tracked_model_ids(&app) {
+            if !allowed_ids.contains(&tracked_id)
+                && !allowed_ids.contains(&resolve_model_alias(&tracked_id))
+            {
+                revoke_model_access(&app, &tracked_id).await;
+            }
+        }
         let mut auth_model_ids = Vec::new();
         for model in models {
             remember_model_id(&model.id);
@@ -731,9 +833,9 @@ pub fn start_background_monitors(app: AppHandle) {
                     "total": total,
                 }),
             );
-            let _ = app.emit("models-changed", ());
-            let _ = app.emit("dropper-activity-changed", model_id);
         }
+        let _ = app.emit("models-changed", ());
+        let _ = app.emit("dropper-activity-changed", ());
         let _ = app.emit(
             "startup-sync-status",
             serde_json::json!({ "syncing": false, "completed": total, "total": total }),
@@ -1339,6 +1441,12 @@ pub async fn record_capture(
         Ok(outcome) => outcome,
         Err(err) => {
             let msg = err.to_string();
+            if crate::supabase::is_forbidden_error(&err) {
+                store.invalidate_model_list();
+                revoke_model_access(app, &effective_model_id).await;
+                let _ = app.emit("models-changed", ());
+                return Err(msg);
+            }
             if was_unauthenticated && msg.contains("ya está agregada") {
                 if try_adopt_duplicate_profile(app, store, model_id, &effective_model_id, body)
                     .await
@@ -2877,10 +2985,7 @@ async fn publish_or_restore_session(
         }
         let (local_storage, user_agent) = read_onlyfans_client_state(app, label).await;
         let fingerprint = cookie_fingerprint(&clean_local, &local_storage, &user_agent);
-        let remote = store.fetch_model_session(model_id).await.ok();
-        if remote.as_ref().is_some_and(|session| {
-            session.fingerprint == fingerprint && has_authenticated_cookies(&session.cookies)
-        }) {
+        if store.cached_session_fp(model_id).as_deref() == Some(fingerprint.as_str()) {
             return true;
         }
         return store
@@ -3554,9 +3659,9 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     const lastTx = window.__CF_LAST_TX_AT || 0;
     const lastSubs = window.__CF_LAST_SUBS_AT || 0;
     const lastSubNotifs = window.__CF_LAST_SUB_NOTIFS_AT || 0;
-    const needTx = (now - lastTx >= 14000);
-    const needSubs = (now - lastSubs >= 30000);
-    const needSubNotifs = (now - lastSubNotifs >= 15000);
+    const needTx = (now - lastTx >= 45000);
+    const needSubs = (now - lastSubs >= 60000);
+    const needSubNotifs = (now - lastSubNotifs >= 45000);
     if (!needTx && !needSubs && !needSubNotifs) return;
     bgPollBusy = true;
     try {{

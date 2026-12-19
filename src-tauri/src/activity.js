@@ -117,7 +117,7 @@ function installActivity(modelId, mapMessage) {
           seen.add(key);
           if (seen.size>10000) seen.delete(seen.values().next().value);
         }
-        for (const k of keys) cache.set(k.kind+":"+k.id,{row:null,until:Date.now()+30000});
+        for (const k of keys) cache.set(k.kind+":"+k.id,{row:null,until:Date.now()+300000});
         for (const row of rows) cache.set(row.kind+":"+row.id,{row,until:Date.now()+300000});
         while (cache.size>1500) cache.delete(cache.keys().next().value);
       }
@@ -125,16 +125,24 @@ function installActivity(modelId, mapMessage) {
       retry = 1000;
       if (queue.size) schedule();
     } catch (error) {
-      if (String(error).includes("sesión cambió")) {
+      const msg = String(error);
+      if (msg.includes("sesión cambió")) {
         actor = null; queue.clear(); cache.clear(); seen.clear();
         document.querySelectorAll(".cf-author-label").forEach(el => el.remove());
+        schedule(retry);
+        retry = Math.min(30000,retry*2);
+      } else if (/cuenta no disponible|no corresponde|not allowed|forbidden/i.test(msg)) {
+        queue.clear();
+        retry = 300000;
+        schedule(retry);
+      } else {
+        schedule(retry);
+        retry = Math.min(30000,retry*2);
       }
-      schedule(retry);
-      retry = Math.min(30000,retry*2);
     } finally { busy = false; }
   }
   schedule(0);
-  setInterval(() => { if (!document.hidden) schedule(); }, 3000);
+  setInterval(() => { if (!document.hidden) schedule(); }, 10000);
   document.addEventListener("scroll", () => schedule(), true);
   document.addEventListener("visibilitychange", () => schedule(0));
   function scriptRequest(method,url) {

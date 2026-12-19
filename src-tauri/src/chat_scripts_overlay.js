@@ -794,13 +794,29 @@
     if (!helpers) return;
     const fanId = currentFanId();
     const now = Date.now();
-    if (
-      !force &&
-      state.loadedFanId === fanId &&
-      now - state.lastLoadedAt < 8000 &&
-      (state.folders.length > 0 || state.scripts.length > 0)
-    ) {
-      return;
+    const cacheFresh = state.lastLoadedAt > 0 && now - state.lastLoadedAt < 300000;
+    if (!force && cacheFresh) {
+      if (state.loadedFanId === fanId) {
+        return;
+      }
+      if (!fanId) {
+        state.sentIds = new Set();
+        state.loadedFanId = "";
+        renderPopover();
+        return;
+      }
+      try {
+        const sentIds = await invoke("list_script_sends", {
+          modelId: helpers.modelId,
+          fanPlatformId: fanId,
+        });
+        state.sentIds = new Set(Array.isArray(sentIds) ? sentIds : []);
+        state.loadedFanId = fanId;
+        renderPopover();
+        return;
+      } catch (err) {
+        // Fall through to full bundle fetch if lightweight sends lookup fails.
+      }
     }
     state.loading = true;
     state.error = "";

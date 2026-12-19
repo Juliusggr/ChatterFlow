@@ -29,7 +29,6 @@ import {
   type MessageTabsState,
 } from "./api";
 import {
-  autoCheckoutExpiredShifts,
   isManager,
   modelExternalKey,
   recordSale,
@@ -308,24 +307,6 @@ function AppShell({
   }, []);
 
   useEffect(() => {
-    if (profile.role !== "chatter" && profile.role !== "dropper") return;
-    let alive = true;
-    const run = () => {
-      void autoCheckoutExpiredShifts().then((closed) => {
-        if (alive && closed > 0 && profile.role === "dropper") {
-          void syncDropperShiftRecords();
-        }
-      });
-    };
-    run();
-    const timer = window.setInterval(run, 60_000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [profile.role]);
-
-  useEffect(() => {
     if (profile.role === "dropper") return;
     let alive = true;
     let stop: (() => void) | null = null;
@@ -386,10 +367,12 @@ function AppShell({
 
   useEffect(() => {
     const pull = () => {
-      void refreshModels().catch(() => undefined);
+      void refreshModels(true).catch(() => undefined);
     };
     const stop = subscribeMyAssignments(pull);
-    const timer = window.setInterval(pull, 15000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") pull();
+    }, 600_000);
     return () => {
       stop();
       window.clearInterval(timer);

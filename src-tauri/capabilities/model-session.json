@@ -17,6 +17,7 @@
     "allow-can-download-media",
     "allow-download-viewer-media",
     "allow-of-api-bridge-reply",
+    "allow-list-script-sends",
     "allow-list-scripts-bundle",
     "allow-create-script-folder",
     "allow-update-script-folder",

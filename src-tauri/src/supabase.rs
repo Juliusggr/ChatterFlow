@@ -1,7 +1,9 @@
 //! Supabase PostgREST persistence layer for CreatorFloww (zero SQLite).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,8 +18,11 @@ pub const SUPABASE_PUBLISHABLE_KEY: &str = "sb_publishable_Isv24nfB0NANyUTWQWddm
 /// OnlyFans keeps 20%. Net = gross × this ratio.
 pub const ONLYFANS_NET_RATIO: f64 = 0.8;
 
-const MODELS_LIST_TTL: Duration = Duration::from_secs(5);
+const MODELS_LIST_TTL: Duration = Duration::from_secs(120);
 const BALANCE_TOUCH_INTERVAL: Duration = Duration::from_secs(45);
+const SEEN_FANS_TTL: Duration = Duration::from_secs(30 * 60);
+const SEEN_FANS_MAX: usize = 20_000;
+const SCRIPTS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 static PARTITION_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -344,12 +349,18 @@ struct ModelsCache {
     balance_touched_at: HashMap<String, Instant>,
 }
 
+type ScriptsCacheEntry = (Instant, Vec<ScriptFolder>, Vec<ScriptItem>);
+
 pub struct SupabaseStore {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
     session: RwLock<Option<SessionAuth>>,
     models_cache: RwLock<ModelsCache>,
+    models_list_gate: tokio::sync::Mutex<()>,
+    synced_session_fps: Mutex<HashMap<String, String>>,
+    seen_fans: Mutex<HashMap<(String, String), (u64, Instant)>>,
+    scripts_cache: RwLock<HashMap<String, ScriptsCacheEntry>>,
     seen_publications: Mutex<HashSet<(String, String, bool)>>,
     seen_arrivals: Mutex<HashSet<(String, String)>>,
     recorded_sale_keys: Mutex<HashSet<String>>,
@@ -370,6 +381,10 @@ impl SupabaseStore {
             api_key: SUPABASE_PUBLISHABLE_KEY.to_owned(),
             session: RwLock::new(None),
             models_cache: RwLock::new(ModelsCache::default()),
+            models_list_gate: tokio::sync::Mutex::new(()),
+            synced_session_fps: Mutex::new(HashMap::new()),
+            seen_fans: Mutex::new(HashMap::new()),
+            scripts_cache: RwLock::new(HashMap::new()),
             seen_publications: Mutex::new(HashSet::new()),
             seen_arrivals: Mutex::new(HashSet::new()),
             recorded_sale_keys: Mutex::new(HashSet::new()),
@@ -422,6 +437,18 @@ impl SupabaseStore {
             .models_cache
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = ModelsCache::default();
+        self.synced_session_fps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        self.seen_fans
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        self.scripts_cache
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
         self.seen_publications
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -432,6 +459,38 @@ impl SupabaseStore {
             .clear();
         self.recorded_sale_keys
             .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
+    pub fn cached_session_fp(&self, model_id: &str) -> Option<String> {
+        self.synced_session_fps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(model_id)
+            .cloned()
+    }
+
+    pub fn remember_session_fp(&self, model_id: &str, fingerprint: &str) {
+        if fingerprint.trim().is_empty() {
+            return;
+        }
+        self.synced_session_fps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(model_id.to_owned(), fingerprint.to_owned());
+    }
+
+    pub fn forget_session_fp(&self, model_id: &str) {
+        self.synced_session_fps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(model_id);
+    }
+
+    pub fn invalidate_scripts_cache(&self) {
+        self.scripts_cache
+            .write()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
     }
@@ -543,24 +602,34 @@ impl SupabaseStore {
         }
     }
 
+    fn read_cached_models_list(&self) -> Option<Vec<Model>> {
+        let cache = self
+            .models_cache
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let fetched_at = cache.list_fetched_at?;
+        if fetched_at.elapsed() >= MODELS_LIST_TTL {
+            return None;
+        }
+        let cached: Vec<Model> = cache
+            .ordered_ids
+            .iter()
+            .filter_map(|id| cache.by_id.get(id).cloned())
+            .collect();
+        if cached.len() == cache.ordered_ids.len() {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
     pub async fn list_models(&self) -> Result<Vec<Model>, DbError> {
-        {
-            let cache = self
-                .models_cache
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(fetched_at) = cache.list_fetched_at {
-                if fetched_at.elapsed() < MODELS_LIST_TTL {
-                    let cached: Vec<Model> = cache
-                        .ordered_ids
-                        .iter()
-                        .filter_map(|id| cache.by_id.get(id).cloned())
-                        .collect();
-                    if cached.len() == cache.ordered_ids.len() {
-                        return Ok(cached);
-                    }
-                }
-            }
+        if let Some(cached) = self.read_cached_models_list() {
+            return Ok(cached);
+        }
+        let _guard = self.models_list_gate.lock().await;
+        if let Some(cached) = self.read_cached_models_list() {
+            return Ok(cached);
         }
 
         let req = self.request(Method::GET, "models")?.query(&[
@@ -577,6 +646,8 @@ impl SupabaseStore {
                 .models_cache
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
+            let next_ids: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+            cache.by_id.retain(|id, _| next_ids.contains(id));
             cache.ordered_ids = models.iter().map(|m| m.id.clone()).collect();
             for model in &models {
                 cache.by_id.insert(model.id.clone(), model.clone());
@@ -666,6 +737,9 @@ impl SupabaseStore {
             .unwrap_or("")
             .trim()
             .to_owned();
+        if !fingerprint.is_empty() && !cookies.is_empty() {
+            self.remember_session_fp(id, &fingerprint);
+        }
         Ok(RemoteSession {
             cookies,
             fingerprint,
@@ -682,6 +756,11 @@ impl SupabaseStore {
         local_storage: &HashMap<String, String>,
         user_agent: &str,
     ) -> Result<(), DbError> {
+        if !fingerprint.trim().is_empty()
+            && self.cached_session_fp(id).as_deref() == Some(fingerprint)
+        {
+            return Ok(());
+        }
         let req = self
             .request(Method::POST, "rpc/save_model_cookies")?
             .json(&json!({
@@ -691,7 +770,9 @@ impl SupabaseStore {
                 "p_local_storage": local_storage,
                 "p_user_agent": user_agent,
             }));
-        self.send_empty(req).await
+        self.send_empty(req).await?;
+        self.remember_session_fp(id, fingerprint);
+        Ok(())
     }
 
     pub async fn create_model_partition(&self) -> Result<Model, DbError> {
@@ -747,6 +828,13 @@ impl SupabaseStore {
         cache.by_id.remove(id);
         cache.ordered_ids.retain(|item| item != id);
         cache.list_fetched_at = None;
+        drop(cache);
+        self.forget_session_fp(id);
+        self.seen_fans
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|(mid, _), _| mid != id);
+        self.invalidate_scripts_cache();
         Ok(())
     }
 
@@ -1172,9 +1260,13 @@ impl SupabaseStore {
             return Ok(());
         }
 
-        let rpc_items: Vec<Value> = by_id
-            .iter()
-            .map(|(of_fan_id, fan)| {
+        let mut pending: Vec<(String, u64, Value)> = Vec::with_capacity(by_id.len());
+        {
+            let seen = self
+                .seen_fans
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (of_fan_id, fan) in &by_id {
                 let lists_json = if fan.lists.is_empty() {
                     Value::Null
                 } else {
@@ -1183,7 +1275,7 @@ impl SupabaseStore {
                         following: Vec::new(),
                     })
                 };
-                json!({
+                let item = json!({
                     "of_fan_id": of_fan_id,
                     "username": fan.username.trim(),
                     "sub_status": fan.sub_status,
@@ -1197,19 +1289,52 @@ impl SupabaseStore {
                     "last_spend_at": fan.last_spend_at.as_deref().and_then(normalize_timestamp_rfc3339),
                     "highest_spend": fan.highest_spend.filter(|v| v.is_finite()).map(round2),
                     "lists_json": lists_json,
-                })
-            })
-            .collect();
+                });
+                let mut hasher = DefaultHasher::new();
+                if let Ok(encoded) = serde_json::to_string(&item) {
+                    encoded.hash(&mut hasher);
+                } else {
+                    of_fan_id.hash(&mut hasher);
+                }
+                let hash = hasher.finish();
+                let key = (model_id.to_owned(), of_fan_id.clone());
+                if let Some((prev_hash, seen_at)) = seen.get(&key) {
+                    if *prev_hash == hash && seen_at.elapsed() < SEEN_FANS_TTL {
+                        continue;
+                    }
+                }
+                pending.push((of_fan_id.clone(), hash, item));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
 
-        for chunk in rpc_items.chunks(200) {
+        for chunk in pending.chunks(200) {
+            let chunk_items: Vec<&Value> = chunk.iter().map(|(_, _, item)| item).collect();
             let req = self
                 .request(Method::POST, "rpc/upsert_fans_batch")?
                 .json(&json!({
                     "p_model_id": model_id,
-                    "p_items": chunk,
+                    "p_items": chunk_items,
                 }));
             match self.send_empty(req).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    let now = Instant::now();
+                    let mut seen = self
+                        .seen_fans
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if seen.len() + chunk.len() > SEEN_FANS_MAX {
+                        seen.retain(|_, (_, ts)| ts.elapsed() < SEEN_FANS_TTL);
+                        if seen.len() + chunk.len() > SEEN_FANS_MAX {
+                            seen.clear();
+                        }
+                    }
+                    for (fan_id, hash, _) in chunk {
+                        seen.insert((model_id.to_owned(), fan_id.clone()), (*hash, now));
+                    }
+                }
                 Err(err) if is_missing_rpc(&err) => {
                     let now = utc_now();
                     let fallback_rows: Vec<Value> = by_id
@@ -1244,6 +1369,17 @@ impl SupabaseStore {
                             .query(&[("on_conflict", "model_id,of_fan_id")])
                             .json(&fb_chunk);
                         self.send_empty(fb_req).await?;
+                    }
+                    let inserted_at = Instant::now();
+                    let mut seen = self
+                        .seen_fans
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if seen.len() + pending.len() > SEEN_FANS_MAX {
+                        seen.clear();
+                    }
+                    for (fan_id, hash, _) in &pending {
+                        seen.insert((model_id.to_owned(), fan_id.clone()), (*hash, inserted_at));
                     }
                     break;
                 }
@@ -1314,43 +1450,8 @@ impl SupabaseStore {
             return Ok((EarningStats { upserted: 0, linked: 0 }, Vec::new()));
         }
 
-        // Skip the pre-check SELECT for pure chart batches.
-        let has_non_chart = unique
-            .iter()
-            .any(|item| !item.of_transaction_id.starts_with("chart:"));
-        let mut existing_ids = HashSet::new();
-        if has_non_chart {
-            let non_chart: Vec<&EarningDraft> = unique
-                .iter()
-                .filter(|item| !item.of_transaction_id.starts_with("chart:"))
-                .collect();
-            for chunk in non_chart.chunks(100) {
-                let filter_list = chunk
-                    .iter()
-                    .map(|item| format!("\"{}\"", item.of_transaction_id.replace('"', "")))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let req = self.request(Method::GET, "model_transactions")?.query(&[
-                    ("select", "of_transaction_id".to_owned()),
-                    ("of_transaction_id", format!("in.({filter_list})")),
-                ]);
-                let rows: Vec<Value> = self.send_json(req).await?;
-                for row in rows {
-                    if let Some(id) = row.get("of_transaction_id").and_then(Value::as_str) {
-                        existing_ids.insert(id.to_owned());
-                    }
-                }
-            }
-        }
-
-        let mut newly_inserted = Vec::new();
         let mut payload = Vec::with_capacity(unique.len());
         for draft in &unique {
-            if !draft.of_transaction_id.starts_with("chart:")
-                && !existing_ids.contains(&draft.of_transaction_id)
-            {
-                newly_inserted.push(draft.clone());
-            }
             let created_at =
                 normalize_timestamp_rfc3339(&draft.created_at).unwrap_or_else(utc_now);
             payload.push(json!({
@@ -1365,14 +1466,83 @@ impl SupabaseStore {
             }));
         }
 
+        let mut inserted_ids = HashSet::new();
+        let mut used_fallback = false;
         for chunk in payload.chunks(250) {
-            let req = self
-                .request(Method::POST, "model_transactions")?
-                .header("Prefer", "resolution=merge-duplicates,return=minimal")
-                .query(&[("on_conflict", "of_transaction_id")])
-                .json(&chunk);
-            self.send_empty(req).await?;
+            let rpc_req = self
+                .request(Method::POST, "rpc/upsert_model_transactions_batch")?
+                .json(&json!({
+                    "p_model_id": model_id,
+                    "p_items": chunk,
+                }));
+            match self.send_json::<Vec<Value>>(rpc_req).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(id) = row.get("of_transaction_id").and_then(Value::as_str) {
+                            inserted_ids.insert(id.to_owned());
+                        }
+                    }
+                }
+                Err(err) if is_missing_rpc(&err) => {
+                    used_fallback = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
+
+        let newly_inserted: Vec<EarningDraft> = if used_fallback {
+            let has_non_chart = unique
+                .iter()
+                .any(|item| !item.of_transaction_id.starts_with("chart:"));
+            let mut existing_ids = HashSet::new();
+            if has_non_chart {
+                let non_chart: Vec<&EarningDraft> = unique
+                    .iter()
+                    .filter(|item| !item.of_transaction_id.starts_with("chart:"))
+                    .collect();
+                for chunk in non_chart.chunks(100) {
+                    let filter_list = chunk
+                        .iter()
+                        .map(|item| format!("\"{}\"", item.of_transaction_id.replace('"', "")))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let req = self.request(Method::GET, "model_transactions")?.query(&[
+                        ("select", "of_transaction_id".to_owned()),
+                        ("of_transaction_id", format!("in.({filter_list})")),
+                    ]);
+                    let rows: Vec<Value> = self.send_json(req).await?;
+                    for row in rows {
+                        if let Some(id) = row.get("of_transaction_id").and_then(Value::as_str) {
+                            existing_ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            for chunk in payload.chunks(250) {
+                let req = self
+                    .request(Method::POST, "model_transactions")?
+                    .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                    .query(&[("on_conflict", "of_transaction_id")])
+                    .json(&chunk);
+                self.send_empty(req).await?;
+            }
+            unique
+                .iter()
+                .filter(|draft| {
+                    !draft.of_transaction_id.starts_with("chart:")
+                        && !existing_ids.contains(&draft.of_transaction_id)
+                })
+                .cloned()
+                .collect()
+        } else {
+            unique
+                .iter()
+                .filter(|draft| inserted_ids.contains(&draft.of_transaction_id))
+                .cloned()
+                .collect()
+        };
+
         if unique.iter().any(|item| {
             item.fan_of_id
                 .as_deref()
@@ -1446,63 +1616,118 @@ impl SupabaseStore {
             dedup.insert(item.1.clone(), item);
         }
 
-        let msg_ids: Vec<&String> = dedup.keys().collect();
-        let mut existing_map: HashMap<String, bool> = HashMap::new();
-        for chunk in msg_ids.chunks(100) {
-            let filter_list = chunk
-                .iter()
-                .map(|id| format!("\"{}\"", id.replace('"', "")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let check = self.request(Method::GET, "ppv_timeline")?.query(&[
-                ("select", "of_message_id,purchased".to_owned()),
-                ("model_id", format!("eq.{model_id}")),
-                ("of_message_id", format!("in.({filter_list})")),
-            ]);
-            let rows: Vec<Value> = self.send_json(check).await?;
-            for row in rows {
-                if let Some(msg_id) = row.get("of_message_id").and_then(Value::as_str) {
-                    let prev_purchased = row
-                        .get("purchased")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    existing_map.insert(msg_id.to_owned(), prev_purchased);
+        let rpc_items: Vec<Value> = dedup
+            .iter()
+            .map(|(msg_id, (fan_id, _, price, purchased, created_at))| {
+                let created_norm = normalize_timestamp_rfc3339(created_at).unwrap_or_else(utc_now);
+                json!({
+                    "of_fan_id": fan_id,
+                    "of_message_id": msg_id,
+                    "price": round2(*price),
+                    "purchased": *purchased,
+                    "created_at": created_norm,
+                })
+            })
+            .collect();
+
+        let mut results = HashMap::with_capacity(dedup.len());
+        let mut used_fallback = false;
+        for chunk in rpc_items.chunks(200) {
+            let rpc_req = self
+                .request(Method::POST, "rpc/upsert_ppv_timeline_batch")?
+                .json(&json!({
+                    "p_model_id": model_id,
+                    "p_items": chunk,
+                }));
+            match self.send_json::<Vec<Value>>(rpc_req).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(msg_id) = row.get("of_message_id").and_then(Value::as_str) {
+                            let existed = row
+                                .get("existed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let prev_purchased = row
+                                .get("prev_purchased")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            results.insert(
+                                msg_id.to_owned(),
+                                PpvUpsertResult {
+                                    existed,
+                                    prev_purchased,
+                                },
+                            );
+                        }
+                    }
                 }
+                Err(err) if is_missing_rpc(&err) => {
+                    used_fallback = true;
+                    break;
+                }
+                Err(err) => return Err(err),
             }
         }
 
-        let mut results = HashMap::with_capacity(dedup.len());
-        let mut payload = Vec::with_capacity(dedup.len());
-        for (msg_id, (fan_id, _, price, purchased, created_at)) in &dedup {
-            let prev = existing_map.get(msg_id).copied();
-            let existed = prev.is_some();
-            let prev_purchased = prev.unwrap_or(false);
-            let next_purchased = prev_purchased || *purchased;
-            let created_norm = normalize_timestamp_rfc3339(created_at).unwrap_or_else(utc_now);
-            payload.push(json!({
-                "model_id": model_id,
-                "of_fan_id": fan_id,
-                "of_message_id": msg_id,
-                "price": round2(*price),
-                "purchased": next_purchased,
-                "created_at": created_norm,
-            }));
-            results.insert(
-                msg_id.clone(),
-                PpvUpsertResult {
-                    existed,
-                    prev_purchased,
-                },
-            );
-        }
+        if used_fallback {
+            results.clear();
+            let msg_ids: Vec<&String> = dedup.keys().collect();
+            let mut existing_map: HashMap<String, bool> = HashMap::new();
+            for chunk in msg_ids.chunks(100) {
+                let filter_list = chunk
+                    .iter()
+                    .map(|id| format!("\"{}\"", id.replace('"', "")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let check = self.request(Method::GET, "ppv_timeline")?.query(&[
+                    ("select", "of_message_id,purchased".to_owned()),
+                    ("model_id", format!("eq.{model_id}")),
+                    ("of_message_id", format!("in.({filter_list})")),
+                ]);
+                let rows: Vec<Value> = self.send_json(check).await?;
+                for row in rows {
+                    if let Some(msg_id) = row.get("of_message_id").and_then(Value::as_str) {
+                        let prev_purchased = row
+                            .get("purchased")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        existing_map.insert(msg_id.to_owned(), prev_purchased);
+                    }
+                }
+            }
 
-        for chunk in payload.chunks(200) {
-            let req = self
-                .request(Method::POST, "ppv_timeline")?
-                .header("Prefer", "resolution=merge-duplicates,return=minimal")
-                .query(&[("on_conflict", "model_id,of_message_id")])
-                .json(&chunk);
-            self.send_empty(req).await?;
+            let mut payload = Vec::with_capacity(dedup.len());
+            for (msg_id, (fan_id, _, price, purchased, created_at)) in &dedup {
+                let prev = existing_map.get(msg_id).copied();
+                let existed = prev.is_some();
+                let prev_purchased = prev.unwrap_or(false);
+                let next_purchased = prev_purchased || *purchased;
+                let created_norm = normalize_timestamp_rfc3339(created_at).unwrap_or_else(utc_now);
+                payload.push(json!({
+                    "model_id": model_id,
+                    "of_fan_id": fan_id,
+                    "of_message_id": msg_id,
+                    "price": round2(*price),
+                    "purchased": next_purchased,
+                    "created_at": created_norm,
+                }));
+                results.insert(
+                    msg_id.clone(),
+                    PpvUpsertResult {
+                        existed,
+                        prev_purchased,
+                    },
+                );
+            }
+
+            for chunk in payload.chunks(200) {
+                let req = self
+                    .request(Method::POST, "ppv_timeline")?
+                    .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                    .query(&[("on_conflict", "model_id,of_message_id")])
+                    .json(&chunk);
+                self.send_empty(req).await?;
+            }
         }
         let _ = self.refresh_fan_spend_peaks(model_id).await;
 
@@ -1598,42 +1823,106 @@ impl SupabaseStore {
             .filter(|id| !id.is_empty())
     }
 
+    pub async fn list_script_sends(
+        &self,
+        model_id: &str,
+        fan_platform_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mid = model_id.trim();
+        let fan_id = fan_platform_id.trim().trim_start_matches(['u', 'U']);
+        if mid.is_empty() || fan_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sends_req = self.request(Method::GET, "script_sends")?.query(&[
+            ("select", "script_id"),
+            ("model_id", &format!("eq.{mid}")),
+            ("fan_platform_id", &format!("eq.{fan_id}")),
+        ]);
+        let rows: Vec<ScriptSendRow> = self.send_json(sends_req).await?;
+        Ok(rows.into_iter().map(|row| row.script_id).collect())
+    }
+
     pub async fn list_scripts_bundle(
         &self,
         model_id: Option<&str>,
         fan_platform_id: Option<&str>,
     ) -> Result<ScriptsBundle, DbError> {
         let model_filter = model_id.map(str::trim).filter(|value| !value.is_empty());
-        let mut folders_req = self.request(Method::GET, "script_folders")?.query(&[
-            ("select", "id,name,model_id,position,created_at,updated_at"),
-            ("order", "position.asc,created_at.asc"),
-        ]);
-        if let Some(mid) = model_filter {
-            folders_req = folders_req.query(&[("or", format!("(model_id.is.null,model_id.eq.{mid})"))]);
-        }
-        let folders: Vec<ScriptFolder> = self.send_json(folders_req).await?;
+        let cache_key = model_filter.unwrap_or("__all__").to_owned();
 
-        let folder_ids: HashSet<String> = folders.iter().map(|folder| folder.id.clone()).collect();
-        let scripts_req = self.request(Method::GET, "scripts")?.query(&[
-            ("select", "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at"),
-            ("order", "position.asc,created_at.asc"),
-        ]);
-        let all_scripts: Vec<ScriptItem> = self.send_json(scripts_req).await?;
-        let scripts: Vec<ScriptItem> = if let Some(mid) = model_filter {
-            all_scripts
-                .into_iter()
-                .filter(|item| {
-                    if !folder_ids.contains(&item.folder_id) {
-                        return false;
-                    }
-                    if !item.media_items.is_empty() {
-                        return item.model_id.as_deref() == Some(mid);
-                    }
-                    item.model_id.is_none() || item.model_id.as_deref() == Some(mid)
-                })
-                .collect()
+        let cached_pair = self
+            .scripts_cache
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&cache_key)
+            .and_then(|(fetched_at, folders, scripts)| {
+                if fetched_at.elapsed() < SCRIPTS_CACHE_TTL {
+                    Some((folders.clone(), scripts.clone()))
+                } else {
+                    None
+                }
+            });
+
+        let (folders, scripts) = if let Some(pair) = cached_pair {
+            pair
         } else {
-            all_scripts
+            let mut folders_req = self.request(Method::GET, "script_folders")?.query(&[
+                ("select", "id,name,model_id,position,created_at,updated_at"),
+                ("order", "position.asc,created_at.asc"),
+            ]);
+            if let Some(mid) = model_filter {
+                folders_req = folders_req
+                    .query(&[("or", format!("(model_id.is.null,model_id.eq.{mid})"))]);
+            }
+            let folders: Vec<ScriptFolder> = self.send_json(folders_req).await?;
+
+            let scripts: Vec<ScriptItem> = if let Some(mid) = model_filter {
+                if folders.is_empty() {
+                    Vec::new()
+                } else {
+                    let folder_list = folders
+                        .iter()
+                        .map(|f| format!("\"{}\"", f.id.replace('"', "")))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let scripts_req = self.request(Method::GET, "scripts")?.query(&[
+                        (
+                            "select",
+                            "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at"
+                                .to_owned(),
+                        ),
+                        ("order", "position.asc,created_at.asc".to_owned()),
+                        ("folder_id", format!("in.({folder_list})")),
+                        ("or", format!("(model_id.is.null,model_id.eq.{mid})")),
+                    ]);
+                    let filtered_scripts: Vec<ScriptItem> = self.send_json(scripts_req).await?;
+                    filtered_scripts
+                        .into_iter()
+                        .filter(|item| {
+                            if !item.media_items.is_empty() {
+                                item.model_id.as_deref() == Some(mid)
+                            } else {
+                                item.model_id.is_none() || item.model_id.as_deref() == Some(mid)
+                            }
+                        })
+                        .collect()
+                }
+            } else {
+                let scripts_req = self.request(Method::GET, "scripts")?.query(&[
+                    (
+                        "select",
+                        "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at",
+                    ),
+                    ("order", "position.asc,created_at.asc"),
+                ]);
+                self.send_json(scripts_req).await?
+            };
+
+            self.scripts_cache
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(cache_key, (Instant::now(), folders.clone(), scripts.clone()));
+            (folders, scripts)
         };
 
         let mut sent_script_ids = Vec::new();
@@ -1643,13 +1932,8 @@ impl SupabaseStore {
                 .map(|value| value.trim().trim_start_matches(['u', 'U']))
                 .filter(|value| !value.is_empty()),
         ) {
-            let sends_req = self.request(Method::GET, "script_sends")?.query(&[
-                ("select", "script_id"),
-                ("model_id", &format!("eq.{mid}")),
-                ("fan_platform_id", &format!("eq.{fan_id}")),
-            ]);
-            if let Ok(rows) = self.send_json::<Vec<ScriptSendRow>>(sends_req).await {
-                sent_script_ids = rows.into_iter().map(|row| row.script_id).collect();
+            if let Ok(ids) = self.list_script_sends(mid, fan_id).await {
+                sent_script_ids = ids;
             }
         }
 
@@ -1682,11 +1966,15 @@ impl SupabaseStore {
         let req = self
             .request(Method::POST, "script_folders")?
             .header("Prefer", "return=representation")
+            .query(&[("select", "id,name,model_id,position,created_at,updated_at")])
             .json(&payload);
         let rows: Vec<ScriptFolder> = self.send_json(req).await?;
-        rows.into_iter()
+        let created = rows
+            .into_iter()
             .next()
-            .ok_or_else(|| DbError::Http("No se pudo crear la carpeta".to_owned()))
+            .ok_or_else(|| DbError::Http("No se pudo crear la carpeta".to_owned()))?;
+        self.invalidate_scripts_cache();
+        Ok(created)
     }
 
     pub async fn update_script_folder(
@@ -1702,7 +1990,10 @@ impl SupabaseStore {
         let clean_model = model_id.map(str::trim).filter(|value| !value.is_empty());
         let req = self
             .request(Method::PATCH, "script_folders")?
-            .query(&[("id", &format!("eq.{}", id.trim()))])
+            .query(&[
+                ("id", format!("eq.{}", id.trim())),
+                ("select", "id,name,model_id,position,created_at,updated_at".to_owned()),
+            ])
             .header("Prefer", "return=representation")
             .json(&json!({
                 "name": trimmed,
@@ -1710,16 +2001,21 @@ impl SupabaseStore {
                 "updated_at": utc_now(),
             }));
         let rows: Vec<ScriptFolder> = self.send_json(req).await?;
-        rows.into_iter()
+        let updated = rows
+            .into_iter()
             .next()
-            .ok_or_else(|| DbError::NotFound("Carpeta no encontrada".to_owned()))
+            .ok_or_else(|| DbError::NotFound("Carpeta no encontrada".to_owned()))?;
+        self.invalidate_scripts_cache();
+        Ok(updated)
     }
 
     pub async fn delete_script_folder(&self, id: &str) -> Result<(), DbError> {
         let req = self
             .request(Method::DELETE, "script_folders")?
             .query(&[("id", &format!("eq.{}", id.trim()))]);
-        self.send_empty(req).await
+        self.send_empty(req).await?;
+        self.invalidate_scripts_cache();
+        Ok(())
     }
 
     async fn get_script_folder(&self, id: &str) -> Result<Option<ScriptFolder>, DbError> {
@@ -1880,11 +2176,18 @@ impl SupabaseStore {
         let req = self
             .request(Method::POST, "scripts")?
             .header("Prefer", "return=representation")
+            .query(&[(
+                "select",
+                "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at",
+            )])
             .json(&payload);
         let rows: Vec<ScriptItem> = self.send_json(req).await?;
-        rows.into_iter()
+        let created = rows
+            .into_iter()
             .next()
-            .ok_or_else(|| DbError::Http("No se pudo crear el script".to_owned()))
+            .ok_or_else(|| DbError::Http("No se pudo crear el script".to_owned()))?;
+        self.invalidate_scripts_cache();
+        Ok(created)
     }
 
     pub async fn update_script_item(
@@ -1916,7 +2219,14 @@ impl SupabaseStore {
             .await?;
         let req = self
             .request(Method::PATCH, "scripts")?
-            .query(&[("id", &format!("eq.{}", id.trim()))])
+            .query(&[
+                ("id", format!("eq.{}", id.trim())),
+                (
+                    "select",
+                    "id,folder_id,model_id,title,body,price,media_items,position,created_at,updated_at"
+                        .to_owned(),
+                ),
+            ])
             .header("Prefer", "return=representation")
             .json(&json!({
                 "folder_id": clean_folder,
@@ -1928,16 +2238,21 @@ impl SupabaseStore {
                 "updated_at": utc_now(),
             }));
         let rows: Vec<ScriptItem> = self.send_json(req).await?;
-        rows.into_iter()
+        let updated = rows
+            .into_iter()
             .next()
-            .ok_or_else(|| DbError::NotFound("Script no encontrado".to_owned()))
+            .ok_or_else(|| DbError::NotFound("Script no encontrado".to_owned()))?;
+        self.invalidate_scripts_cache();
+        Ok(updated)
     }
 
     pub async fn delete_script_item(&self, id: &str) -> Result<(), DbError> {
         let req = self
             .request(Method::DELETE, "scripts")?
             .query(&[("id", &format!("eq.{}", id.trim()))]);
-        self.send_empty(req).await
+        self.send_empty(req).await?;
+        self.invalidate_scripts_cache();
+        Ok(())
     }
 
     pub async fn mark_script_sent(
@@ -1983,6 +2298,18 @@ fn sale_record_suppressed(err: &DbError) -> bool {
                 || lower.contains("solo los chatters")
         }
         DbError::NotFound(_) => false,
+    }
+}
+
+pub fn is_forbidden_error(err: &DbError) -> bool {
+    match err {
+        DbError::Http(msg) | DbError::Invalid(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("not allowed")
+                || lower.contains("forbidden")
+                || lower.contains("cuenta no disponible")
+        }
+        _ => false,
     }
 }
 

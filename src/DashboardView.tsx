@@ -28,6 +28,7 @@ import {
 import {
   dashboardWindow,
   deleteShift,
+  invalidateDashboardCache,
   loadDashboardSnapshot,
   subscribeActiveShifts,
   type DashboardSnapshot,
@@ -82,7 +83,10 @@ export function DashboardView({
   const channels = snapshot?.channelsByBasis[basis] ?? [];
   const fans = snapshot?.fans ?? null;
 
-  useShiftChanged(useCallback(() => setRefresh((current) => current + 1), []));
+  useShiftChanged(useCallback(() => {
+    invalidateDashboardCache();
+    setRefresh((current) => current + 1);
+  }, []));
 
   useEffect(() => {
     let alive = true;
@@ -93,14 +97,21 @@ export function DashboardView({
     const scheduleRefresh = () => {
       if (timer !== undefined) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (alive) setRefresh((current) => current + 1);
-      }, 250);
+        if (!alive) return;
+        invalidateDashboardCache();
+        setRefresh((current) => current + 1);
+      }, 4_000);
     };
     void listen("models-changed", scheduleRefresh).then((unlisten) => {
       if (alive) stopModels = unlisten;
       else unlisten();
     });
-    void listen("cf-notification", scheduleRefresh).then((unlisten) => {
+    void listen<{ eventType?: string }>("cf-notification", (event) => {
+      const eventType = event.payload?.eventType;
+      if (eventType === "purchase" || eventType === "tip") {
+        scheduleRefresh();
+      }
+    }).then((unlisten) => {
       if (alive) stopNotifs = unlisten;
       else unlisten();
     });
@@ -122,15 +133,14 @@ export function DashboardView({
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    loadDashboardSnapshot(range, timeZone)
-      .then(async (next) => {
-        const window = dashboardWindow(range, timeZone);
-        const rankings = await loadChatterRankings(window, timeZone).catch(() => null);
-        return rankings ? { ...next, salesByBasis: rankings } : next;
-      })
-      .then((next) => {
+    const windowBounds = dashboardWindow(range, timeZone);
+    Promise.all([
+      loadDashboardSnapshot(range, timeZone),
+      loadChatterRankings(windowBounds, timeZone).catch(() => null),
+    ])
+      .then(([next, rankings]) => {
         if (!alive) return;
-        setSnapshot(next);
+        setSnapshot(rankings ? { ...next, salesByBasis: rankings } : next);
         setError(null);
       })
       .catch((caught) => {
@@ -149,6 +159,7 @@ export function DashboardView({
     setDeletingId(id);
     try {
       await deleteShift(id);
+      invalidateDashboardCache();
       setPendingDeleteId(null);
       setRefresh((current) => current + 1);
     } catch (caught) {

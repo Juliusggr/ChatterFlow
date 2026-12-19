@@ -69,9 +69,14 @@ export function EmployeeReports({
         if (!alive) return;
         invalidateEmployeeReportCache();
         setRefresh((current) => current + 1);
-      }, 400);
+      }, 4_000);
     };
-    void listen("cf-notification", bump)
+    void listen<{ eventType?: string }>("cf-notification", (event) => {
+      const eventType = event.payload?.eventType;
+      if (eventType === "purchase" || eventType === "tip") {
+        bump();
+      }
+    })
       .then((stop) => {
         if (alive) stops.push(stop);
         else stop();

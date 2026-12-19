@@ -24,6 +24,7 @@ import {
 import {
   currentOperationalDateKey,
   deleteDropperShiftGroup,
+  invalidateDropperReportCache,
   loadDropperReport,
   loadDropperShiftsForDate,
   type DropperModelBreakdown,
@@ -63,8 +64,10 @@ export function DropperReports({
       if (!alive) return;
       if (timer !== undefined) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (alive) setRefresh((current) => current + 1);
-      }, 220);
+        if (!alive) return;
+        invalidateDropperReportCache();
+        setRefresh((current) => current + 1);
+      }, 5_000);
     };
     void listen("dropper-activity-changed", bump)
       .then((stop) => {

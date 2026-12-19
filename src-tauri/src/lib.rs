@@ -73,6 +73,7 @@ pub fn run() {
             commands::can_download_media,
             commands::download_viewer_media,
             commands::prepare_for_update,
+            commands::list_script_sends,
             commands::list_scripts_bundle,
             commands::create_script_folder,
             commands::update_script_folder,

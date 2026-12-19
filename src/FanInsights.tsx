@@ -2,7 +2,14 @@ import { listen } from "@tauri-apps/api/event";
 import { ChevronDown, PanelRightClose, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorMessage, setInsightsOpen } from "./api";
-import { loadFanNote, loadFanSpend, saveFanNote, subscribeFanNote, type FanSpendBreakdown } from "./agency";
+import {
+  invalidateFanSpend,
+  loadFanNote,
+  loadFanSpend,
+  saveFanNote,
+  subscribeFanNote,
+  type FanSpendBreakdown,
+} from "./agency";
 
 type InsightsTab = "insights" | "sales" | "notes";
 
@@ -80,10 +87,35 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
 
   useEffect(() => {
     if (!modelId || !ofFanId) return;
-    return subscribeFanNote(modelId, ofFanId, (remote) => {
+    let alive = true;
+    const stop = subscribeFanNote(modelId, ofFanId, (remote) => {
       if (dirtyRef.current) return; // never overwrite text the user is still typing
       setNotes(remote);
     });
+    let stopInsights = () => {};
+    void listen<{ modelId?: string; ofFanId?: string }>("fan-insights-changed", (event) => {
+      const payload = event.payload;
+      if (!payload?.modelId || !payload?.ofFanId) return;
+      invalidateFanSpend(payload.modelId, payload.ofFanId);
+      if (!alive || payload.modelId !== modelId || payload.ofFanId !== ofFanId) return;
+      void loadFanSpend(modelId, ofFanId)
+        .then((next) => {
+          if (!alive) return;
+          if (next && (next.totalSpendGross > 0 || next.totalEarnedNet > 0 || next.lastSpendAt)) setSpend(next);
+          else setSpend(null);
+        })
+        .catch(() => undefined);
+    })
+      .then((unlisten) => {
+        if (alive) stopInsights = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      stop();
+      stopInsights();
+    };
   }, [modelId, ofFanId]);
 
   useEffect(() => {

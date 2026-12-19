@@ -1,4 +1,5 @@
-import type { EarningsBasis, FanCounts } from "./api";
+import { getModels, type EarningsBasis, type FanCounts } from "./api";
+import { cachedQuery, clearAllCaches, invalidateCache } from "./cache";
 import { addZonedDays, DEFAULT_TIME_ZONE, zonedDate, zonedParts } from "./reports/timeZone";
 import {
   defaultShiftTemplates,
@@ -77,7 +78,7 @@ export type DashboardSnapshot = {
 };
 
 const WEEKDAY_BY_INDEX: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-const PROFILE_CACHE_TTL_MS = 60_000;
+const PROFILE_CACHE_TTL_MS = 15 * 60_000;
 
 /** Hard start cutoffs (America/Caracas UTC-4): no dropper data <= 2026-11-25, no chatter data <= 2026-11-26. */
 export const DROPPER_MIN_CARACAS_ISO = "2026-11-26T04:00:00.000Z";
@@ -111,6 +112,7 @@ supabase.auth.onAuthStateChange((event, session) => {
     cachedProfileUserId = null;
     cachedProfileAt = 0;
     inFlightProfile = null;
+    clearAllCaches();
   }
 });
 
@@ -158,6 +160,7 @@ export async function signOut(): Promise<void> {
   cachedProfileUserId = null;
   cachedProfileAt = 0;
   inFlightProfile = null;
+  clearAllCaches();
   const { error } = await supabase.auth.signOut();
   if (error) throw error;
 }
@@ -206,60 +209,71 @@ export async function loadMyProfile(force = false): Promise<AgencyProfile | null
   }
 }
 
+function invalidateEmployeeRelatedCaches(): void {
+  invalidateCache("employees:");
+  invalidateCache("reports:active-role:");
+  invalidateCache("reports:schedules:");
+  invalidateCache("reports:assigned:");
+  invalidateCache("reports:dropper-accounts:");
+  invalidateCache("fans:counts");
+  invalidateCache("dashboard:");
+}
+
 export async function listEmployees(): Promise<AgencyEmployee[]> {
-  await autoCheckoutExpiredShifts();
-  const [
-    { data: profiles, error },
-    { data: schedules, error: scheduleError },
-    { data: shifts, error: shiftError },
-    { data: assignments, error: assignmentError },
-  ] = await Promise.all([
-    supabase.from("profiles").select("id,username,full_name,role,is_active").order("full_name"),
-    supabase.from("schedules").select("user_id,day_of_week,start_time,end_time"),
-    supabase.from("shifts").select("user_id,clock_in").eq("status", "active"),
-    supabase.from("model_assignments").select("user_id,model_id"),
-  ]);
-  if (error) throw error;
-  if (scheduleError) throw scheduleError;
-  if (shiftError) throw shiftError;
-  if (assignmentError) throw assignmentError;
+  return cachedQuery("employees:list", 2 * 60_000, async () => {
+    const [
+      { data: profiles, error },
+      { data: schedules, error: scheduleError },
+      { data: shifts, error: shiftError },
+      { data: assignments, error: assignmentError },
+    ] = await Promise.all([
+      supabase.from("profiles").select("id,username,full_name,role,is_active").order("full_name"),
+      supabase.from("schedules").select("user_id,day_of_week,start_time,end_time"),
+      supabase.from("shifts").select("user_id,clock_in").eq("status", "active"),
+      supabase.from("model_assignments").select("user_id,model_id"),
+    ]);
+    if (error) throw error;
+    if (scheduleError) throw scheduleError;
+    if (shiftError) throw shiftError;
+    if (assignmentError) throw assignmentError;
 
-  const activeByUser = new Map((shifts ?? []).map((row) => [row.user_id as string, row.clock_in as string]));
-  const daysByUser = new Map<string, ScheduleDay[]>();
-  for (const row of schedules ?? []) {
-    const userId = row.user_id as string;
-    const days = daysByUser.get(userId) ?? blankDays();
-    const index = Number(row.day_of_week);
-    if (index >= 0 && index < days.length) {
-      days[index] = {
-        day: WEEKDAY_BY_INDEX[index],
-        enabled: true,
-        start: String(row.start_time).slice(0, 5),
-        end: String(row.end_time).slice(0, 5),
-      };
+    const activeByUser = new Map((shifts ?? []).map((row) => [row.user_id as string, row.clock_in as string]));
+    const daysByUser = new Map<string, ScheduleDay[]>();
+    for (const row of schedules ?? []) {
+      const userId = row.user_id as string;
+      const days = daysByUser.get(userId) ?? blankDays();
+      const index = Number(row.day_of_week);
+      if (index >= 0 && index < days.length) {
+        days[index] = {
+          day: WEEKDAY_BY_INDEX[index],
+          enabled: true,
+          start: String(row.start_time).slice(0, 5),
+          end: String(row.end_time).slice(0, 5),
+        };
+      }
+      daysByUser.set(userId, days);
     }
-    daysByUser.set(userId, days);
-  }
-  const modelsByUser = new Map<string, string[]>();
-  for (const row of assignments ?? []) {
-    const modelId = row.model_id as string;
-    if (!modelId) continue;
-    const list = modelsByUser.get(row.user_id as string) ?? [];
-    list.push(modelId);
-    modelsByUser.set(row.user_id as string, list);
-  }
+    const modelsByUser = new Map<string, string[]>();
+    for (const row of assignments ?? []) {
+      const modelId = row.model_id as string;
+      if (!modelId) continue;
+      const list = modelsByUser.get(row.user_id as string) ?? [];
+      list.push(modelId);
+      modelsByUser.set(row.user_id as string, list);
+    }
 
-  return (profiles ?? []).map((profile) => ({
-    id: profile.id as string,
-    username: profile.username as string,
-    name: (profile.full_name as string) || (profile.username as string),
-    role: profile.role as AgencyRole,
-    is_active: Boolean(profile.is_active),
-    is_clocked_in: activeByUser.has(profile.id as string),
-    last_clock_in: activeByUser.get(profile.id as string) ?? null,
-    days: daysByUser.get(profile.id as string) ?? blankDays(),
-    modelIds: modelsByUser.get(profile.id as string) ?? [],
-  }));
+    return (profiles ?? []).map((profile) => ({
+      id: profile.id as string,
+      username: profile.username as string,
+      name: (profile.full_name as string) || (profile.username as string),
+      role: profile.role as AgencyRole,
+      is_active: Boolean(profile.is_active),
+      is_clocked_in: activeByUser.has(profile.id as string),
+      last_clock_in: activeByUser.get(profile.id as string) ?? null,
+      days: daysByUser.get(profile.id as string) ?? blankDays(),
+      modelIds: modelsByUser.get(profile.id as string) ?? [],
+    }));
+  });
 }
 
 function blankDays(): ScheduleDay[] {
@@ -345,6 +359,7 @@ export async function saveEmployee(input: EmployeeInput): Promise<void> {
     }
   }
   if (userId === cachedProfileUserId) cachedProfileAt = 0;
+  invalidateEmployeeRelatedCaches();
 }
 
 async function saveScheduleAndAssignments(userId: string, input: EmployeeInput): Promise<void> {
@@ -477,6 +492,7 @@ export async function setEmployeeActive(id: string, isActive: boolean): Promise<
   });
   if (!error) {
     if (id === cachedProfileUserId) cachedProfileAt = 0;
+    invalidateEmployeeRelatedCaches();
     return;
   }
   if (!isMissingRpcError(error.message)) {
@@ -491,6 +507,7 @@ export async function setEmployeeActive(id: string, isActive: boolean): Promise<
     role: employee.role,
     isActive,
   });
+  invalidateEmployeeRelatedCaches();
 }
 
 export async function deactivateEmployee(id: string): Promise<void> {
@@ -503,6 +520,7 @@ export async function deleteEmployee(id: string): Promise<void> {
   });
   if (!error) {
     if (id === cachedProfileUserId) cachedProfileAt = 0;
+    invalidateEmployeeRelatedCaches();
     return;
   }
   if (!isMissingRpcError(error.message)) {
@@ -616,35 +634,37 @@ function validateGracePair(role: ShiftRole, graceBeforeMinutes: number, graceAft
 }
 
 export async function listShiftTemplates(): Promise<ShiftTemplatesResult> {
-  const { data, error } = await supabase
-    .from("shift_templates")
-    .select("id,role,name,start_time,end_time,grace_before_minutes,grace_after_minutes");
-  if (error) {
-    if (isMissingTableError(error)) {
-      return { templates: defaultShiftTemplates(), persisted: false, graceSupported: false };
+  return cachedQuery("shift-templates:list", 10 * 60_000, async () => {
+    const { data, error } = await supabase
+      .from("shift_templates")
+      .select("id,role,name,start_time,end_time,grace_before_minutes,grace_after_minutes");
+    if (error) {
+      if (isMissingTableError(error)) {
+        return { templates: defaultShiftTemplates(), persisted: false, graceSupported: false };
+      }
+      if (isMissingColumnError(error)) {
+        const legacy = await supabase
+          .from("shift_templates")
+          .select("id,role,name,start_time,end_time");
+        if (legacy.error) throw new Error(legacy.error.message);
+        const templates = sortShiftTemplates(
+          ((legacy.data ?? []) as ShiftTemplateRow[])
+            .filter((row) => row.role === "chatter" || row.role === "dropper")
+            .map((row) => rowToShiftTemplate(row, true))
+            .filter((item) => item.start && item.end && item.start !== item.end),
+        );
+        return { templates, persisted: true, graceSupported: false };
+      }
+      throw new Error(error.message);
     }
-    if (isMissingColumnError(error)) {
-      const legacy = await supabase
-        .from("shift_templates")
-        .select("id,role,name,start_time,end_time");
-      if (legacy.error) throw new Error(legacy.error.message);
-      const templates = sortShiftTemplates(
-        ((legacy.data ?? []) as ShiftTemplateRow[])
-          .filter((row) => row.role === "chatter" || row.role === "dropper")
-          .map((row) => rowToShiftTemplate(row, true))
-          .filter((item) => item.start && item.end && item.start !== item.end),
-      );
-      return { templates, persisted: true, graceSupported: false };
-    }
-    throw new Error(error.message);
-  }
-  const templates = sortShiftTemplates(
-    ((data ?? []) as ShiftTemplateRow[])
-      .filter((row) => row.role === "chatter" || row.role === "dropper")
-      .map((row) => rowToShiftTemplate(row))
-      .filter((item) => item.start && item.end && item.start !== item.end),
-  );
-  return { templates, persisted: true, graceSupported: true };
+    const templates = sortShiftTemplates(
+      ((data ?? []) as ShiftTemplateRow[])
+        .filter((row) => row.role === "chatter" || row.role === "dropper")
+        .map((row) => rowToShiftTemplate(row))
+        .filter((item) => item.start && item.end && item.start !== item.end),
+    );
+    return { templates, persisted: true, graceSupported: true };
+  });
 }
 
 export async function createShiftTemplate(input: {
@@ -682,6 +702,8 @@ export async function createShiftTemplate(input: {
     }
     throw new Error(error.message);
   }
+  invalidateCache("shift-templates:");
+  invalidateCache("reports:schedules:");
   return rowToShiftTemplate(data as ShiftTemplateRow);
 }
 
@@ -718,6 +740,8 @@ export async function updateShiftTemplate(input: {
     }
     throw new Error(error.message);
   }
+  invalidateCache("shift-templates:");
+  invalidateCache("reports:schedules:");
   return typeof data === "number" ? data : Number(data) || 0;
 }
 
@@ -727,6 +751,8 @@ export async function deleteShiftTemplate(id: string): Promise<void> {
     if (isMissingRpcError(error.message)) throw new Error(SHIFT_TEMPLATES_MIGRATION_HINT);
     throw new Error(error.message);
   }
+  invalidateCache("shift-templates:");
+  invalidateCache("reports:schedules:");
 }
 
 export function subscribeShiftTemplates(onChange: () => void): () => void {
@@ -790,11 +816,15 @@ function rememberLocalDismissedShift(entry: LocalDismissedShift): void {
 export async function clockIn(): Promise<void> {
   const { error } = await supabase.rpc("clock_in");
   if (error) throw new Error(error.message);
+  invalidateCache("employees:");
+  invalidateCache("dashboard:");
 }
 
 export async function clockOut(): Promise<void> {
   const { error } = await supabase.rpc("clock_out");
   if (error) throw new Error(error.message);
+  invalidateCache("employees:");
+  invalidateCache("dashboard:");
 }
 
 export async function autoCheckoutExpiredShifts(): Promise<number> {
@@ -881,7 +911,10 @@ export async function deleteShift(
         windowStart: opts.shiftStart ?? null,
         windowEnd: opts.shiftEnd ?? new Date().toISOString(),
       });
+      invalidateCache("reports:dismissed:");
     }
+    invalidateCache("employees:");
+    invalidateCache("dashboard:");
     return;
   }
 
@@ -943,12 +976,25 @@ export function subscribeMyAssignments(onChange: () => void): () => void {
   };
 }
 
+export function subscribeShiftStatus(userId: string, onChange: () => void): () => void {
+  const channel = supabase
+    .channel(`my-shift-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "shifts", filter: `user_id=eq.${userId}` },
+      () => onChange(),
+    )
+    .subscribe();
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
 export function subscribeActiveShifts(onChange: () => void): () => void {
   const channel = supabase
     .channel(`shifts-live-${Math.random().toString(36).slice(2, 8)}`)
     .on("postgres_changes", { event: "*", schema: "public", table: "shifts" }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "sales" }, () => onChange())
-    .on("postgres_changes", { event: "*", schema: "public", table: "model_transactions" }, () => onChange())
     .subscribe();
   return () => {
     void supabase.removeChannel(channel);
@@ -959,9 +1005,6 @@ export function subscribeDropperTables(onChange: () => void): () => void {
   const channel = supabase
     .channel(`dropper-live-${Math.random().toString(36).slice(2, 8)}`)
     .on("postgres_changes", { event: "*", schema: "public", table: "shifts" }, () => onChange())
-    .on("postgres_changes", { event: "*", schema: "public", table: "publications" }, () => onChange())
-    .on("postgres_changes", { event: "*", schema: "public", table: "fan_arrivals" }, () => onChange())
-    .on("postgres_changes", { event: "*", schema: "public", table: "dropper_shift_reports" }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "dismissed_dropper_shifts" }, () => onChange())
     .subscribe();
   return () => {
@@ -1004,19 +1047,6 @@ async function listMyShiftsForProfile(profile: AgencyProfile | null, from: strin
   }));
 }
 
-type SaleRow = {
-  modelId: string;
-  fanId: string;
-  employeeId: string;
-  name: string;
-  role: string | null;
-  category: string;
-  sourceId?: string;
-  gross: number;
-  net: number;
-  at: number;
-};
-
 function round2Money(value: number): number {
   return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
 }
@@ -1027,75 +1057,6 @@ function getDashboardTimeZone(): string {
     if (saved && saved.trim()) return saved.trim();
   }
   return DEFAULT_TIME_ZONE;
-}
-
-function normalizeFanId(raw: unknown): string {
-  return String(raw ?? "")
-    .trim()
-    .replace(/^[uU]/, "");
-}
-
-async function listSales(from: string, to: string, timeZone: string): Promise<SaleRow[]> {
-  const chatterMinMs = zonedDate(2026, 11, 27, 0, 0, 0, timeZone).getTime();
-  const minIso = new Date(chatterMinMs).toISOString();
-  const effectiveFrom = new Date(from).getTime() < chatterMinMs ? minIso : from;
-  if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
-  const { data, error } = await supabase
-    .from("sales")
-    .select("model_id,fan_platform_id,employee_id,category,source_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role)")
-    .in("category", ["ppv", "message", "tip"])
-    .gte("recorded_at", effectiveFrom)
-    .lt("recorded_at", to)
-    .order("recorded_at", { ascending: true });
-  if (error) throw error;
-  const raw = (data ?? [])
-    .map((row) => {
-      const profile = firstRelation(row.profiles);
-      const rawCat = typeof row.category === "string" ? row.category.toLowerCase() : "";
-      const category = rawCat === "message" ? "ppv" : rawCat;
-      return {
-        modelId: String(row.model_id ?? ""),
-        fanId: normalizeFanId(row.fan_platform_id),
-        employeeId: (row.employee_id as string | null) ?? "",
-        name: profile?.full_name || profile?.username || "Empleado",
-        role: typeof profile?.role === "string" ? profile.role : null,
-        category,
-        sourceId: typeof row.source_id === "string" ? row.source_id.trim() : "",
-        gross: Number(row.amount_gross),
-        net: Number(row.amount_net),
-        at: new Date(row.recorded_at as string).getTime(),
-      };
-    })
-    .filter(
-      (row) =>
-        Number.isFinite(row.at) &&
-        row.at >= chatterMinMs &&
-        Number.isFinite(row.gross) &&
-        row.gross > 0 &&
-        (row.category === "ppv" || row.category === "tip"),
-    );
-
-  const seenSources = new Set<string>();
-  const deduped: SaleRow[] = [];
-  for (const row of raw) {
-    if (row.sourceId && seenSources.has(row.sourceId)) continue;
-    const windowMs = row.category === "ppv" ? 5 * 60_000 : 2 * 60_000;
-    const dup = deduped.some(
-      (prev) =>
-        prev.modelId === row.modelId &&
-        prev.category === row.category &&
-        Math.abs(prev.gross - row.gross) <= 0.01 &&
-        (!row.fanId || !prev.fanId || row.fanId === prev.fanId) &&
-        Math.abs(row.at - prev.at) < windowMs,
-    );
-    if (dup) {
-      if (row.sourceId) seenSources.add(row.sourceId);
-      continue;
-    }
-    if (row.sourceId) seenSources.add(row.sourceId);
-    deduped.push(row);
-  }
-  return deduped;
 }
 
 export type RevenueBar = {
@@ -1112,133 +1073,63 @@ export type PeriodRevenue = {
   bars: RevenueBar[];
 };
 
-function computeSalesMetrics(
-  sales: SaleRow[],
-  from: string,
-  to: string,
-  timeZone: string,
-): {
-  revenue: PeriodRevenue;
-  salesByBasis: Record<EarningsBasis, EmployeeSaleTotal[]>;
-} {
-  const days = eachZonedDay(from, to, timeZone);
-  const buckets = new Map(days.map((day) => [day.key, { gross: 0, net: 0 }]));
-  const totalsByEmployee = new Map<string, { name: string; gross: number; net: number }>();
-  let gross = 0;
-  let net = 0;
-
-  for (const sale of sales) {
-    const saleGross = Number.isFinite(sale.gross) ? sale.gross : 0;
-    const saleNet = Number.isFinite(sale.net) ? sale.net : 0;
-    gross = round2Money(gross + saleGross);
-    net = round2Money(net + saleNet);
-    const bucket = buckets.get(zonedDayKey(sale.at, timeZone));
-    if (bucket) {
-      bucket.gross = round2Money(bucket.gross + saleGross);
-      bucket.net = round2Money(bucket.net + saleNet);
-    }
-    if (sale.role === "chatter" && sale.employeeId) {
-      const emp = totalsByEmployee.get(sale.employeeId) ?? { name: sale.name, gross: 0, net: 0 };
-      emp.gross = round2Money(emp.gross + saleGross);
-      emp.net = round2Money(emp.net + saleNet);
-      totalsByEmployee.set(sale.employeeId, emp);
-    }
-  }
-
-  const dayCount = Math.max(days.length, 1);
-  const netRanking: EmployeeSaleTotal[] = [];
-  const grossRanking: EmployeeSaleTotal[] = [];
-  for (const [employeeId, emp] of totalsByEmployee.entries()) {
-    netRanking.push({ employeeId, name: emp.name, amount: emp.net });
-    grossRanking.push({ employeeId, name: emp.name, amount: emp.gross });
-  }
-  netRanking.sort((a, b) => b.amount - a.amount);
-  grossRanking.sort((a, b) => b.amount - a.amount);
-
-  return {
-    revenue: {
-      gross,
-      net,
-      dayCount,
-      averageDaily: round2Money(gross / dayCount),
-      bars: days.map((day) => {
-        const bucket = buckets.get(day.key) ?? { gross: 0, net: 0 };
-        return { label: day.label, gross: bucket.gross, net: bucket.net };
-      }),
-    },
-    salesByBasis: {
-      net: netRanking,
-      gross: grossRanking,
-    },
-  };
-}
-
 export async function getFanCounts(): Promise<FanCounts> {
-  const { data, error } = await supabase
-    .from("models")
-    .select("id,name,handle,fans_count")
-    .order("name", { ascending: true })
-    .order("handle", { ascending: true })
-    .order("id", { ascending: true });
-  if (error) throw error;
-  const accounts = (data ?? []).map((row) => ({
-    modelId: row.id as string,
-    name: String(row.name || row.handle || "Cuenta").trim() || "Cuenta",
-    fans: row.fans_count == null ? null : Number(row.fans_count),
-  }));
-  const known = accounts.filter((account) => account.fans != null);
-  const total = known.length > 0 ? known.reduce((sum, account) => sum + (account.fans ?? 0), 0) : null;
-  return { total, accounts };
+  return cachedQuery("fans:counts", 2 * 60_000, async () => {
+    const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    const accounts = inTauri
+      ? (await getModels()).map((model) => ({
+          modelId: model.id,
+          name: String(model.display_name || model.username || "Cuenta").trim() || "Cuenta",
+          fans: model.fans_count == null ? null : Number(model.fans_count),
+        }))
+      : await (async () => {
+          const { data, error } = await supabase
+            .from("models")
+            .select("id,name,handle,fans_count")
+            .order("name", { ascending: true })
+            .order("handle", { ascending: true })
+            .order("id", { ascending: true });
+          if (error) throw error;
+          return (data ?? []).map((row) => ({
+            modelId: row.id as string,
+            name: String(row.name || row.handle || "Cuenta").trim() || "Cuenta",
+            fans: row.fans_count == null ? null : Number(row.fans_count),
+          }));
+        })();
+    const known = accounts.filter((account) => account.fans != null);
+    const total = known.length > 0 ? known.reduce((sum, account) => sum + (account.fans ?? 0), 0) : null;
+    return { total, accounts };
+  });
 }
 
-type AgencyDay = { gross: number; net: number };
-
-type RealTxMatchEntry = {
-  modelId: string;
-  fanId: string;
-  type: string;
-  gross: number;
-  at: number;
-  used: boolean;
+type DashboardRpcDailyRow = {
+  day_key: string;
+  gross: number | string;
+  net: number | string;
 };
 
-async function fetchRangeModelTransactions(from: string, to: string, visibleModelIds: ReadonlySet<string> | null) {
-  if (visibleModelIds?.size === 0) return [];
-  const pageSize = 1000;
-  const all: {
-    model_id: unknown;
-    of_transaction_id: unknown;
-    of_fan_id: unknown;
-    type: unknown;
-    gross_amount: unknown;
-    net_amount: unknown;
-    created_at: unknown;
-  }[] = [];
-  for (let page = 0; page < 20; page += 1) {
-    let query = supabase
-      .from("model_transactions")
-      .select("model_id,of_transaction_id,of_fan_id,type,gross_amount,net_amount,created_at")
-      .gte("created_at", from)
-      .lt("created_at", to)
-      .order("created_at", { ascending: true })
-      .order("id", { ascending: true })
-      .range(page * pageSize, page * pageSize + pageSize - 1);
-    if (visibleModelIds) query = query.in("model_id", [...visibleModelIds]);
-    const { data, error } = await query;
-    if (error) throw error;
-    const batch = data ?? [];
-    all.push(...batch);
-    if (batch.length < pageSize) break;
-  }
-  return all;
-}
+type DashboardRpcSlotRow = {
+  slot_key: string;
+  subs_gross: number | string;
+  subs_net: number | string;
+  tips_gross: number | string;
+  tips_net: number | string;
+  posts_gross: number | string;
+  posts_net: number | string;
+  ppv_gross: number | string;
+  ppv_net: number | string;
+};
+
+type DashboardRpcPayload = {
+  daily?: DashboardRpcDailyRow[];
+  slots?: DashboardRpcSlotRow[];
+};
 
 async function dashboardChannelsAndRevenue(
   from: string,
   to: string,
   hourly: boolean,
   timeZone: string,
-  sales: SaleRow[],
   visibleModelIds: ReadonlySet<string> | null,
 ): Promise<{
   channels: Record<EarningsBasis, DashboardChannelPoint[]>;
@@ -1252,134 +1143,39 @@ async function dashboardChannelsAndRevenue(
   const grossMap = new Map<string, DashboardChannelPoint>(
     slots.map((slot) => [slot.key, { label: slot.label, subs: 0, tips: 0, posts: 0, ppv: 0 }]),
   );
-  const daily = new Map<string, AgencyDay>(
+  const daily = new Map<string, { gross: number; net: number }>(
     days.map((day) => [day.key, { gross: 0, net: 0 }]),
   );
 
-  const nowParts = zonedParts(new Date(), timeZone);
-  const todayKey = `${nowParts.year}-${String(nowParts.month).padStart(2, "0")}-${String(nowParts.day).padStart(2, "0")}`;
-  const yestParts = zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone);
-  const yesterdayKey = `${yestParts.year}-${String(yestParts.month).padStart(2, "0")}-${String(yestParts.day).padStart(2, "0")}`;
-
-  const rawTxRows = await fetchRangeModelTransactions(from, to, visibleModelIds).catch(() => null);
-
-  const realTxPool: RealTxMatchEntry[] = [];
-  const realModelTypeDays = new Set<string>();
-  const chartFallbackModelTypeDays = new Set<string>();
-
-  const applyTxToBuckets = (type: string, gClean: number, nClean: number, ms: number) => {
-    if (gClean <= 0 && nClean <= 0) return;
-    const dayKey = zonedDayKey(ms, timeZone);
-    const day = daily.get(dayKey);
-    if (day) {
-      day.gross = round2Money(day.gross + gClean);
-      day.net = round2Money(day.net + nClean);
+  if (visibleModelIds?.size !== 0) {
+    const { data, error } = await supabase.rpc("get_dashboard_revenue_channels", {
+      p_from: from,
+      p_to: to,
+      p_tz: timeZone,
+      p_hourly: hourly,
+      p_model_ids: visibleModelIds ? [...visibleModelIds] : null,
+    });
+    if (error) throw error;
+    const payload = (data ?? {}) as DashboardRpcPayload;
+    for (const row of payload.daily ?? []) {
+      const bucket = daily.get(row.day_key);
+      if (!bucket) continue;
+      bucket.gross = round2Money(Number(row.gross));
+      bucket.net = round2Money(Number(row.net));
     }
-    const slotKey = hourly ? zonedHourKey(ms, timeZone) : dayKey;
-    const netBucket = netMap.get(slotKey);
-    const grossBucket = grossMap.get(slotKey);
-    if (!netBucket || !grossBucket) return;
-    switch (type) {
-      case "sub":
-        netBucket.subs = round2Money(netBucket.subs + nClean);
-        grossBucket.subs = round2Money(grossBucket.subs + gClean);
-        break;
-      case "tip":
-        netBucket.tips = round2Money(netBucket.tips + nClean);
-        grossBucket.tips = round2Money(grossBucket.tips + gClean);
-        break;
-      case "post":
-        netBucket.posts = round2Money(netBucket.posts + nClean);
-        grossBucket.posts = round2Money(grossBucket.posts + gClean);
-        break;
-      case "message":
-        netBucket.ppv = round2Money(netBucket.ppv + nClean);
-        grossBucket.ppv = round2Money(grossBucket.ppv + gClean);
-        break;
-      default:
-        break;
+    for (const row of payload.slots ?? []) {
+      const netBucket = netMap.get(row.slot_key);
+      const grossBucket = grossMap.get(row.slot_key);
+      if (!netBucket || !grossBucket) continue;
+      netBucket.subs = round2Money(Number(row.subs_net));
+      grossBucket.subs = round2Money(Number(row.subs_gross));
+      netBucket.tips = round2Money(Number(row.tips_net));
+      grossBucket.tips = round2Money(Number(row.tips_gross));
+      netBucket.posts = round2Money(Number(row.posts_net));
+      grossBucket.posts = round2Money(Number(row.posts_gross));
+      netBucket.ppv = round2Money(Number(row.ppv_net));
+      grossBucket.ppv = round2Money(Number(row.ppv_gross));
     }
-  };
-
-  if (rawTxRows) {
-    const chartCandidates: {
-      modelId: string;
-      type: string;
-      gross: number;
-      net: number;
-      ms: number;
-      dayKey: string;
-    }[] = [];
-
-    for (const row of rawTxRows) {
-      const txId = String(row.of_transaction_id ?? "");
-      const modelId = String(row.model_id ?? "");
-      const type = String(row.type ?? "");
-      const ms = new Date(row.created_at as string).getTime();
-      if (!Number.isFinite(ms)) continue;
-      const g = Number(row.gross_amount);
-      const n = Number(row.net_amount);
-      const gClean = Number.isFinite(g) ? round2Money(g) : 0;
-      const nClean = Number.isFinite(n) ? round2Money(n) : 0;
-      const dayKey = zonedDayKey(ms, timeZone);
-
-      if (txId.startsWith("chart:")) {
-        chartCandidates.push({ modelId, type, gross: gClean, net: nClean, ms, dayKey });
-        continue;
-      }
-
-      realModelTypeDays.add(`${modelId}:${type}:${dayKey}`);
-      applyTxToBuckets(type, gClean, nClean, ms);
-      if (type === "message" || type === "tip") {
-        realTxPool.push({
-          modelId,
-          fanId: normalizeFanId(row.of_fan_id),
-          type,
-          gross: gClean,
-          at: ms,
-          used: false,
-        });
-      }
-    }
-
-    // Only use 'chart:' rows on older historical days where zero real transactions exist for that model+type+day.
-    // Never use UTC-bucketed 'chart:' rows for today or yesterday, which require exact 00:00-23:59 local timestamps.
-    for (const chart of chartCandidates) {
-      if (hourly || chart.dayKey === todayKey || chart.dayKey === yesterdayKey) continue;
-      const key = `${chart.modelId}:${chart.type}:${chart.dayKey}`;
-      if (realModelTypeDays.has(key)) continue;
-      chartFallbackModelTypeDays.add(key);
-      applyTxToBuckets(chart.type, chart.gross, chart.net, chart.ms);
-    }
-  }
-
-  // Fold in any recorded chatter sale not yet mirrored in model_transactions (1-to-1 per-transaction dedup).
-  for (const sale of sales) {
-    const saleType = sale.category === "tip" ? "tip" : sale.category === "ppv" ? "message" : null;
-    if (!saleType) continue;
-    const saleGross = Number.isFinite(sale.gross) ? round2Money(sale.gross) : 0;
-    const saleNet = Number.isFinite(sale.net) ? round2Money(sale.net) : 0;
-    if (saleGross <= 0) continue;
-
-    const matchedTx = realTxPool.find(
-      (tx) =>
-        !tx.used &&
-        tx.modelId === sale.modelId &&
-        tx.type === saleType &&
-        Math.abs(tx.gross - saleGross) < 0.02 &&
-        (!sale.fanId || !tx.fanId || tx.fanId === sale.fanId) &&
-        Math.abs(tx.at - sale.at) <= 30 * 60_000,
-    );
-    if (matchedTx) {
-      matchedTx.used = true;
-      continue;
-    }
-
-    const dayKey = zonedDayKey(sale.at, timeZone);
-    if (chartFallbackModelTypeDays.has(`${sale.modelId}:${saleType}:${dayKey}`)) {
-      continue;
-    }
-    applyTxToBuckets(saleType, saleGross, saleNet, sale.at);
   }
 
   let totalGross = 0;
@@ -1407,45 +1203,52 @@ async function dashboardChannelsAndRevenue(
   };
 }
 
+export function invalidateDashboardCache(): void {
+  invalidateCache("dashboard:");
+}
+
 /**
- * Fetches the entire Dashboard dataset in a single parallel wave (exact 00:00–23:59 day bounds),
+ * Fetches the Dashboard dataset via server-side SQL aggregation (exact 00:00–23:59 day bounds),
  * returning both Net and Gross series so toggling Neto/Bruto in the UI is instantaneous (0ms).
  */
 export async function loadDashboardSnapshot(
   range: DashboardRange,
   timeZone = getDashboardTimeZone(),
 ): Promise<DashboardSnapshot> {
-  await autoCheckoutExpiredShifts();
   const profile = await loadMyProfile();
-  const { from, to } = rangeBounds(range, timeZone);
-  const hourly = range === "today" || range === "yesterday";
+  const cacheKey = `dashboard:${profile?.id ?? "anon"}:${range}:${timeZone}`;
+  return cachedQuery(cacheKey, 60_000, async () => {
+    const { from, to } = rangeBounds(range, timeZone);
+    const hourly = range === "today" || range === "yesterday";
 
-  const [sales, shifts, activeShifts, fans] = await Promise.all([
-    listSales(from, to, timeZone),
-    listMyShiftsForProfile(profile, from, to),
-    listActiveShifts(),
-    getFanCounts().catch(() => null),
-  ]);
+    const [shifts, activeShifts, fans] = await Promise.all([
+      listMyShiftsForProfile(profile, from, to),
+      listActiveShifts(),
+      getFanCounts().catch(() => null),
+    ]);
 
-  const visibleModelIds = profile && isManager(profile.role)
-    ? null
-    : new Set((fans?.accounts ?? []).map((account) => account.modelId));
-  const visibleSales = visibleModelIds ? sales.filter((sale) => visibleModelIds.has(sale.modelId)) : sales;
-  const [{ salesByBasis }, { channels, revenue }] = await Promise.all([
-    Promise.resolve(computeSalesMetrics(sales, from, to, timeZone)),
-    dashboardChannelsAndRevenue(from, to, hourly, timeZone, visibleSales, visibleModelIds),
-  ]);
-  const onShift = Boolean(profile && activeShifts.some((item) => item.userId === profile.id));
+    const visibleModelIds = profile && isManager(profile.role)
+      ? null
+      : new Set((fans?.accounts ?? []).map((account) => account.modelId));
+    const { channels, revenue } = await dashboardChannelsAndRevenue(
+      from,
+      to,
+      hourly,
+      timeZone,
+      visibleModelIds,
+    );
+    const onShift = Boolean(profile && activeShifts.some((item) => item.userId === profile.id));
 
-  return {
-    revenue,
-    shifts,
-    clockedIn: activeShifts,
-    onShift,
-    salesByBasis,
-    channelsByBasis: channels,
-    fans,
-  };
+    return {
+      revenue,
+      shifts,
+      clockedIn: activeShifts,
+      onShift,
+      salesByBasis: { net: [], gross: [] },
+      channelsByBasis: channels,
+      fans,
+    };
+  });
 }
 
 function eachZonedHour(fromIso: string, timeZone: string): { key: string; label: string }[] {
@@ -1462,14 +1265,6 @@ function eachZonedHour(fromIso: string, timeZone: string): { key: string; label:
   return slots;
 }
 
-function zonedHourKey(ms: number, timeZone: string): string {
-  const parts = zonedParts(new Date(ms), timeZone);
-  const month = String(parts.month).padStart(2, "0");
-  const day = String(parts.day).padStart(2, "0");
-  const hour = String(parts.hour).padStart(2, "0");
-  return `${parts.year}-${month}-${day}-${hour}`;
-}
-
 function eachZonedDay(fromIso: string, toIso: string, timeZone: string): { key: string; label: string }[] {
   const endMs = new Date(toIso).getTime();
   let cursorParts = zonedParts(new Date(fromIso), timeZone);
@@ -1482,17 +1277,10 @@ function eachZonedDay(fromIso: string, toIso: string, timeZone: string): { key: 
     cursorParts = zonedParts(cursorDate, timeZone);
   }
   if (days.length === 0) {
-    const key = zonedDayKey(new Date(fromIso).getTime(), timeZone);
+    const key = `${cursorParts.year}-${String(cursorParts.month).padStart(2, "0")}-${String(cursorParts.day).padStart(2, "0")}`;
     days.push({ key, label: dayLabel(key) });
   }
   return days;
-}
-
-function zonedDayKey(ms: number, timeZone: string): string {
-  const parts = zonedParts(new Date(ms), timeZone);
-  const month = String(parts.month).padStart(2, "0");
-  const day = String(parts.day).padStart(2, "0");
-  return `${parts.year}-${month}-${day}`;
 }
 
 function dayLabel(key: string): string {
@@ -1550,46 +1338,64 @@ export type FanSpendBreakdown = {
   highestSpend: number;
 };
 
+export function invalidateFanSpend(modelId: string, fanPlatformId: string): void {
+  invalidateCache(`fan-spend:${modelId}:${fanPlatformId}`);
+}
+
 export async function loadFanSpend(
   modelId: string,
   fanPlatformId: string,
 ): Promise<FanSpendBreakdown | null> {
-  const { data, error } = await supabase.rpc("fan_spend_breakdown", {
-    p_model_id: modelId,
-    p_of_fan_id: fanPlatformId,
-  });
-  if (error) {
-    if (/could not find the function|PGRST202/i.test(error.message)) return null;
-    throw error;
-  }
-  const row = Array.isArray(data) ? data[0] : data;
-  if (!row || typeof row !== "object") return null;
-  const record = row as Record<string, unknown>;
-  const number = (key: string) => {
-    const value = Number(record[key]);
-    return Number.isFinite(value) ? value : 0;
-  };
-  return {
-    ppvSpent: number("ppv_spent"),
-    tipSpent: number("tip_spent"),
-    subSpent: number("sub_spent"),
-    otherSpent: number("other_spent"),
-    totalSpendGross: number("total_spend_gross"),
-    totalEarnedNet: number("total_earned_net"),
-    lastSpendAt: typeof record.last_spend_at === "string" ? record.last_spend_at : null,
-    highestSpend: number("highest_spend"),
-  };
+  return cachedQuery(
+    `fan-spend:${modelId}:${fanPlatformId}`,
+    3 * 60_000,
+    async () => {
+      const { data, error } = await supabase.rpc("fan_spend_breakdown", {
+        p_model_id: modelId,
+        p_of_fan_id: fanPlatformId,
+      });
+      if (error) {
+        if (/could not find the function|PGRST202/i.test(error.message)) return null;
+        throw error;
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || typeof row !== "object") return null;
+      const record = row as Record<string, unknown>;
+      const number = (key: string) => {
+        const value = Number(record[key]);
+        return Number.isFinite(value) ? value : 0;
+      };
+      return {
+        ppvSpent: number("ppv_spent"),
+        tipSpent: number("tip_spent"),
+        subSpent: number("sub_spent"),
+        otherSpent: number("other_spent"),
+        totalSpendGross: number("total_spend_gross"),
+        totalEarnedNet: number("total_earned_net"),
+        lastSpendAt: typeof record.last_spend_at === "string" ? record.last_spend_at : null,
+        highestSpend: number("highest_spend"),
+      };
+    },
+    { prefix: "fan-spend:", maxEntries: 50 },
+  );
 }
 
 export async function loadFanNote(modelId: string, fanPlatformId: string): Promise<string> {
-  const { data, error } = await supabase
-    .from("fan_notes")
-    .select("notes")
-    .eq("model_id", modelId)
-    .eq("fan_platform_id", fanPlatformId)
-    .maybeSingle();
-  if (error) throw error;
-  return (data?.notes as string | undefined) ?? "";
+  return cachedQuery(
+    `fan-note:${modelId}:${fanPlatformId}`,
+    3 * 60_000,
+    async () => {
+      const { data, error } = await supabase
+        .from("fan_notes")
+        .select("notes")
+        .eq("model_id", modelId)
+        .eq("fan_platform_id", fanPlatformId)
+        .maybeSingle();
+      if (error) throw error;
+      return (data?.notes as string | undefined) ?? "";
+    },
+    { prefix: "fan-note:", maxEntries: 50 },
+  );
 }
 
 export async function saveFanNote(input: {
@@ -1612,6 +1418,7 @@ export async function saveFanNote(input: {
     { onConflict: "model_id,fan_platform_id" },
   );
   if (error) throw error;
+  invalidateCache(`fan-note:${input.modelId}:${input.fanPlatformId}`);
 }
 
 export function subscribeFanNote(
@@ -1626,7 +1433,10 @@ export function subscribeFanNote(
       { event: "*", schema: "public", table: "fan_notes", filter: `model_id=eq.${modelId}` },
       (payload) => {
         const next = payload.new as { fan_platform_id?: string; notes?: string } | null;
-        if (next?.fan_platform_id === fanPlatformId) onNotes(next.notes ?? "");
+        if (next?.fan_platform_id === fanPlatformId) {
+          invalidateCache(`fan-note:${modelId}:${fanPlatformId}`);
+          onNotes(next.notes ?? "");
+        }
       },
     )
     .subscribe();

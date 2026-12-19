@@ -110,13 +110,9 @@ export function ScriptsManager({
         else unlisten();
       })
       .catch(() => undefined);
-    const timer = window.setInterval(() => {
-      if (alive) void reload();
-    }, 15000);
     return () => {
       alive = false;
       stop();
-      window.clearInterval(timer);
     };
   }, [reload]);
 

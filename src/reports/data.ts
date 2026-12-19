@@ -1,4 +1,4 @@
-import type { EarningsBasis } from "../api";
+import { getModels, type EarningsBasis } from "../api";
 import {
   deleteShift,
   isManager,
@@ -7,6 +7,7 @@ import {
   readLocalDismissedShifts,
   type LocalDismissedShift,
 } from "../agency";
+import { cachedQuery, invalidateCache } from "../cache";
 import { normalizeShiftTime, shiftLabel, type ShiftRole } from "../shifts";
 import { supabase } from "../supabase";
 import { roundMoney } from "./format";
@@ -124,17 +125,9 @@ type ModelSaleTxRow = {
   at: string;
 };
 
-type ModelEarningRow = {
-  modelId: string;
-  type: string;
-  gross: number;
-  net: number;
-  at: string;
-};
-
 type Bucket = { key: string; label: string };
 
-const REPORT_CACHE_TTL_MS = 8_000;
+const REPORT_CACHE_TTL_MS = 60_000;
 
 /**
  * Operational shift-day boundary:
@@ -206,12 +199,6 @@ function isShiftUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
 }
 
-let employeeCache: {
-  key: string;
-  at: number;
-  inputs: EmployeeReportInputs;
-} | null = null;
-
 type EmployeeReportInputs = {
   chatters: { id: string; name: string }[];
   sales: SalePoint[];
@@ -223,70 +210,79 @@ type EmployeeReportInputs = {
   visibleModelIds: ReadonlySet<string> | null;
 };
 
-let creatorCache: {
-  key: string;
-  at: number;
-  byBasis: Record<EarningsBasis, CreatorReport>;
-} | null = null;
-
 const lastSavedShiftFingerprints = new Map<string, string>();
+let dropperSyncInFlight: Promise<void> | null = null;
+let dropperSyncLastAt = 0;
+let dropperSyncTimer: number | undefined;
 
 export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBasis, timeZone: string): Promise<EmployeeReport> {
   const profile = await loadMyProfile();
   if (!profile) throw new Error("No hay una sesión activa");
-  const cacheKey = `${profile.id}:${range}:${timeZone}`;
-  if (employeeCache && employeeCache.key === cacheKey && Date.now() - employeeCache.at < REPORT_CACHE_TTL_MS) {
-    return buildEmployeeReport({ range, basis, timeZone, ...employeeCache.inputs });
-  }
+  const cacheKey = `reports:emp:${profile.id}:${range}:${timeZone}`;
+  const inputs = await cachedQuery<EmployeeReportInputs>(cacheKey, REPORT_CACHE_TTL_MS, async () => {
+    const manager = isManager(profile.role);
+    // Chatters see every peer in the ranking/summary; only the shift log stays private.
+    const seesAllChatters = manager || profile.role === "chatter";
+    const chatters = seesAllChatters ? await listActiveChatters() : [];
+    const chatterIds = chatters.map((chatter) => chatter.id);
+    const shiftLogUserId = manager ? null : profile.id;
 
-  const manager = isManager(profile.role);
-  // Chatters see every peer in the ranking/summary; only the shift log stays private.
-  const seesAllChatters = manager || profile.role === "chatter";
-  const chatters = seesAllChatters ? await listActiveChatters() : [];
-  const chatterIds = chatters.map((chatter) => chatter.id);
-  const shiftLogUserId = manager ? null : profile.id;
+    const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
+      listScheduleSlots(chatterIds, "chatter"),
+      listAssignedAccounts(chatterIds),
+      listChatterShifts(chatterIds, range, timeZone),
+      chatterIds.length > 0 ? listModelSaleTransactions(range, timeZone) : Promise.resolve([]),
+      listAccessibleModelNames(),
+    ]);
+    const recordedSales = await listChatterSales(
+      range,
+      timeZone,
+      seesAllChatters ? null : profile.id,
+      chatters,
+      modelNamesById,
+      profile,
+    );
 
-  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
-    listChatterSales(range, timeZone, seesAllChatters ? null : profile.id),
-    listScheduleSlots(chatterIds, "chatter"),
-    listAssignedAccounts(chatterIds),
-    listChatterShifts(chatterIds, range, timeZone),
-    chatterIds.length > 0 ? listModelSaleTransactions(range, timeZone) : Promise.resolve([]),
-    listAccessibleModelNames(),
-  ]);
+    const sales = mergeAttributedModelSales({
+      chatters,
+      recordedSales,
+      modelSaleTx,
+      slotsByChatter,
+      accountsByChatter,
+      modelNamesById,
+      shifts: chatterShifts,
+      timeZone,
+    });
 
-  const sales = mergeAttributedModelSales({
-    chatters,
-    recordedSales,
-    modelSaleTx,
-    slotsByChatter,
-    accountsByChatter,
-    modelNamesById,
-    shifts: chatterShifts,
-    timeZone,
+    return {
+      chatters,
+      sales,
+      slotsByChatter,
+      accountsByChatter,
+      modelNamesById,
+      shifts: chatterShifts,
+      shiftLogUserId,
+      visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
+    };
   });
-
-  const inputs: EmployeeReportInputs = {
-    chatters,
-    sales,
-    slotsByChatter,
-    accountsByChatter,
-    modelNamesById,
-    shifts: chatterShifts,
-    shiftLogUserId,
-    visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
-  };
-  employeeCache = { key: cacheKey, at: Date.now(), inputs };
   return buildEmployeeReport({ range, basis, timeZone, ...inputs });
 }
 
 export function invalidateEmployeeReportCache(): void {
-  employeeCache = null;
+  invalidateCache("reports:emp:");
+}
+
+export function invalidateCreatorReportCache(): void {
+  invalidateCache("reports:creator:");
+}
+
+export function invalidateDropperReportCache(): void {
+  invalidateCache("reports:dropper:");
 }
 
 export async function deleteChatterShift(group: ChatterShiftGroup): Promise<void> {
   await deleteShift(group.shiftId);
-  employeeCache = null;
+  invalidateEmployeeReportCache();
 }
 
 export async function loadEmployeeShiftsForDate(
@@ -304,15 +300,22 @@ export async function loadEmployeeShiftsForDate(
   const chatterIds = chatters.map((chatter) => chatter.id);
   const shiftLogUserId = manager ? null : profile.id;
 
-  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] =
+  const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] =
     await Promise.all([
-      listChatterSales(customWindow, timeZone, seesAllChatters ? null : profile.id),
       listScheduleSlots(chatterIds, "chatter"),
       listAssignedAccounts(chatterIds),
       listChatterShifts(chatterIds, customWindow, timeZone),
       chatterIds.length > 0 ? listModelSaleTransactions(customWindow, timeZone) : Promise.resolve([]),
       listAccessibleModelNames(),
     ]);
+  const recordedSales = await listChatterSales(
+    customWindow,
+    timeZone,
+    seesAllChatters ? null : profile.id,
+    chatters,
+    modelNamesById,
+    profile,
+  );
 
   const sales = mergeAttributedModelSales({
     chatters,
@@ -364,13 +367,21 @@ export async function loadChatterRankings(
   const seesAllChatters = manager || profile.role === "chatter";
   const chatters = seesAllChatters ? await listActiveChatters() : [];
   const chatterIds = chatters.map((chatter) => chatter.id);
-  const [recordedSales, slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx] = await Promise.all([
-    listChatterSales(window, timeZone, seesAllChatters ? null : profile.id),
+  const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
     listScheduleSlots(chatterIds, "chatter"),
     listAssignedAccounts(chatterIds),
     listChatterShifts(chatterIds, window, timeZone),
     chatterIds.length > 0 ? listModelSaleTransactions(window, timeZone) : Promise.resolve([]),
+    listAccessibleModelNames(),
   ]);
+  const recordedSales = await listChatterSales(
+    window,
+    timeZone,
+    seesAllChatters ? null : profile.id,
+    chatters,
+    modelNamesById,
+    profile,
+  );
   const sales = mergeAttributedModelSales({
     chatters,
     recordedSales,
@@ -685,252 +696,177 @@ export function buildEmployeeReport(input: {
   };
 }
 
-export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBasis, timeZone: string): Promise<CreatorReport> {
-  const profile = await loadMyProfile();
-  const cacheKey = `${profile?.id ?? "anon"}:${range}:${timeZone}`;
-  if (creatorCache && creatorCache.key === cacheKey && Date.now() - creatorCache.at < REPORT_CACHE_TTL_MS) {
-    return creatorCache.byBasis[basis];
-  }
+type CreatorAggregateTotals = {
+  gross_total: number | string;
+  net_total: number | string;
+  gross_sub: number | string;
+  net_sub: number | string;
+  gross_msg: number | string;
+  net_msg: number | string;
+  gross_tip: number | string;
+  net_tip: number | string;
+};
 
-  const currentWin = queryWindow(range, timeZone);
-  const prevWin = previousQueryWindow(range, timeZone);
+type CreatorAggregatePayload = {
+  granularity?: BucketGranularity;
+  current?: CreatorAggregateTotals;
+  previous?: CreatorAggregateTotals | null;
+  trends?: Array<{ bucket_key: string; gross: number | string; net: number | string }>;
+  by_model?: Array<{
+    model_id: string;
+    gross_total: number | string;
+    net_total: number | string;
+    gross_msg: number | string;
+    net_msg: number | string;
+  }>;
+};
 
-  const modelsPromise = supabase
-    .from("models")
-    .select("id,name,handle,avatar_url")
-    .order("name", { ascending: true })
-    .order("handle", { ascending: true })
-    .order("id", { ascending: true });
+type CreatorModelSummary = {
+  id: string;
+  name: string;
+  avatar_url: string | null;
+};
 
-  const minFrom =
-    currentWin.from && prevWin
-      ? currentWin.from < prevWin.from
-        ? currentWin.from
-        : prevWin.from
-      : currentWin.from;
-  const maxTo = prevWin && prevWin.to > currentWin.to ? prevWin.to : currentWin.to;
-
-  const [modelsRes, allRows] = await Promise.all([
-    modelsPromise,
-    listModelEarnings(minFrom, maxTo, timeZone),
-  ]);
-  if (modelsRes.error) throw modelsRes.error;
-  const modelsList = modelsRes.data ?? [];
-  const visibleModelIds = new Set(modelsList.map((model) => String(model.id)));
-
-  const curStart = currentWin.from ? new Date(currentWin.from).getTime() : null;
-  const curEnd = new Date(currentWin.to).getTime();
-  const prevStart = prevWin ? new Date(prevWin.from).getTime() : null;
-  const prevEnd = prevWin ? new Date(prevWin.to).getTime() : null;
-
-  const currentRows: ModelEarningRow[] = [];
-  const prevRows: ModelEarningRow[] = [];
-  for (const row of allRows) {
-    if (!visibleModelIds.has(row.modelId)) continue;
-    const ms = new Date(row.at).getTime();
-    if (!Number.isFinite(ms)) continue;
-    if ((curStart === null || ms >= curStart) && ms < curEnd) {
-      currentRows.push(row);
-    }
-    if (prevStart !== null && prevEnd !== null && ms >= prevStart && ms < prevEnd) {
-      prevRows.push(row);
-    }
-  }
-  const byBasis: Record<EarningsBasis, CreatorReport> = {
-    net: buildCreatorReportFromRows(range, "net", timeZone, modelsList, currentRows, prevWin ? prevRows : null),
-    gross: buildCreatorReportFromRows(range, "gross", timeZone, modelsList, currentRows, prevWin ? prevRows : null),
-  };
-
-  creatorCache = { key: cacheKey, at: Date.now(), byBasis };
-  return byBasis[basis];
+function fixedGranularity(range: ReportRangeId): BucketGranularity | null {
+  if (range === "today" || range === "yesterday") return "hour";
+  if (range === "week" || range === "month") return "day";
+  if (range === "days90" || range === "year") return "month";
+  return null;
 }
 
-function buildCreatorReportFromRows(
-  range: ReportRangeId,
-  basis: EarningsBasis,
-  timeZone: string,
-  modelsList: { id: unknown; name: unknown; handle: unknown; avatar_url: unknown }[],
-  currentRows: ModelEarningRow[],
-  prevRows: ModelEarningRow[] | null,
-): CreatorReport {
-  const amountOf = (row: ModelEarningRow) => {
-    const raw = basis === "net" ? row.net : row.gross;
-    return Number.isFinite(raw) ? raw : 0;
-  };
-  const sumPeriod = (rows: ModelEarningRow[]) => {
-    let total = 0;
-    let subscriptions = 0;
-    let messages = 0;
-    let tips = 0;
-    for (const row of rows) {
-      const value = amountOf(row);
-      total += value;
-      if (row.type === "sub") subscriptions += value;
-      else if (row.type === "message") messages += value;
-      else if (row.type === "tip") tips += value;
+async function listCreatorModels(): Promise<CreatorModelSummary[]> {
+  return cachedQuery("reports:creator-models", 5 * 60_000, async () => {
+    const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (inTauri) {
+      const models = await getModels();
+      return models.map((model) => ({
+        id: model.id,
+        name: String(model.display_name || model.username || "Sin nombre").trim() || "Sin nombre",
+        avatar_url: model.avatar_url ?? null,
+      }));
     }
-    return {
-      total: roundMoney(total),
-      subscriptions: roundMoney(subscriptions),
-      messages: roundMoney(messages),
-      tips: roundMoney(tips),
-    };
-  };
+    const { data, error } = await supabase
+      .from("models")
+      .select("id,name,handle,avatar_url")
+      .order("name", { ascending: true })
+      .order("handle", { ascending: true })
+      .order("id", { ascending: true });
+    if (error) throw error;
+    return (data ?? []).map((model) => ({
+      id: String(model.id),
+      name: String(model.name || model.handle || "Sin nombre").trim() || "Sin nombre",
+      avatar_url: (model.avatar_url as string | null) ?? null,
+    }));
+  });
+}
 
-  const cur = sumPeriod(currentRows);
-  const prev = prevRows ? sumPeriod(prevRows) : null;
-  const granularity = resolveBucketGranularity(
-    range,
-    currentRows.map((row) => row.at),
-    timeZone,
-  );
-  const byBucket = new Map<string, number>();
-  const bucketKeys: string[] = [];
-  const perModel = new Map<string, { messageEarnings: number; totalEarnings: number }>();
+export async function loadCreatorReport(range: ReportRangeId, basis: EarningsBasis, timeZone: string): Promise<CreatorReport> {
+  const profile = await loadMyProfile();
+  const cacheKey = `reports:creator:${profile?.id ?? "anon"}:${range}:${timeZone}`;
+  const byBasis = await cachedQuery<Record<EarningsBasis, CreatorReport>>(
+    cacheKey,
+    REPORT_CACHE_TTL_MS,
+    async () => {
+      const currentWin = queryWindow(range, timeZone);
+      const prevWin = previousQueryWindow(range, timeZone);
+      const manager = Boolean(profile && isManager(profile.role));
+      const modelsList = await listCreatorModels();
+      const requestedModelIds = manager ? null : modelsList.map((m) => m.id).filter(isShiftUuid);
 
-  for (const row of currentRows) {
-    const value = amountOf(row);
-    const key = bucketKeyFor(granularity, row.at, timeZone);
-    if (key) {
-      bucketKeys.push(key);
-      byBucket.set(key, roundMoney((byBucket.get(key) ?? 0) + value));
-    }
-    const modelTotals = perModel.get(row.modelId) ?? { messageEarnings: 0, totalEarnings: 0 };
-    modelTotals.totalEarnings = roundMoney(modelTotals.totalEarnings + value);
-    if (row.type === "message") {
-      modelTotals.messageEarnings = roundMoney(modelTotals.messageEarnings + value);
-    }
-    perModel.set(row.modelId, modelTotals);
-  }
+      let payload: CreatorAggregatePayload = {};
+      if (manager || (requestedModelIds && requestedModelIds.length > 0)) {
+        const { data, error } = await supabase.rpc("get_creator_report_aggregates", {
+          p_cur_from: currentWin.from,
+          p_cur_to: currentWin.to,
+          p_prev_from: prevWin ? prevWin.from : null,
+          p_prev_to: prevWin ? prevWin.to : null,
+          p_tz: timeZone,
+          p_granularity: fixedGranularity(range),
+          p_model_ids: requestedModelIds,
+        });
+        if (error) throw error;
+        payload = (data ?? {}) as CreatorAggregatePayload;
+      }
 
-  const buckets = collectBuckets(range, bucketKeys, timeZone, granularity);
-  const trends = buckets.map((bucket) => ({
-    label: bucket.label,
-    amount: roundMoney(byBucket.get(bucket.key) ?? 0),
-  }));
+      const granularity: BucketGranularity =
+        payload.granularity === "hour" || payload.granularity === "day" || payload.granularity === "month"
+          ? payload.granularity
+          : (fixedGranularity(range) ?? "month");
 
-  const pages = modelsList
-    .map((model) => {
-      const id = String(model.id);
-      const totals = perModel.get(id) ?? { messageEarnings: 0, totalEarnings: 0 };
-      const name = String(model.name || model.handle || "Sin nombre").trim() || "Sin nombre";
-      return {
-        id,
-        name,
-        avatarUrl: (model.avatar_url as string | null) ?? null,
-        messageEarnings: totals.messageEarnings,
-        totalEarnings: totals.totalEarnings,
+      const buildForBasis = (targetBasis: EarningsBasis): CreatorReport => {
+        const isNet = targetBasis === "net";
+        const cur = payload.current;
+        const prev = payload.previous ?? null;
+        const curTotal = roundMoney(Number(isNet ? cur?.net_total : cur?.gross_total) || 0);
+        const curSub = roundMoney(Number(isNet ? cur?.net_sub : cur?.gross_sub) || 0);
+        const curMsg = roundMoney(Number(isNet ? cur?.net_msg : cur?.gross_msg) || 0);
+        const curTip = roundMoney(Number(isNet ? cur?.net_tip : cur?.gross_tip) || 0);
+
+        const prevTotal = prev ? roundMoney(Number(isNet ? prev.net_total : prev.gross_total) || 0) : null;
+        const prevSub = prev ? roundMoney(Number(isNet ? prev.net_sub : prev.gross_sub) || 0) : null;
+        const prevMsg = prev ? roundMoney(Number(isNet ? prev.net_msg : prev.gross_msg) || 0) : null;
+        const prevTip = prev ? roundMoney(Number(isNet ? prev.net_tip : prev.gross_tip) || 0) : null;
+
+        const byBucket = new Map<string, number>();
+        const bucketKeys: string[] = [];
+        for (const row of payload.trends ?? []) {
+          bucketKeys.push(row.bucket_key);
+          byBucket.set(row.bucket_key, roundMoney(Number(isNet ? row.net : row.gross) || 0));
+        }
+        const buckets = collectBuckets(range, bucketKeys, timeZone, granularity);
+        const trends = buckets.map((bucket) => ({
+          label: bucket.label,
+          amount: roundMoney(byBucket.get(bucket.key) ?? 0),
+        }));
+
+        const perModel = new Map<string, { messageEarnings: number; totalEarnings: number }>();
+        for (const row of payload.by_model ?? []) {
+          perModel.set(String(row.model_id), {
+            totalEarnings: roundMoney(Number(isNet ? row.net_total : row.gross_total) || 0),
+            messageEarnings: roundMoney(Number(isNet ? row.net_msg : row.gross_msg) || 0),
+          });
+        }
+        const pages = modelsList
+          .map((model) => {
+            const totals = perModel.get(model.id) ?? { messageEarnings: 0, totalEarnings: 0 };
+            return {
+              id: model.id,
+              name: model.name,
+              avatarUrl: model.avatar_url,
+              messageEarnings: totals.messageEarnings,
+              totalEarnings: totals.totalEarnings,
+            };
+          })
+          .sort((a, b) => b.totalEarnings - a.totalEarnings || a.name.localeCompare(b.name, "es"));
+
+        return {
+          total: curTotal,
+          totalChange: prevTotal !== null ? percentChange(curTotal, prevTotal) : null,
+          subscriptions: curSub,
+          subscriptionsChange: prevSub !== null ? percentChange(curSub, prevSub) : null,
+          messages: curMsg,
+          messagesChange: prevMsg !== null ? percentChange(curMsg, prevMsg) : null,
+          tips: curTip,
+          tipsChange: prevTip !== null ? percentChange(curTip, prevTip) : null,
+          trends,
+          messagesAmount: curMsg,
+          otherAmount: roundMoney(Math.max(0, curTotal - curMsg)),
+          pages,
+        };
       };
-    })
-    .sort((a, b) => b.totalEarnings - a.totalEarnings || a.name.localeCompare(b.name, "es"));
 
-  return {
-    total: cur.total,
-    totalChange: prev ? percentChange(cur.total, prev.total) : null,
-    subscriptions: cur.subscriptions,
-    subscriptionsChange: prev ? percentChange(cur.subscriptions, prev.subscriptions) : null,
-    messages: cur.messages,
-    messagesChange: prev ? percentChange(cur.messages, prev.messages) : null,
-    tips: cur.tips,
-    tipsChange: prev ? percentChange(cur.tips, prev.tips) : null,
-    trends,
-    messagesAmount: cur.messages,
-    otherAmount: roundMoney(Math.max(0, cur.total - cur.messages)),
-    pages,
-  };
+      return {
+        net: buildForBasis("net"),
+        gross: buildForBasis("gross"),
+      };
+    },
+  );
+  return byBasis[basis];
 }
 
 function percentChange(current: number, previous: number): number | null {
   if (previous <= 0) return current > 0 ? 100 : null;
   return roundMoney(((current - previous) / previous) * 100);
-}
-
-async function listModelEarnings(
-  from: string | null,
-  to: string,
-  timeZone = DEFAULT_TIME_ZONE,
-): Promise<ModelEarningRow[]> {
-  const pageSize = 1000;
-  const rawRows: {
-    modelId: string;
-    txId: string;
-    type: string;
-    gross: number;
-    net: number;
-    at: string;
-    dayKey: string;
-  }[] = [];
-
-  for (let page = 0; page < 50; page += 1) {
-    let query = supabase
-      .from("model_transactions")
-      .select("id,model_id,of_transaction_id,type,gross_amount,net_amount,created_at")
-      .neq("created_at", "1970-01-01T00:00:00Z")
-      .order("created_at", { ascending: true })
-      .order("id", { ascending: true })
-      .range(page * pageSize, page * pageSize + pageSize - 1);
-    if (from) query = query.gte("created_at", from);
-    if (to) query = query.lt("created_at", to);
-    const { data, error } = await query;
-    if (error) throw error;
-    const batch = data ?? [];
-    for (const row of batch) {
-      const at = row.created_at as string;
-      const date = new Date(at);
-      if (Number.isNaN(date.getTime())) continue;
-      const parts = operationalDayParts(date, timeZone);
-      rawRows.push({
-        modelId: row.model_id as string,
-        txId: String(row.of_transaction_id ?? ""),
-        type: String(row.type ?? ""),
-        gross: Number(row.gross_amount ?? 0),
-        net: Number(row.net_amount ?? 0),
-        at,
-        dayKey: dayKeyFromParts(parts),
-      });
-    }
-    if (batch.length < pageSize) break;
-  }
-
-  const earliestRealMsByModel = new Map<string, number>();
-  const realModelTypeDays = new Set<string>();
-  for (const row of rawRows) {
-    if (!row.txId.startsWith("chart:")) {
-      realModelTypeDays.add(`${row.modelId}:${row.type}:${row.dayKey}`);
-      const ms = new Date(row.at).getTime();
-      if (Number.isFinite(ms)) {
-        const prev = earliestRealMsByModel.get(row.modelId);
-        if (prev === undefined || ms < prev) {
-          earliestRealMsByModel.set(row.modelId, ms);
-        }
-      }
-    }
-  }
-
-  const nowParts = operationalDayParts(new Date(), timeZone);
-  const todayKey = dayKeyFromParts(nowParts);
-  const yesterdayKey = dayKeyFromParts(zonedParts(addZonedDays(nowParts, -1, timeZone), timeZone));
-
-  const out: ModelEarningRow[] = [];
-  for (const row of rawRows) {
-    if (row.txId.startsWith("chart:")) {
-      if (row.dayKey === todayKey || row.dayKey === yesterdayKey) continue;
-      if (realModelTypeDays.has(`${row.modelId}:${row.type}:${row.dayKey}`)) continue;
-      const earliestRealMs = earliestRealMsByModel.get(row.modelId);
-      const rowMs = new Date(row.at).getTime();
-      if (earliestRealMs !== undefined && Number.isFinite(rowMs) && rowMs >= earliestRealMs - 24 * 3_600_000) {
-        continue;
-      }
-    }
-    out.push({
-      modelId: row.modelId,
-      type: row.type,
-      gross: row.gross,
-      net: row.net,
-      at: row.at,
-    });
-  }
-  return out;
 }
 
 export type DropperShiftRecord = {
@@ -1049,57 +985,187 @@ type ActivityEvent = {
   modelId: string;
 };
 
+type DropperActivityRpcPayload = {
+  granularity: BucketGranularity;
+  post_counts: Array<{ shift_id: string; model_id: string; dropper_user_id: string; cnt: number | string }>;
+  fan_counts: Array<{ shift_id: string; model_id: string; dropper_user_id: string; cnt: number | string }>;
+  fan_buckets: Array<{ dropper_user_id: string; bucket_key: string; cnt: number | string }>;
+};
+
+async function fetchDropperActivityCounts(input: {
+  range: ReportWindow;
+  timeZone: string;
+  granularity: BucketGranularity | null;
+  people: { id: string; name: string }[];
+  slotsByPerson: Map<string, ScheduleSlot[]>;
+  accountsByPerson: Map<string, AssignedAccount[]>;
+  shifts: DropperShiftRow[];
+  dismissedShifts: LocalDismissedShift[];
+}): Promise<DropperActivityRpcPayload> {
+  const effectiveGranularity: BucketGranularity = input.granularity ?? "month";
+  const empty: DropperActivityRpcPayload = {
+    granularity: effectiveGranularity,
+    post_counts: [],
+    fan_counts: [],
+    fan_buckets: [],
+  };
+  const minDropper = dropperMinDate(input.timeZone);
+  const minDropperMs = minDropper.getTime();
+  const { from, to } = resolveWindow(input.range, input.timeZone);
+  if (new Date(to).getTime() <= minDropperMs) return empty;
+  const rawBuffered = from ? new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString() : null;
+  const bufferedFrom = clampMinIso(rawBuffered, minDropper);
+  const rawRangeStartMs = from ? new Date(from).getTime() : null;
+  const rangeStartMs = rawRangeStartMs === null ? minDropperMs : Math.max(rawRangeStartMs, minDropperMs);
+  const rangeEndMs = new Date(to).getTime();
+  const nowMs = Date.now();
+  const peopleIds = new Set(input.people.map((person) => person.id));
+  const dismissedKeySet = new Set(
+    input.dismissedShifts
+      .filter((item) => item.dropperUserId && item.shiftKey)
+      .map((item) => `${item.dropperUserId}:${item.shiftKey}`),
+  );
+
+  const shiftsPayload: Array<{
+    shift_id: string;
+    dropper_user_id: string;
+    model_id: string;
+    start_ts: string;
+    end_ts: string;
+    slot_start_ts: string | null;
+    slot_end_ts: string | null;
+    fan_slot_start_ts: string | null;
+    fan_slot_end_ts: string | null;
+  }> = [];
+
+  for (const shift of input.shifts) {
+    if (!peopleIds.has(shift.userId) || !isShiftUuid(shift.id) || !isShiftUuid(shift.userId)) continue;
+    const startMs = new Date(shift.clockIn).getTime();
+    if (!Number.isFinite(startMs) || startMs < minDropperMs) continue;
+    if (startMs < rangeStartMs || startMs >= rangeEndMs) continue;
+    if (dismissedKeySet.has(`${shift.userId}:${shift.id}`)) continue;
+    const rawEndMs = shift.clockOut ? new Date(shift.clockOut).getTime() : null;
+    const endMs = rawEndMs && Number.isFinite(rawEndMs) ? rawEndMs : Math.max(nowMs, startMs);
+    const slots = input.slotsByPerson.get(shift.userId) ?? [];
+    const slotMatch = findShiftScheduleWindow(startMs, endMs, slots, input.timeZone);
+    const assigned = input.accountsByPerson.get(shift.userId) ?? [];
+    for (const account of assigned) {
+      if (!isShiftUuid(account.modelId)) continue;
+      shiftsPayload.push({
+        shift_id: shift.id,
+        dropper_user_id: shift.userId,
+        model_id: account.modelId,
+        start_ts: new Date(startMs).toISOString(),
+        end_ts: new Date(endMs).toISOString(),
+        slot_start_ts: slotMatch ? new Date(slotMatch.start).toISOString() : null,
+        slot_end_ts: slotMatch ? new Date(slotMatch.end).toISOString() : null,
+        fan_slot_start_ts: slotMatch ? new Date(slotMatch.fanStart).toISOString() : null,
+        fan_slot_end_ts: slotMatch ? new Date(slotMatch.fanEnd).toISOString() : null,
+      });
+    }
+  }
+
+  if (shiftsPayload.length === 0) return empty;
+
+  const assignmentsPayload: Array<{ user_id: string; model_id: string }> = [];
+  for (const [userId, accounts] of input.accountsByPerson.entries()) {
+    if (!isShiftUuid(userId)) continue;
+    for (const account of accounts) {
+      if (!isShiftUuid(account.modelId)) continue;
+      assignmentsPayload.push({ user_id: userId, model_id: account.modelId });
+    }
+  }
+
+  const validPeopleIds = input.people.map((person) => person.id).filter(isShiftUuid);
+  const { data, error } = await supabase.rpc("get_dropper_activity_counts", {
+    p_from: bufferedFrom,
+    p_to: to,
+    p_tz: input.timeZone,
+    p_granularity: input.granularity,
+    p_shifts: shiftsPayload,
+    p_assignments: assignmentsPayload,
+    p_people_ids: validPeopleIds,
+  });
+  if (error) throw error;
+  const raw = (data ?? {}) as Partial<DropperActivityRpcPayload>;
+  const resolvedGranularity: BucketGranularity =
+    raw.granularity === "hour" || raw.granularity === "day" || raw.granularity === "month"
+      ? raw.granularity
+      : effectiveGranularity;
+  return {
+    granularity: resolvedGranularity,
+    post_counts: Array.isArray(raw.post_counts) ? raw.post_counts : [],
+    fan_counts: Array.isArray(raw.fan_counts) ? raw.fan_counts : [],
+    fan_buckets: Array.isArray(raw.fan_buckets) ? raw.fan_buckets : [],
+  };
+}
+
 export async function loadDropperReport(range: ReportRangeId, timeZone: string): Promise<DropperReport> {
   const profile = await loadMyProfile();
   if (!profile) throw new Error("No hay una sesión activa");
-  const manager = isManager(profile.role);
-  // Droppers see every peer in the ranking/summary; only the shift log stays private.
-  const people = manager || profile.role === "dropper" ? await listActiveByRole("dropper") : [];
-  const ids = people.map((person) => person.id);
-  const shiftLogUserId = manager ? null : profile.id;
-  if (ids.length === 0) {
-    return buildDropperReport({
+  const cacheKey = `reports:dropper:${profile.id}:${range}:${timeZone}`;
+  return cachedQuery(cacheKey, REPORT_CACHE_TTL_MS, async () => {
+    const manager = isManager(profile.role);
+    // Droppers see every peer in the ranking/summary; only the shift log stays private.
+    const people = manager || profile.role === "dropper" ? await listActiveByRole("dropper") : [];
+    const ids = people.map((person) => person.id);
+    const shiftLogUserId = manager ? null : profile.id;
+    if (ids.length === 0) {
+      return buildDropperReport({
+        range,
+        timeZone,
+        people: [],
+        slotsByPerson: new Map(),
+        accountsByPerson: new Map(),
+        shifts: [],
+        storedRecords: [],
+        activity: [],
+        shiftLogUserId,
+      });
+    }
+
+    const [slotsByPerson, accountsByPerson, shifts, dismissedShifts] = await Promise.all([
+      listScheduleSlots(ids, "dropper"),
+      listDropperReportAccounts(ids),
+      listDropperShifts(ids, range, timeZone),
+      listDismissedDropperShifts(ids),
+    ]);
+    const [storedRemote, rpcCounts] = await Promise.all([
+      listRemoteDropperShiftRecords(ids, range, timeZone, people, accountsByPerson),
+      fetchDropperActivityCounts({
+        range,
+        timeZone,
+        granularity: fixedGranularity(range),
+        people,
+        slotsByPerson,
+        accountsByPerson,
+        shifts,
+        dismissedShifts,
+      }),
+    ]);
+    const report = buildDropperReport({
       range,
       timeZone,
-      people: [],
-      slotsByPerson: new Map(),
-      accountsByPerson: new Map(),
-      shifts: [],
-      storedRecords: [],
+      people,
+      slotsByPerson,
+      accountsByPerson,
+      shifts,
+      storedRecords: storedRemote,
+      dismissedShifts,
       activity: [],
+      rpcCounts,
       shiftLogUserId,
+      visibleModelIds: manager ? null : new Set(
+        [...accountsByPerson.values()].flatMap((accounts) => accounts.map((account) => account.modelId)),
+      ),
     });
-  }
-
-  const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
-    listScheduleSlots(ids, "dropper"),
-    listDropperReportAccounts(ids),
-    listDropperShifts(ids, range, timeZone),
-    listDropperActivity(range, timeZone),
-    listRemoteDropperShiftRecords(ids, range, timeZone),
-    listDismissedDropperShifts(ids),
-  ]);
-  const report = buildDropperReport({
-    range,
-    timeZone,
-    people,
-    slotsByPerson,
-    accountsByPerson,
-    shifts,
-    storedRecords: storedRemote,
-    dismissedShifts,
-    activity,
-    shiftLogUserId,
-    visibleModelIds: manager ? null : new Set(
-      [...accountsByPerson.values()].flatMap((accounts) => accounts.map((account) => account.modelId)),
-    ),
+    const ownModelIds = new Set((accountsByPerson.get(profile.id) ?? []).map((account) => account.modelId));
+    const persistableRecords = manager
+      ? report.shiftRecords
+      : report.shiftRecords.filter((entry) => entry.dropperUserId === profile.id && ownModelIds.has(entry.modelId));
+    void persistDropperShiftEntriesIfChanged(persistableRecords, storedRemote);
+    return report;
   });
-  const ownModelIds = new Set((accountsByPerson.get(profile.id) ?? []).map((account) => account.modelId));
-  const persistableRecords = manager
-    ? report.shiftRecords
-    : report.shiftRecords.filter((entry) => entry.dropperUserId === profile.id && ownModelIds.has(entry.modelId));
-  void persistDropperShiftEntriesIfChanged(persistableRecords, storedRemote);
-  return report;
 }
 
 export async function deleteDropperShiftGroup(group: DropperShiftGroup): Promise<void> {
@@ -1114,6 +1180,8 @@ export async function deleteDropperShiftGroup(group: DropperShiftGroup): Promise
       lastSavedShiftFingerprints.delete(key);
     }
   }
+  invalidateCache("reports:dismissed:");
+  invalidateDropperReportCache();
 }
 
 export async function loadDropperShiftsForDate(dateKey: string, timeZone: string): Promise<DropperShiftGroup[]> {
@@ -1127,13 +1195,24 @@ export async function loadDropperShiftsForDate(dateKey: string, timeZone: string
   const shiftLogUserId = manager ? null : profile.id;
   if (ids.length === 0) return [];
 
-  const [slotsByPerson, accountsByPerson, shifts, activity, storedRemote, dismissedShifts] = await Promise.all([
+  const [slotsByPerson, accountsByPerson, shifts, dismissedShifts] = await Promise.all([
     listScheduleSlots(ids, "dropper"),
     listDropperReportAccounts(ids),
     listDropperShifts(ids, customWindow, timeZone),
-    listDropperActivity(customWindow, timeZone),
-    listRemoteDropperShiftRecords(ids, customWindow, timeZone),
     listDismissedDropperShifts(ids),
+  ]);
+  const [storedRemote, rpcCounts] = await Promise.all([
+    listRemoteDropperShiftRecords(ids, customWindow, timeZone, people, accountsByPerson),
+    fetchDropperActivityCounts({
+      range: customWindow,
+      timeZone,
+      granularity: "hour",
+      people,
+      slotsByPerson,
+      accountsByPerson,
+      shifts,
+      dismissedShifts,
+    }),
   ]);
 
   return buildDropperReport({
@@ -1146,7 +1225,8 @@ export async function loadDropperShiftsForDate(dateKey: string, timeZone: string
     shifts,
     storedRecords: storedRemote,
     dismissedShifts,
-    activity,
+    activity: [],
+    rpcCounts,
     shiftLogUserId,
     visibleModelIds: manager
       ? null
@@ -1157,11 +1237,34 @@ export async function loadDropperShiftsForDate(dateKey: string, timeZone: string
 export async function syncDropperShiftRecords(
   timeZone = localStorage.getItem("cf-report-tz") || DEFAULT_TIME_ZONE,
 ): Promise<void> {
-  try {
-    await loadDropperReport("today", timeZone);
-  } catch {
-    // Background shift record sync should never block UI interactions.
+  const minIntervalMs = 15_000;
+  const elapsed = Date.now() - dropperSyncLastAt;
+  if (dropperSyncInFlight) return dropperSyncInFlight;
+  if (elapsed < minIntervalMs) {
+    if (dropperSyncTimer === undefined) {
+      dropperSyncTimer = window.setTimeout(() => {
+        dropperSyncTimer = undefined;
+        void syncDropperShiftRecords(timeZone);
+      }, minIntervalMs - elapsed);
+    }
+    return;
   }
+  dropperSyncLastAt = Date.now();
+  invalidateDropperReportCache();
+  let run: Promise<void> | null = null;
+  run = (async () => {
+    try {
+      await loadDropperReport("today", timeZone);
+    } catch {
+      // Background shift record sync should never block UI interactions.
+    } finally {
+      if (dropperSyncInFlight === run) {
+        dropperSyncInFlight = null;
+      }
+    }
+  })();
+  dropperSyncInFlight = run;
+  return run;
 }
 
 export function buildDropperReport(input: {
@@ -1175,6 +1278,7 @@ export function buildDropperReport(input: {
   storedRecords?: DropperShiftRecord[];
   dismissedShifts?: LocalDismissedShift[];
   activity: ActivityEvent[];
+  rpcCounts?: DropperActivityRpcPayload;
   shiftLogUserId?: string | null;
   visibleModelIds?: ReadonlySet<string> | null;
   now?: Date;
@@ -1400,51 +1504,71 @@ export function buildDropperReport(input: {
     return bySchedule[0];
   };
 
-  // 2. Attribute publications ONLY to real check-in shifts (never synthesize unclocked shifts).
-  for (const event of counted) {
-    if (event.kind !== "post") continue;
-    const when = new Date(event.at);
-    const whenMs = when.getTime();
-    const authors =
-      event.authorUserId && peopleById.has(event.authorUserId)
-        ? [event.authorUserId]
-        : droppersForPublication(
-            event.modelId,
-            when,
-            input.timeZone,
-            input.people,
-            input.accountsByPerson,
-            input.slotsByPerson,
-            actualShiftsByPerson,
-          );
-    for (const authorId of authors) {
-      const person = peopleById.get(authorId);
-      if (!person) continue;
-      const account = resolveAccountForEvent(authorId, event.modelId);
-      ensureDropperAccount(authorId, person.name, account);
-      const actualShift = findMatchingShiftForPost(authorId, account, whenMs);
-      if (actualShift) {
-        actualShift.livePosts += 1;
-        actualShift.publicationsCount = actualShift.livePosts;
+  // 2 & 3. Attribute publications and fan subscriptions (prefer pre-aggregated server RPC counts).
+  const chartFanEvents: { dropperId: string; at: string; count: number }[] = [];
+  if (input.rpcCounts) {
+    for (const row of input.rpcCounts.post_counts) {
+      const count = Math.max(0, Number(row.cnt) || 0);
+      if (count === 0) continue;
+      const entry = shiftEntries.get(`${row.shift_id}:${row.model_id}`);
+      if (entry) {
+        entry.livePosts += count;
+        entry.publicationsCount = entry.livePosts;
       }
     }
-  }
+    for (const row of input.rpcCounts.fan_counts) {
+      const count = Math.max(0, Number(row.cnt) || 0);
+      if (count === 0) continue;
+      const entry = shiftEntries.get(`${row.shift_id}:${row.model_id}`);
+      if (entry) {
+        entry.liveFans += count;
+        entry.subscriptionsCount = entry.liveFans;
+      }
+    }
+  } else {
+    for (const event of counted) {
+      if (event.kind !== "post") continue;
+      const when = new Date(event.at);
+      const whenMs = when.getTime();
+      const authors =
+        event.authorUserId && peopleById.has(event.authorUserId)
+          ? [event.authorUserId]
+          : droppersForPublication(
+              event.modelId,
+              when,
+              input.timeZone,
+              input.people,
+              input.accountsByPerson,
+              input.slotsByPerson,
+              actualShiftsByPerson,
+            );
+      for (const authorId of authors) {
+        const person = peopleById.get(authorId);
+        if (!person) continue;
+        const account = resolveAccountForEvent(authorId, event.modelId);
+        ensureDropperAccount(authorId, person.name, account);
+        const actualShift = findMatchingShiftForPost(authorId, account, whenMs);
+        if (actualShift) {
+          actualShift.livePosts += 1;
+          actualShift.publicationsCount = actualShift.livePosts;
+        }
+      }
+    }
 
-  // 3. Attribute fan subscriptions ONLY to real check-in shifts & chart timestamps.
-  const chartFanEvents: { dropperId: string; at: string; count: number }[] = [];
-  for (const event of counted) {
-    if (event.kind !== "fan") continue;
-    const when = new Date(event.at);
-    const whenMs = when.getTime();
-    for (const person of input.people) {
-      const accounts = input.accountsByPerson.get(person.id) ?? [];
-      const account = accounts.find((candidate) => candidate.modelId === event.modelId);
-      if (!account) continue;
-      const actualShift = findMatchingShiftForFan(person.id, account, whenMs);
-      if (actualShift) {
-        actualShift.liveFans += 1;
-        actualShift.subscriptionsCount = actualShift.liveFans;
-        chartFanEvents.push({ dropperId: person.id, at: event.at, count: 1 });
+    for (const event of counted) {
+      if (event.kind !== "fan") continue;
+      const when = new Date(event.at);
+      const whenMs = when.getTime();
+      for (const person of input.people) {
+        const accounts = input.accountsByPerson.get(person.id) ?? [];
+        const account = accounts.find((candidate) => candidate.modelId === event.modelId);
+        if (!account) continue;
+        const actualShift = findMatchingShiftForFan(person.id, account, whenMs);
+        if (actualShift) {
+          actualShift.liveFans += 1;
+          actualShift.subscriptionsCount = actualShift.liveFans;
+          chartFanEvents.push({ dropperId: person.id, at: event.at, count: 1 });
+        }
       }
     }
   }
@@ -1653,12 +1777,25 @@ export function buildDropperReport(input: {
       };
     });
 
-  const granularity = resolveBucketGranularity(
-    input.range,
-    chartFanEvents.map((event) => event.at),
-    input.timeZone,
-  );
+  const granularity =
+    input.rpcCounts?.granularity ??
+    resolveBucketGranularity(
+      input.range,
+      chartFanEvents.map((event) => event.at),
+      input.timeZone,
+    );
   const chartFanKeys: string[] = [];
+  if (input.rpcCounts) {
+    for (const row of input.rpcCounts.fan_buckets) {
+      const count = Math.max(0, Number(row.cnt) || 0);
+      if (count === 0) continue;
+      chartFanKeys.push(row.bucket_key);
+      const dropper = dropperSummaries.get(row.dropper_user_id);
+      if (dropper) {
+        dropper.byBucket.set(row.bucket_key, (dropper.byBucket.get(row.bucket_key) ?? 0) + count);
+      }
+    }
+  }
   for (const event of chartFanEvents) {
     const key = bucketKeyFor(granularity, event.at, input.timeZone);
     if (!key) continue;
@@ -1918,55 +2055,6 @@ function minutesOf(value: string): number {
   return hour * 60 + minute;
 }
 
-async function listDropperActivity(range: ReportWindow, timeZone: string): Promise<ActivityEvent[]> {
-  const minDropper = dropperMinDate(timeZone);
-  const { from, to } = resolveWindow(range, timeZone);
-  if (new Date(to).getTime() <= minDropper.getTime()) return [];
-  const rawBuffered = from ? new Date(new Date(from).getTime() - 24 * 3_600_000).toISOString() : null;
-  const bufferedFrom = clampMinIso(rawBuffered, minDropper);
-
-  const pubQuery = supabase
-    .from("publications")
-    .select("model_id,created_at,author_user_id")
-    .gte("created_at", bufferedFrom)
-    .lt("created_at", to)
-    .order("created_at", { ascending: false })
-    .limit(5000);
-
-  const fanQuery = supabase
-    .from("fan_arrivals")
-    .select("model_id,arrived_at")
-    .gte("arrived_at", bufferedFrom)
-    .lt("arrived_at", to)
-    .order("arrived_at", { ascending: false })
-    .limit(5000);
-
-  const [pubRes, fanRes] = await Promise.all([pubQuery, fanQuery]);
-  const events: ActivityEvent[] = [];
-
-  if (!pubRes.error) {
-    for (const row of pubRes.data ?? []) {
-      events.push({
-        kind: "post",
-        at: row.created_at as string,
-        authorUserId: (row.author_user_id as string | null) ?? null,
-        modelId: row.model_id as string,
-      });
-    }
-  }
-  if (!fanRes.error) {
-    for (const row of fanRes.data ?? []) {
-      events.push({
-        kind: "fan",
-        at: row.arrived_at as string,
-        authorUserId: null,
-        modelId: row.model_id as string,
-      });
-    }
-  }
-  return events;
-}
-
 async function listDropperShifts(
   ids: string[],
   range: ReportWindow,
@@ -1999,6 +2087,8 @@ async function listRemoteDropperShiftRecords(
   ids: string[],
   range: ReportWindow,
   timeZone: string,
+  people: { id: string; name: string }[],
+  accountsByPerson: Map<string, AssignedAccount[]>,
 ): Promise<DropperShiftRecord[]> {
   if (ids.length === 0) return [];
   try {
@@ -2006,10 +2096,19 @@ async function listRemoteDropperShiftRecords(
     const { from, to } = resolveWindow(range, timeZone);
     if (new Date(to).getTime() <= minDropper.getTime()) return [];
     const effectiveFrom = clampMinIso(from, minDropper);
+    const peopleById = new Map(people.map((person) => [person.id, person.name]));
+    const modelNamesById = new Map<string, string>();
+    for (const accounts of accountsByPerson.values()) {
+      for (const account of accounts) {
+        if (account.modelId && account.name && !modelNamesById.has(account.modelId)) {
+          modelNamesById.set(account.modelId, account.name);
+        }
+      }
+    }
     const query = supabase
       .from("dropper_shift_reports")
       .select(
-        "id,shift_id,dropper_user_id,model_id,shift_start,shift_end,schedule_label,status,publications_count,subscriptions_count,updated_at,models(name,handle),profiles(full_name,username)",
+        "id,shift_id,dropper_user_id,model_id,shift_start,shift_end,schedule_label,status,publications_count,subscriptions_count,updated_at",
       )
       .in("dropper_user_id", ids)
       .gte("shift_start", effectiveFrom)
@@ -2018,16 +2117,15 @@ async function listRemoteDropperShiftRecords(
     const { data, error } = await query;
     if (error || !data) return [];
     return data.map((row) => {
-      const modelRel = firstRel<{ name?: string; handle?: string }>(row.models);
-      const profileRel = relation(row.profiles);
+      const dropperUserId = row.dropper_user_id as string;
       const modelId = String(row.model_id ?? "");
       return {
         id: `${row.shift_id as string}:${modelId || "unassigned"}`,
         shiftId: row.shift_id as string,
-        dropperUserId: row.dropper_user_id as string,
-        dropperName: displayName(profileRel?.full_name, profileRel?.username),
+        dropperUserId,
+        dropperName: peopleById.get(dropperUserId) ?? "Sin nombre",
         modelId,
-        accountName: String(modelRel?.name || modelRel?.handle || "Cuenta").trim() || "Cuenta",
+        accountName: modelNamesById.get(modelId) ?? "Cuenta",
         shiftStart: row.shift_start as string,
         shiftEnd: (row.shift_end as string | null) ?? null,
         scheduleLabel: String(row.schedule_label ?? ""),
@@ -2045,31 +2143,34 @@ async function listRemoteDropperShiftRecords(
 async function listDismissedDropperShifts(ids: string[]): Promise<LocalDismissedShift[]> {
   const local = readLocalDismissedShifts().filter((item) => ids.includes(item.dropperUserId));
   if (ids.length === 0) return local;
-  try {
-    const { data, error } = await supabase
-      .from("dismissed_dropper_shifts")
-      .select("dropper_user_id,shift_key,window_start,window_end")
-      .in("dropper_user_id", ids);
-    if (error || !data) return local;
-    const byKey = new Map<string, LocalDismissedShift>();
-    for (const item of local) {
-      byKey.set(`${item.dropperUserId}:${item.shiftKey}`, item);
+  const key = [...ids].sort().join(",");
+  const remote = await cachedQuery(`reports:dismissed:${key}`, 5 * 60_000, async () => {
+    try {
+      const { data, error } = await supabase
+        .from("dismissed_dropper_shifts")
+        .select("dropper_user_id,shift_key,window_start,window_end")
+        .in("dropper_user_id", ids);
+      if (error || !data) return [];
+      return data
+        .map((row) => ({
+          dropperUserId: String(row.dropper_user_id ?? ""),
+          shiftKey: String(row.shift_key ?? ""),
+          windowStart: (row.window_start as string | null) ?? null,
+          windowEnd: (row.window_end as string | null) ?? null,
+        }))
+        .filter((item) => item.dropperUserId && item.shiftKey);
+    } catch {
+      return [];
     }
-    for (const row of data) {
-      const dropperUserId = String(row.dropper_user_id ?? "");
-      const shiftKey = String(row.shift_key ?? "");
-      if (!dropperUserId || !shiftKey) continue;
-      byKey.set(`${dropperUserId}:${shiftKey}`, {
-        dropperUserId,
-        shiftKey,
-        windowStart: (row.window_start as string | null) ?? null,
-        windowEnd: (row.window_end as string | null) ?? null,
-      });
-    }
-    return [...byKey.values()];
-  } catch {
-    return local;
+  });
+  const byKey = new Map<string, LocalDismissedShift>();
+  for (const item of local) {
+    byKey.set(`${item.dropperUserId}:${item.shiftKey}`, item);
   }
+  for (const item of remote) {
+    byKey.set(`${item.dropperUserId}:${item.shiftKey}`, item);
+  }
+  return [...byKey.values()];
 }
 
 function shiftFingerprint(item: {
@@ -2143,76 +2244,86 @@ function firstRel<T>(value: T | T[] | null | undefined): T | null {
 }
 
 async function listAssignedAccounts(ids: string[]): Promise<Map<string, AssignedAccount[]>> {
-  const assigned = new Map<string, AssignedAccount[]>();
-  if (ids.length === 0) return assigned;
-  // Single FK-joined query instead of 2 sequential round-trips!
-  const { data: links, error } = await supabase
-    .from("model_assignments")
-    .select("user_id,model_id,models(id,name,handle)")
-    .in("user_id", ids);
-  if (error) throw error;
-  for (const link of links ?? []) {
-    const remote = firstRel<{ id?: string; name?: string; handle?: string }>(link.models);
-    const modelId = String(remote?.id || link.model_id || "");
-    if (!modelId) continue;
-    const userId = link.user_id as string;
-    const list = assigned.get(userId) ?? [];
-    list.push({
-      modelId,
-      name: String(remote?.name || remote?.handle || "Cuenta").trim() || "Cuenta",
-    });
-    assigned.set(userId, list);
-  }
-  return assigned;
+  if (ids.length === 0) return new Map();
+  const key = [...ids].sort().join(",");
+  return cachedQuery(`reports:assigned:${key}`, 5 * 60_000, async () => {
+    const assigned = new Map<string, AssignedAccount[]>();
+    // Single FK-joined query instead of 2 sequential round-trips!
+    const { data: links, error } = await supabase
+      .from("model_assignments")
+      .select("user_id,model_id,models(id,name,handle)")
+      .in("user_id", ids);
+    if (error) throw error;
+    for (const link of links ?? []) {
+      const remote = firstRel<{ id?: string; name?: string; handle?: string }>(link.models);
+      const modelId = String(remote?.id || link.model_id || "");
+      if (!modelId) continue;
+      const userId = link.user_id as string;
+      const list = assigned.get(userId) ?? [];
+      list.push({
+        modelId,
+        name: String(remote?.name || remote?.handle || "Cuenta").trim() || "Cuenta",
+      });
+      assigned.set(userId, list);
+    }
+    return assigned;
+  });
 }
 
 async function listDropperReportAccounts(ids: string[]): Promise<Map<string, AssignedAccount[]>> {
-  const { data, error } = await supabase.rpc("dropper_report_accounts").in("user_id", ids);
-  if (error) throw error;
-  const assigned = new Map<string, AssignedAccount[]>();
-  for (const row of data ?? []) {
-    const userId = row.user_id as string;
-    const accounts = assigned.get(userId) ?? [];
-    accounts.push({ modelId: row.model_id as string, name: row.account_name as string });
-    assigned.set(userId, accounts);
-  }
-  return assigned;
+  if (ids.length === 0) return new Map();
+  const key = [...ids].sort().join(",");
+  return cachedQuery(`reports:dropper-accounts:${key}`, 5 * 60_000, async () => {
+    const { data, error } = await supabase.rpc("dropper_report_accounts").in("user_id", ids);
+    if (error) throw error;
+    const assigned = new Map<string, AssignedAccount[]>();
+    for (const row of data ?? []) {
+      const userId = row.user_id as string;
+      const accounts = assigned.get(userId) ?? [];
+      accounts.push({ modelId: row.model_id as string, name: row.account_name as string });
+      assigned.set(userId, accounts);
+    }
+    return assigned;
+  });
 }
 
 async function listScheduleSlots(ids: string[], role?: ShiftRole): Promise<Map<string, ScheduleSlot[]>> {
-  const slots = new Map<string, ScheduleSlot[]>();
-  if (ids.length === 0) return slots;
-  const [{ data, error }, templatesResult] = await Promise.all([
-    supabase
-      .from("schedules")
-      .select("user_id,day_of_week,start_time,end_time")
-      .in("user_id", ids),
-    role ? listShiftTemplates() : Promise.resolve(null),
-  ]);
-  if (error) throw error;
-  const templates = templatesResult?.templates ?? [];
-  for (const row of data ?? []) {
-    const id = row.user_id as string;
-    const startStr = normalizeShiftTime(String(row.start_time));
-    const endStr = normalizeShiftTime(String(row.end_time));
-    const matched = role
-      ? templates.find((item) => item.role === role && item.start === startStr && item.end === endStr)
-      : undefined;
-    const list = slots.get(id) ?? [];
-    list.push({
-      day: Number(row.day_of_week),
-      start: minutesOf(String(row.start_time)),
-      end: minutesOf(String(row.end_time)),
-      ...(matched
-        ? {
-          graceBeforeMinutes: role === "chatter" ? 0 : matched.graceBeforeMinutes,
-          graceAfterMinutes: matched.graceAfterMinutes,
-        }
-        : {}),
-    });
-    slots.set(id, list);
-  }
-  return slots;
+  if (ids.length === 0) return new Map();
+  const key = [...ids].sort().join(",");
+  return cachedQuery(`reports:schedules:${role ?? "all"}:${key}`, 5 * 60_000, async () => {
+    const slots = new Map<string, ScheduleSlot[]>();
+    const [{ data, error }, templatesResult] = await Promise.all([
+      supabase
+        .from("schedules")
+        .select("user_id,day_of_week,start_time,end_time")
+        .in("user_id", ids),
+      role ? listShiftTemplates() : Promise.resolve(null),
+    ]);
+    if (error) throw error;
+    const templates = templatesResult?.templates ?? [];
+    for (const row of data ?? []) {
+      const id = row.user_id as string;
+      const startStr = normalizeShiftTime(String(row.start_time));
+      const endStr = normalizeShiftTime(String(row.end_time));
+      const matched = role
+        ? templates.find((item) => item.role === role && item.start === startStr && item.end === endStr)
+        : undefined;
+      const list = slots.get(id) ?? [];
+      list.push({
+        day: Number(row.day_of_week),
+        start: minutesOf(String(row.start_time)),
+        end: minutesOf(String(row.end_time)),
+        ...(matched
+          ? {
+            graceBeforeMinutes: role === "chatter" ? 0 : matched.graceBeforeMinutes,
+            graceAfterMinutes: matched.graceAfterMinutes,
+          }
+          : {}),
+      });
+      slots.set(id, list);
+    }
+    return slots;
+  });
 }
 
 async function listActiveChatters(): Promise<{ id: string; name: string }[]> {
@@ -2220,16 +2331,18 @@ async function listActiveChatters(): Promise<{ id: string; name: string }[]> {
 }
 
 async function listActiveByRole(role: "chatter" | "dropper"): Promise<{ id: string; name: string }[]> {
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("id,full_name,username")
-    .eq("role", role)
-    .eq("is_active", true);
-  if (error) throw error;
-  return (data ?? []).map((row) => ({
-    id: row.id as string,
-    name: displayName(row.full_name as string | null, row.username as string | null),
-  }));
+  return cachedQuery(`reports:active-role:${role}`, 5 * 60_000, async () => {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("id,full_name,username")
+      .eq("role", role)
+      .eq("is_active", true);
+    if (error) throw error;
+    return (data ?? []).map((row) => ({
+      id: row.id as string,
+      name: displayName(row.full_name as string | null, row.username as string | null),
+    }));
+  });
 }
 
 type ReportWindow = ReportRangeId | { from: string | null; to: string };
@@ -2239,38 +2352,55 @@ function resolveWindow(range: ReportWindow, timeZone: string): { from: string | 
 }
 
 async function listAccessibleModelNames(): Promise<Map<string, string>> {
-  const names = new Map<string, string>();
-  try {
-    const { data, error } = await supabase.from("models").select("id,name,handle");
-    if (error || !data) return names;
-    for (const row of data) {
-      const id = String(row.id ?? "").trim();
-      if (!id) continue;
-      const label = String(row.name || row.handle || "Cuenta").trim() || "Cuenta";
-      names.set(id, label);
+  return cachedQuery("reports:model-names", 5 * 60_000, async () => {
+    const names = new Map<string, string>();
+    try {
+      const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (inTauri) {
+        const models = await getModels();
+        for (const model of models) {
+          const id = model.id.trim();
+          if (!id) continue;
+          const label = String(model.display_name || model.username || "Cuenta").trim() || "Cuenta";
+          names.set(id, label);
+        }
+        return names;
+      }
+      const { data, error } = await supabase.from("models").select("id,name,handle");
+      if (error || !data) return names;
+      for (const row of data) {
+        const id = String(row.id ?? "").trim();
+        if (!id) continue;
+        const label = String(row.name || row.handle || "Cuenta").trim() || "Cuenta";
+        names.set(id, label);
+      }
+    } catch {
+      // Ignore transient errors and fall back to assigned accounts.
     }
-  } catch {
-    // Ignore transient errors and fall back to assigned accounts.
-  }
-  return names;
+    return names;
+  });
 }
 
 async function listChatterSales(
   range: ReportWindow,
   timeZone: string,
   onlyEmployeeId: string | null,
+  chatters: { id: string; name: string }[],
+  modelNamesById: Map<string, string>,
+  fallbackProfile?: { id: string; full_name: string; username: string; role: string },
 ): Promise<SalePoint[]> {
   const minChatter = chatterMinDate(timeZone);
   const { from, to } = resolveWindow(range, timeZone);
   const effectiveFrom = clampMinIso(from, minChatter);
   if (new Date(effectiveFrom).getTime() >= new Date(to).getTime()) return [];
+  const chatterNameById = new Map(chatters.map((chatter) => [chatter.id, chatter.name]));
   const pageSize = 1000;
   const rows: SalePoint[] = [];
   for (let page = 0; page < 50; page += 1) {
     let query = supabase
       .from("sales")
       .select(
-        "id,model_id,employee_id,fan_platform_id,category,source_id,amount_gross,amount_net,recorded_at,profiles(full_name,username,role),models(name,handle)",
+        "id,model_id,employee_id,fan_platform_id,category,source_id,amount_gross,amount_net,recorded_at",
       )
       .in("category", ["ppv", "message", "tip"])
       .gte("recorded_at", effectiveFrom)
@@ -2284,20 +2414,27 @@ async function listChatterSales(
     const batch = data ?? [];
     for (const row of batch) {
       if (!row.employee_id) continue;
+      const employeeId = row.employee_id as string;
       const gross = Number(row.amount_gross);
       if (!Number.isFinite(gross) || gross <= 0) continue;
-      const profile = relation(row.profiles);
-      const modelRel = firstRel<{ name?: string; handle?: string }>(row.models);
-      const resolvedModelName = String(modelRel?.name || modelRel?.handle || "").trim() || undefined;
+      const modelId = (row.model_id as string | null) ?? undefined;
+      const isKnownChatter = chatterNameById.has(employeeId);
+      const isFallback = fallbackProfile && fallbackProfile.id === employeeId;
+      const name = isKnownChatter
+        ? chatterNameById.get(employeeId)!
+        : isFallback
+          ? displayName(fallbackProfile.full_name, fallbackProfile.username)
+          : "Sin nombre";
+      const role = isKnownChatter ? "chatter" : isFallback ? fallbackProfile.role : null;
       rows.push({
-        employeeId: row.employee_id as string,
-        name: displayName(profile?.full_name, profile?.username),
-        role: profile?.role ?? null,
+        employeeId,
+        name,
+        role,
         gross,
         net: Number(row.amount_net),
         at: row.recorded_at as string,
-        modelId: (row.model_id as string | null) ?? undefined,
-        modelName: resolvedModelName,
+        modelId,
+        modelName: modelId ? modelNamesById.get(modelId) : undefined,
         fanId: normalizeFanId(row.fan_platform_id as string | null),
         category: normalizeSaleCategory(String(row.category ?? "")),
         sourceId: (row.source_id as string | null) ?? null,
@@ -2943,11 +3080,4 @@ function displayName(fullName: string | null | undefined, username: string | nul
   if (name) return name;
   const handle = username?.trim();
   return handle || "Sin nombre";
-}
-
-function relation(
-  value: { full_name?: string | null; username?: string | null; role?: string | null } | { full_name?: string | null; username?: string | null; role?: string | null }[] | null,
-): { full_name?: string | null; username?: string | null; role?: string | null } | null {
-  if (Array.isArray(value)) return value[0] ?? null;
-  return value;
 }

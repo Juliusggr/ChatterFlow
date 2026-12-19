@@ -73,8 +73,22 @@ export function ResponseReports({live=false,compact=false,range="today",timeZone
   const [revision,retry] = useState(0);
   useEffect(() => {
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const intervalMs = live ? 30_000 : 60_000;
+    const shouldPoll = live || range === "today";
     setData(null); setError(""); setEmployee(""); setModel(""); setShift("");
+    const scheduleNext = () => {
+      if (!shouldPoll || stopped) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (stopped) return;
+        if (document.visibilityState === "hidden") {
+          scheduleNext();
+          return;
+        }
+        void refresh();
+      }, intervalMs);
+    };
     async function refresh() {
       try {
         const window = queryWindow(range,timeZone);
@@ -87,11 +101,22 @@ export function ResponseReports({live=false,compact=false,range="today",timeZone
       } catch {
         if (!stopped) setError("No se pudo actualizar la actividad.");
       } finally {
-        if (!stopped && (live || range==="today")) timer=setTimeout(refresh,15000);
+        scheduleNext();
       }
     }
+    const onVisibility = () => {
+      if (shouldPoll && !stopped && document.visibilityState === "visible") {
+        if (timer !== undefined) clearTimeout(timer);
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void refresh();
-    return () => {stopped=true;clearTimeout(timer);};
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   },[live,range,timeZone,revision]);
   const filtered = useMemo(() => (data ?? []).filter(r => (!employee || employee===r.employee) &&
     (!model || model===r.modelId) && (!shift || shift===r.shift)),[data,employee,model,shift]);

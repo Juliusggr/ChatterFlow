@@ -5,7 +5,7 @@ import {
   clockIn,
   clockOut,
   listActiveShifts,
-  subscribeActiveShifts,
+  subscribeShiftStatus,
   type ActiveShift,
 } from "../agency";
 import { syncDropperShiftRecords } from "../reports/data";
@@ -55,13 +55,13 @@ export function Topbar({
 
   useEffect(() => {
     loadShift();
-    const stop = subscribeActiveShifts(loadShift);
+    const stop = subscribeShiftStatus(userId, loadShift);
     window.addEventListener(SHIFT_CHANGED_EVENT, loadShift);
     return () => {
       stop();
       window.removeEventListener(SHIFT_CHANGED_EVENT, loadShift);
     };
-  }, [loadShift]);
+  }, [loadShift, userId]);
 
   useEffect(() => {
     if (!myShift) return;

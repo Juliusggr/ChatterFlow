@@ -59,8 +59,9 @@ pub fn set_supabase_session(
         .as_deref()
         .is_some_and(|token| !token.trim().is_empty());
     let user_changed = store.set_session(access_token, user_id, role);
-    if user_changed {
+    if !has_next || user_changed {
         notif_engine.reset_all_states();
+        sessions::revoke_all_model_access_sync(&app);
     }
     if has_next && (!had_session || user_changed) {
         sessions::start_background_monitors(app);
@@ -79,9 +80,17 @@ pub async fn get_models(
 pub async fn refresh_models(
     app: AppHandle,
     store: State<'_, SupabaseStore>,
+    force: Option<bool>,
 ) -> Result<Vec<ModelAccount>, String> {
-    let previous = store.cached_model_ids();
-    store.invalidate_model_list();
+    let mut previous = sessions::all_tracked_model_ids(&app);
+    for id in store.cached_model_ids() {
+        if !previous.contains(&id) {
+            previous.push(id);
+        }
+    }
+    if force.unwrap_or(true) {
+        store.invalidate_model_list();
+    }
     let accounts = sessions::list_accounts(&app, &store).await?;
     let next: Vec<String> = accounts.iter().map(|account| account.model.id.clone()).collect();
     for removed in previous.iter().filter(|id| !next.contains(id)) {
@@ -154,6 +163,7 @@ pub async fn set_notifications_open(
 
 #[tauri::command]
 pub async fn activity_io(
+    app: AppHandle,
     webview: tauri::Webview,
     store: State<'_, SupabaseStore>,
     model_id: String,
@@ -172,9 +182,44 @@ pub async fn activity_io(
     if actor.as_deref() != Some(user.as_str()) {
         return Err("La sesión cambió".into());
     }
-    store.activity_io(&sessions::resolve_model_alias(&model_id), &user,
+    let effective_model_id = sessions::resolve_model_alias(&model_id);
+    store.activity_io(&effective_model_id, &user,
         serde_json::Value::Array(events), serde_json::Value::Array(keys))
-        .await.map_err(|err| err.to_string())
+        .await
+        .map_err(|err| {
+            if crate::supabase::is_forbidden_error(&err) {
+                let app_bg = app.clone();
+                let failed_model = effective_model_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Manager;
+                    let Some(bg_store) = app_bg.try_state::<SupabaseStore>() else {
+                        return;
+                    };
+                    bg_store.invalidate_model_list();
+                    if let Ok(allowed_models) = bg_store.list_models().await {
+                        let allowed: std::collections::HashSet<String> =
+                            allowed_models.into_iter().map(|m| m.id).collect();
+                        let mut revoked_any = false;
+                        for tracked_id in sessions::all_tracked_model_ids(&app_bg) {
+                            if !allowed.contains(&tracked_id)
+                                && !allowed.contains(&sessions::resolve_model_alias(&tracked_id))
+                            {
+                                sessions::revoke_model_access(&app_bg, &tracked_id).await;
+                                revoked_any = true;
+                            }
+                        }
+                        if !allowed.contains(&failed_model) {
+                            sessions::revoke_model_access(&app_bg, &failed_model).await;
+                            revoked_any = true;
+                        }
+                        if revoked_any {
+                            let _ = app_bg.emit("models-changed", ());
+                        }
+                    }
+                });
+            }
+            err.to_string()
+        })
 }
 
 #[tauri::command]
@@ -381,6 +426,18 @@ pub async fn download_viewer_media(
 #[tauri::command]
 pub fn prepare_for_update(app: AppHandle) {
     sessions::shutdown_secondary_windows(&app);
+}
+
+#[tauri::command]
+pub async fn list_script_sends(
+    store: State<'_, SupabaseStore>,
+    model_id: String,
+    fan_platform_id: String,
+) -> Result<Vec<String>, String> {
+    store
+        .list_script_sends(&model_id, &fan_platform_id)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
