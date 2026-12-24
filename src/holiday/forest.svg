@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1440 360">
+  <defs>
+    <g id="pine">
+      <path d="M-4 0v-18h-32l18-31-12 1 17-30-9 1L0-134l22 57-9-1 17 30-12-1 18 31H4V0Z"/>
+      <path fill="#eff9ff" d="M0-134l14 36-10-6-3 8-6-6-9 4ZM-13-78l-8 14 11-5 5 6 7-9 11-6-10 2-6 4ZM-18-49l-8 14 16-7 7 5 11-10-12 5-5-4Z"/>
+    </g>
+    <g id="grove">
+      <use xlink:href="#pine" transform="translate(0 -8) scale(.62)"/>
+      <use xlink:href="#pine" transform="translate(28) scale(.92)"/>
+      <use xlink:href="#pine" transform="translate(56 3) scale(.43)"/>
+      <use xlink:href="#pine" transform="translate(83 -2) scale(.76)"/>
+      <use xlink:href="#pine" transform="translate(110) scale(.57)"/>
+    </g>
+    <g id="cabin">
+      <path d="M0 0v-52l42-39 42 39V0Z" fill="#863647"/>
+      <path d="M84 0v-52h68V0Z" fill="#582e40"/>
+      <path d="M99-77v-30h14v30" fill="#5f3541"/>
+      <path fill="#e6f5fb" d="M42-93h81l39 46H81Z"/>
+      <path d="M-5-48l47-45 45 45h71M96-107h20" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+      <path fill="#ffcf78" d="M11-33h15v19H11zM59-33h15v19H59zM99-33h14v19H99zM126-33h14v19h-14z"/>
+      <path fill="#392b3b" d="M33 0v-36h18V0Z"/>
+      <circle fill="#ffe0a3" cy="-56" cx="42" r="8"/>
+      <path stroke="#9d5146" stroke-width="2" d="M42-64v16m-8-8h16M11-25h15m33 0h15m25 0h14m13 0h14"/>
+      <path stroke="#ffd681" stroke-width="4" stroke-dasharray="1 11" stroke-linecap="round" fill="none" d="M0-43l42-41 41 41h71"/>
+    </g>
+  </defs>
+  <path fill="#e6f7fa" opacity=".23" d="M0 121Q123 108 317 206T814 230T1440 115V360H0Z"/>
+  <path fill="#d5e7f0" opacity=".55" d="M0 196Q150 141 416 236T951 227T1440 169V360H0Z"/>
+  <g fill="#427183" opacity=".82">
+    <use xlink:href="#grove" transform="translate(0 209)"/>
+    <use xlink:href="#grove" transform="translate(115 210) scale(.64)"/>
+    <use xlink:href="#grove" transform="translate(187 231) scale(.51)"/>
+    <use xlink:href="#grove" transform="translate(295 246) scale(.72)"/>
+    <use xlink:href="#grove" transform="translate(390 267) scale(.45)"/>
+    <use xlink:href="#grove" transform="translate(890 262) scale(.44)"/>
+    <use xlink:href="#grove" transform="translate(945 252) scale(.64)"/>
+    <use xlink:href="#grove" transform="translate(1033 235) scale(.73)"/>
+    <use xlink:href="#grove" transform="translate(1128 215) scale(.55)"/>
+    <use xlink:href="#grove" transform="translate(1200 220) scale(.82)"/>
+    <use xlink:href="#grove" transform="translate(1305 214) scale(1.12)"/>
+  </g>
+  <path fill="#b9d6e6" d="M0 184Q243 186 552 281Q884 254 1440 166V360H0Z"/>
+  <use xlink:href="#cabin" transform="translate(1070 250) scale(.66)"/>
+  <use xlink:href="#cabin" transform="translate(1200 237) scale(.96)"/>
+  <use xlink:href="#cabin" transform="translate(181 258) scale(1.1)"/>
+  <g fill="#235365">
+    <use xlink:href="#grove" transform="translate(49 256) scale(1.24)"/>
+    <use xlink:href="#pine" transform="translate(342 272) scale(.9)"/>
+    <use xlink:href="#pine" transform="translate(382 277) scale(.58)"/>
+    <use xlink:href="#pine" transform="translate(1182 249) scale(1.13)"/>
+    <use xlink:href="#pine" transform="translate(1007 283) scale(.7)"/>
+  </g>
+  <path fill="#e3f1f7" d="M0 249Q178 221 460 276T956 263T1440 209V360H0Z"/>
+  <path fill="#c7e1ed" d="M0 220Q219 309 672 294T1440 274V360H0Z"/>
+  <path fill="#f5fbfc" d="M0 289Q237 243 584 319Q801 350 1119 284Q1310 248 1440 303V360H0Z"/>
+  <g fill="#133749">
+    <use xlink:href="#pine" transform="translate(28 340) scale(2.5)"/>
+    <use xlink:href="#pine" transform="translate(122 351) scale(1.47)"/>
+    <use xlink:href="#pine" transform="translate(175 354) scale(.89)"/>
+    <use xlink:href="#pine" transform="translate(1303 347) scale(1.33)"/>
+    <use xlink:href="#pine" transform="translate(1357 321) scale(1.06)"/>
+    <use xlink:href="#pine" transform="translate(1421 353) scale(2.31)"/>
+  </g>
+  <path fill="#d3e8f2" d="M0 309Q200 328 325 360H0ZM1440 303Q1314 315 1102 360H1440Z"/>
+</svg>

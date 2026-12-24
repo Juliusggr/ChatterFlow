@@ -1,7 +1,9 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { HolidayProvider } from "./holiday/Holiday";
 import "./index.css";
+import "./holiday/holiday.css";
 
 const root = document.getElementById("root");
 if (!root) {
@@ -10,6 +12,8 @@ if (!root) {
 
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <HolidayProvider>
+      <App />
+    </HolidayProvider>
   </StrictMode>,
 );

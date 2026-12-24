@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <path fill="#cc2535" d="M22 91Q38 78 76 89L69 96L51 92L34 98Z"/>
+  <path fill="#aace32" stroke="#608721" stroke-width="2" d="M50 89C37 89 29 79 15 76L19 73Q5 71 3 58L10 60Q5 53 12 48Q22 49 24 31L77 31Q77 50 90 47Q94 51 90 56L97 52Q96 66 82 70L88 72C70 76 64 89 50 89Z"/>
+  <path fill="#c4e43d" d="M20 57Q50 77 82 54Q78 72 50 84Q29 75 20 57"/>
+  <path fill="#d32638" d="M20 34Q33 2 67 5Q87 7 91 28Q80 19 70 21L78 31Z"/>
+  <path fill="#fffdf6" stroke="#d4cabe" stroke-width="1.5" d="M18 27Q54 15 79 27Q86 32 80 39Q50 31 20 41Q13 37 18 27Z"/>
+  <circle cx="89" cy="30" r="9" stroke="#d4cabe" fill="#fffdf6"/>
+  <path fill="#ffe473" d="M26 42L47 52Q26 62 26 42M74 40L53 51Q75 60 74 40"/>
+  <path stroke="#ad321b" stroke-width="6" stroke-linecap="round" d="M39 49v1m22-3v1"/>
+  <path fill="#203016" d="M13 38Q25 46 26 37Q41 40 48 53Q31 49 13 38M86 34Q77 42 73 35Q57 40 52 52Q71 45 86 34M43 56Q50 53 57 55Q52 65 43 56"/>
+  <path fill="none" stroke="#314817" stroke-linecap="round" stroke-width="3" d="M17 61Q52 86 82 54M13 63Q14 58 22 59M76 53Q83 49 87 55M45 76Q52 78 58 74"/>
+</svg>

@@ -17,6 +17,7 @@ import {
 } from "./agency";
 import { avatarColor, initials } from "./types";
 import { UpdateBanner } from "./Updater";
+import { HolidayPicker, HolidayPortrait, WinterScene } from "./holiday/Holiday";
 
 const LEGACY_SAVED_ACCOUNTS_KEY = "cf-saved-accounts-v1";
 
@@ -145,8 +146,11 @@ export function LoginScreen({ onSignedIn }: { onSignedIn: (profile: AgencyProfil
   return (
     <div className="flex h-full flex-col overflow-y-auto" style={{ background: "var(--bg)" }}>
       <UpdateBanner />
-      <main className="flex flex-1 items-center justify-center px-6 py-8">
+      <main className="cf-login relative flex flex-1 items-center justify-center px-6 py-8">
+        <WinterScene />
+        <HolidayPicker login />
         <div className="cf-card w-full max-w-sm" style={{ padding: "1.75rem" }}>
+          <HolidayPortrait />
           <h1 className="text-2xl font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
             CreatorFloww
           </h1>

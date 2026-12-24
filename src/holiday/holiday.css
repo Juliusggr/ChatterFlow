@@ -1,0 +1,229 @@
+/* The existing aliases for reports, controls and navigation inherit these tokens. */
+html[data-holiday="santa"] {
+  --holiday-accent: #ac1e39;
+  --holiday-bright: #ff9a9f;
+  --holiday-sky: #50182e;
+  --holiday-horizon: #cd5360;
+}
+html[data-holiday="elves"] {
+  --holiday-accent: #006247;
+  --holiday-bright: #76e2b7;
+  --holiday-sky: #073b39;
+  --holiday-horizon: #2a987a;
+}
+html[data-holiday="grinch"] {
+  --holiday-accent: #486308;
+  --holiday-bright: #c1ec4a;
+  --holiday-sky: #202e18;
+  --holiday-horizon: #8aaa33;
+}
+
+html[data-holiday] {
+  --ink: var(--holiday-accent);
+  --paper: #fffefb;
+  --bg-canvas: color-mix(in srgb, var(--ink) 4%, var(--paper));
+  --bg-sidebar: color-mix(in srgb, var(--ink) 8%, var(--paper));
+  --bg-surface: var(--paper);
+  --bg-input: var(--paper);
+  --bg-surface-subtle: color-mix(in srgb, var(--ink) 7%, var(--paper));
+  --bg-pill: color-mix(in srgb, var(--ink) 14%, var(--paper));
+  --border-subtle: color-mix(in srgb, var(--ink) 17%, var(--paper));
+  --border-strong: color-mix(in srgb, var(--ink) 33%, var(--paper));
+  --text-primary: color-mix(in srgb, var(--ink) 28%, #131718);
+  --text-secondary: color-mix(in srgb, var(--ink) 23%, #484b4c);
+  --text-muted: color-mix(in srgb, var(--ink) 24%, #666867);
+  --action-primary-bg: var(--ink);
+  --action-primary-fg: var(--paper);
+  --action-primary-hover: color-mix(in srgb, var(--ink) 83%, black);
+}
+html.dark[data-holiday] {
+  --ink: var(--holiday-bright);
+  --paper: color-mix(in srgb, var(--holiday-sky) 28%, #141618);
+  --bg-canvas: color-mix(in srgb, var(--paper) 74%, black);
+  --bg-sidebar: color-mix(in srgb, var(--paper) 92%, black);
+  --text-primary: #faf8f3;
+  --text-secondary: color-mix(in srgb, var(--ink) 25%, #c5c7c7);
+  --text-muted: color-mix(in srgb, var(--ink) 18%, #a8aaaa);
+  --action-primary-hover: color-mix(in srgb, var(--ink) 78%, white);
+}
+[data-holiday] .cf-nav-active {
+  background: var(--action-primary-bg);
+  color: var(--action-primary-fg);
+}
+[data-holiday] :focus-visible,
+.holiday-picker :focus-visible { outline-color: var(--action-primary-bg); }
+[data-holiday] .cf-input:focus { border-color: var(--action-primary-bg); }
+
+.holiday-picker { flex: none; }
+.holiday-login-picker {
+  position: absolute;
+  top: 20px;
+  right: 24px;
+}
+.holiday-trigger, .holiday-close, .holiday-option, .holiday-snow-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.holiday-trigger {
+  width: 100%;
+  min-height: 36px;
+  justify-content: center;
+  padding: 4px 10px;
+  color: var(--text-secondary);
+}
+.holiday-login-picker .holiday-trigger,
+[data-holiday] .holiday-trigger {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+}
+.holiday-portrait { width: 30px; height: 30px; }
+.holiday-menu {
+  position: fixed;
+  inset: auto auto 16px 128px;
+  margin: 0;
+  width: min(352px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  box-shadow: 0 12px 36px -8px #120c1738;
+  padding: 16px;
+}
+.holiday-login-picker .holiday-menu { inset: 70px 24px auto auto; }
+@supports (position-area: top) {
+  .holiday-menu {
+    inset: auto;
+    position-area: top span-right;
+    margin-bottom: 8px;
+    position-try-fallbacks: flip-block;
+  }
+  .holiday-login-picker .holiday-menu {
+    inset: auto;
+    position-area: bottom span-left;
+    margin: 8px 0 0;
+  }
+}
+.holiday-close { padding: 6px; }
+.holiday-option {
+  position: relative;
+  flex: 1;
+  flex-direction: column;
+  padding: 14px 0 9px;
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+}
+.holiday-trigger:hover, .holiday-close:hover, .holiday-option:hover {
+  background: var(--bg-surface-subtle);
+}
+.holiday-option[aria-pressed="true"] {
+  color: var(--action-primary-bg);
+  background: var(--bg-surface-subtle);
+  border-color: currentColor;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.holiday-option svg { position: absolute; top: 6px; right: 6px; }
+.holiday-snow-switch { width: 100%; padding: 6px 0; }
+.holiday-snow-switch:disabled { cursor: not-allowed; color: var(--text-muted); }
+.holiday-snow-switch span {
+  margin-left: auto;
+  padding: 3px;
+  width: 34px;
+  border-radius: 12px;
+  background: var(--text-muted);
+}
+.holiday-snow-switch span::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  background: var(--bg-surface);
+  border-radius: 50%;
+}
+.holiday-snow-switch[aria-checked="true"] span { background: var(--action-primary-bg); }
+.holiday-snow-switch[aria-checked="true"] span::before { margin-left: auto; }
+
+/* Scenery stays in the free space beneath navigation or behind the login card. */
+.winter-scene {
+  position: relative;
+  pointer-events: none;
+  overflow: hidden;
+  flex: 1 0 0;
+  min-height: 0;
+  margin: 0 -8px -8px;
+  background: linear-gradient(transparent, var(--holiday-horizon));
+  mask-image: linear-gradient(transparent, black 44%);
+}
+.winter-scene > div { position: absolute; inset: 0; }
+.winter-forest {
+  background: url("./forest.svg") left bottom / auto clamp(62px, 100%, 150px) no-repeat;
+}
+.cf-login { isolation: isolate; }
+.cf-login .winter-scene {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  margin: 0;
+  mask-image: none;
+  background: linear-gradient(170deg, var(--holiday-sky) 3%, var(--holiday-horizon) 85%);
+}
+.cf-login .winter-forest { background-size: 100% auto; }
+.winter-sky {
+  background: url("./stars.svg") repeat;
+}
+.cf-login .winter-sky::before {
+  content: "";
+  position: absolute;
+  left: 13%;
+  top: 14%;
+  width: clamp(50px, 7vw, 110px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #fff3c9;
+  box-shadow: 0 0 70px 16px #ffd78d40;
+}
+.cf-login .cf-card > .holiday-portrait {
+  float: right;
+  width: 60px;
+  height: 60px;
+  margin: -6px -4px 0 4px;
+}
+[data-holiday] .cf-login .cf-card { box-shadow: 0 18px 48px -16px #1c0d244d; border-color: transparent; }
+@media (max-width: 780px), (max-height: 510px) {
+  .cf-login { padding-block: 80px 24px; }
+  .cf-login .winter-sky::before { display: none; }
+}
+@media (max-width: 500px), (max-height: 440px) {
+  .holiday-menu, .holiday-login-picker .holiday-menu { inset: 12px 12px auto; position-area: none; }
+}
+
+.winter-snow::before, .winter-snow::after {
+  content: "";
+  position: absolute;
+  inset: -240px -48px 0;
+  background:
+    radial-gradient(circle at 21px 17px, #fff 1.5px, transparent 2.5px),
+    radial-gradient(circle at 112px 73px, #fff 2px, transparent 3px),
+    radial-gradient(circle at 207px 124px, #fff 1px, transparent 2px),
+    radial-gradient(circle at 52px 170px, #fff 2px, transparent 3px),
+    radial-gradient(circle at 153px 218px, #fff 1px, transparent 2px);
+  background-size: 238px 240px;
+  opacity: .82;
+}
+.winter-snow::after { background-size: 314px 240px; background-position: 54px 92px; opacity: .45; }
+@media (prefers-reduced-motion: no-preference) {
+  .winter-snow::before { animation: snowfall 8s linear infinite; }
+  .winter-snow::after { animation: snowfall 14s linear infinite; }
+}
+@keyframes snowfall {
+  0% { transform: translate(0, 0); }
+  50% { transform: translate(28px, 120px); }
+  100% { transform: translate(0, 240px); }
+}

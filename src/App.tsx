@@ -46,6 +46,7 @@ import { ModelsView } from "./ModelsView";
 import { TeamsView } from "./TeamsView";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { Topbar } from "./components/Topbar";
+import { HolidayPicker, WinterScene } from "./holiday/Holiday";
 import { useNotifications, type IncomingCfNotification } from "./hooks/useNotifications";
 import {
   AppUpdaterProvider,
@@ -520,6 +521,7 @@ function AppShell({
               </button>
             );
           })}
+          <WinterScene />
         </nav>
 
         {/* Footer: sync, version, user, theme toggle */}
@@ -541,6 +543,7 @@ function AppShell({
               ) : null}
             </div>
           ) : null}
+          <HolidayPicker compact={!navOpen} />
           <SidebarUpdateControl navOpen={navOpen} />
           <div className={`flex items-center ${navOpen ? "justify-between gap-2" : "flex-col gap-1"}`}>
             <button
