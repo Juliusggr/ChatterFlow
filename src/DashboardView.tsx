@@ -28,14 +28,16 @@ import {
 import {
   dashboardWindow,
   deleteShift,
+  getFanCounts,
   invalidateDashboardCache,
-  loadDashboardSnapshot,
+  loadDashboardRevenue,
+  loadDashboardShifts,
   subscribeActiveShifts,
-  type DashboardSnapshot,
   type EmployeeSaleTotal,
 } from "./agency";
 import { Card, SegmentedTabs } from "./components/ui";
 import { loadChatterRankings } from "./reports/data";
+import { useReportQuery } from "./reports/useReportQuery";
 import { useReportTimeZone, useShiftChanged } from "./reports/useReportTimeZone";
 import { formatCheckout, formatMoney, formatShiftDate, formatShiftTime } from "./types";
 
@@ -68,20 +70,24 @@ export function DashboardView({
   const [range, setRange] = useState<TimeRange>("today");
   const [timeZone] = useReportTimeZone();
   const [basis, setBasis] = useState<EarningsBasis>("gross");
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [subsMode, setSubsMode] = useState<"income" | "fans">("income");
 
-  const revenue = snapshot?.revenue ?? null;
-  const shifts = snapshot?.shifts ?? [];
-  const clockedIn = snapshot?.clockedIn ?? [];
-  const sales = snapshot?.salesByBasis[basis] ?? [];
-  const channels = snapshot?.channelsByBasis[basis] ?? [];
-  const fans = snapshot?.fans ?? null;
+  const period = `${range}:${timeZone}`;
+  const income = useReportQuery(period, () => loadDashboardRevenue(range, timeZone), refresh);
+  const team = useReportQuery(period, () => loadDashboardShifts(range, timeZone), refresh);
+  const ranking = useReportQuery(period, () => loadChatterRankings(dashboardWindow(range, timeZone), timeZone), refresh);
+  const fanCounts = useReportQuery("fans", getFanCounts, refresh);
+  const revenue = income.data?.revenue;
+  const channels = income.data?.channels[basis] ?? [];
+  const shifts = team.data?.shifts ?? [];
+  const clockedIn = team.data?.clockedIn ?? [];
+  const sales = ranking.data?.[basis] ?? [];
+  const fans = fanCounts.data;
+  const error = deleteError ?? income.error ?? team.error ?? ranking.error;
 
   useShiftChanged(useCallback(() => {
     invalidateDashboardCache();
@@ -130,32 +136,8 @@ export function DashboardView({
     };
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    const windowBounds = dashboardWindow(range, timeZone);
-    Promise.all([
-      loadDashboardSnapshot(range, timeZone),
-      loadChatterRankings(windowBounds, timeZone).catch(() => null),
-    ])
-      .then(([next, rankings]) => {
-        if (!alive) return;
-        setSnapshot(rankings ? { ...next, salesByBasis: rankings } : next);
-        setError(null);
-      })
-      .catch((caught) => {
-        if (!alive) return;
-        setError(errorMessage(caught));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [range, timeZone, refresh]);
-
   async function removeShift(id: string) {
+    setDeleteError(null);
     setDeletingId(id);
     try {
       await deleteShift(id);
@@ -163,7 +145,7 @@ export function DashboardView({
       setPendingDeleteId(null);
       setRefresh((current) => current + 1);
     } catch (caught) {
-      setError(errorMessage(caught));
+      setDeleteError(errorMessage(caught));
     } finally {
       setDeletingId(null);
     }
@@ -220,29 +202,32 @@ export function DashboardView({
             <div className="mt-5 grid gap-4 sm:grid-cols-3">
               <RevenueFigure
                 label="Ingreso bruto"
-                value={loading && !revenue ? null : formatMoney(revenue?.gross ?? 0)}
+                value={revenue ? formatMoney(revenue.gross) : income.loading ? null : "—"}
                 onOpen={onOpenAnalytics}
               />
               <RevenueFigure
                 label="Ingreso neto"
-                value={loading && !revenue ? null : formatMoney(revenue?.net ?? 0)}
+                value={revenue ? formatMoney(revenue.net) : income.loading ? null : "—"}
                 onOpen={onOpenAnalytics}
               />
               <RevenueFigure
                 label="Promedio diario"
-                value={loading && !revenue ? null : formatMoney(revenue?.averageDaily ?? 0)}
+                value={revenue ? formatMoney(revenue.averageDaily) : income.loading ? null : "—"}
                 onOpen={onOpenAnalytics}
               />
             </div>
             <div
-              className="mt-5 h-60"
+              className={`mt-5 h-60 ${income.loading ? "cf-skeleton rounded-xl" : ""}`}
               role="img"
-              aria-label={`Ingresos por día. Bruto ${formatMoney(revenue?.gross ?? 0)}, neto ${formatMoney(revenue?.net ?? 0)}.`}
+              aria-busy={income.loading}
+              aria-label={revenue
+                ? `Ingresos por día. Bruto ${formatMoney(revenue.gross)}, neto ${formatMoney(revenue.net)}.`
+                : income.loading ? "Cargando ingresos" : "Ingresos no disponibles"}
             >
-              <ResponsiveContainer width="100%" height="100%">
+              {revenue && <ResponsiveContainer width="100%" height="100%">
                 {/* Nested bars: the narrower Neto bar sits inside the wider Bruto bar. */}
                 <BarChart
-                  data={revenue?.bars ?? []}
+                  data={revenue.bars}
                   barGap={-20}
                   barCategoryGap="20%"
                   margin={{ top: 8, right: 4, left: 0, bottom: 0 }}
@@ -271,10 +256,10 @@ export function DashboardView({
                     }}
                     formatter={(value) => formatMoney(Number(value))}
                   />
-                  <Bar dataKey="gross" name="Bruto" barSize={24} fill="var(--accent-stone-bar)" radius={[6, 6, 0, 0]} />
-                  <Bar dataKey="net" name="Neto" barSize={16} fill="var(--accent-charcoal)" radius={[5, 5, 0, 0]} />
+                  <Bar dataKey="gross" name="Bruto" barSize={24} fill="var(--accent-stone-bar)" radius={[6, 6, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="net" name="Neto" barSize={16} fill="var(--accent-charcoal)" radius={[5, 5, 0, 0]} isAnimationActive={false} />
                 </BarChart>
-              </ResponsiveContainer>
+              </ResponsiveContainer>}
             </div>
           </Card>
 
@@ -312,22 +297,24 @@ export function DashboardView({
                     style={{ color: "var(--text-primary)" }}
                   >
                     {showingFans ? (
-                      loading && fans == null ? (
+                      fanCounts.loading ? (
                         <span className="cf-skeleton inline-block h-8 w-24 rounded-lg" />
                       ) : fans?.total == null ? (
                         "—"
                       ) : (
                         fans.total.toLocaleString("es")
                       )
-                    ) : loading && channels.length === 0 ? (
+                    ) : income.loading ? (
                       <span className="cf-skeleton inline-block h-8 w-24 rounded-lg" />
                     ) : (
-                      formatMoney(total)
+                      income.error ? "—" : formatMoney(total)
                     )}
                   </p>
                   {showingFans ? (
                     <ul className="mt-3 flex max-h-14 flex-col gap-1 overflow-auto text-xs" aria-label="Fans por cuenta">
-                      {(fans?.accounts ?? []).length === 0 ? (
+                      {fanCounts.loading ? null : fanCounts.error ? (
+                        <li>Datos no disponibles</li>
+                      ) : (fans?.accounts ?? []).length === 0 ? (
                         <li style={{ color: "var(--text-muted)" }}>Sin cuentas</li>
                       ) : (
                         fans?.accounts.map((account) => (
@@ -369,7 +356,9 @@ export function DashboardView({
           <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
             {basis === "net" ? "Neto del período" : "Bruto del período"}
           </p>
-          {sales.length === 0 ? (
+          {!ranking.data ? (
+            <PanelStatus loading={ranking.loading} />
+          ) : sales.length === 0 ? (
             <EmptyState icon={CircleDollarSign} label="Sin ventas en este período" />
           ) : (
             <ol className="mt-4 flex flex-col gap-3">
@@ -383,7 +372,9 @@ export function DashboardView({
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Panel title="Mis turnos" icon={CalendarDays}>
-          {shifts.length === 0 ? (
+          {!team.data ? (
+            <PanelStatus loading={team.loading} />
+          ) : shifts.length === 0 ? (
             <EmptyState icon={CalendarDays} label="Sin turnos en este período" />
           ) : (
             <ul className="flex flex-col">
@@ -413,7 +404,9 @@ export function DashboardView({
         </Panel>
 
         <Panel title="Empleados activos" icon={Users}>
-          {clockedIn.length === 0 ? (
+          {!team.data ? (
+            <PanelStatus loading={team.loading} />
+          ) : clockedIn.length === 0 ? (
             <EmptyState icon={Users} label="No hay empleados con turno activo." />
           ) : (
             <ul className="flex flex-col gap-2">
@@ -452,7 +445,9 @@ export function DashboardView({
         </Panel>
 
         <Panel title="Ventas por empleado" icon={CircleDollarSign}>
-          {sales.length === 0 ? (
+          {!ranking.data ? (
+            <PanelStatus loading={ranking.loading} />
+          ) : sales.length === 0 ? (
             <EmptyState icon={CircleDollarSign} label="Sin ventas en este período" />
           ) : (
             <ul className="flex flex-col gap-1">
@@ -483,6 +478,16 @@ export function DashboardView({
         </Panel>
       </div>
     </section>
+  );
+}
+
+function PanelStatus({ loading }: { loading: boolean }) {
+  return loading ? (
+    <div className="cf-skeleton mt-4 h-24 rounded-xl" role="status">
+      <span className="sr-only">Cargando datos</span>
+    </div>
+  ) : (
+    <p className="mt-4 text-sm text-[var(--text-secondary)]">Datos no disponibles</p>
   );
 }
 

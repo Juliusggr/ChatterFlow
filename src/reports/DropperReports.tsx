@@ -34,6 +34,7 @@ import {
   type ReportRangeId,
 } from "./data";
 import { formatCount, moneyAxis } from "./format";
+import { useReportQuery } from "./useReportQuery";
 
 const SERIES = ["var(--report-series-1)", "var(--report-series-2)", "var(--report-series-3)"] as const;
 const RANKS = [
@@ -51,9 +52,6 @@ export function DropperReports({
   timeZone: string;
   canDeleteShifts?: boolean;
 }) {
-  const [report, setReport] = useState<DropperReport | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
@@ -83,30 +81,12 @@ export function DropperReports({
     };
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    setLoading((current) => (report === null ? true : current));
-    loadDropperReport(range, timeZone)
-      .then((next) => {
-        if (!alive) return;
-        setReport(next);
-        setError(null);
-      })
-      .catch((caught) => {
-        if (!alive) return;
-        setReport(null);
-        setError(errorMessage(caught));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [range, timeZone, refresh]);
-
-  if (loading) return <ReportLoading />;
-  if (error || !report) return <ReportError message={error ?? "No se pudo cargar el reporte"} />;
+  const { data: report, error } = useReportQuery(
+    `${range}:${timeZone}`,
+    () => loadDropperReport(range, timeZone),
+    refresh,
+  );
+  if (error) return <ReportError message={error} />;
   return (
     <DropperReportView
       report={report}
@@ -125,7 +105,7 @@ function DropperReportView({
   canDeleteShifts,
   onShiftDeleted,
 }: {
-  report: DropperReport;
+  report: DropperReport | null;
   timeZone: string;
   refreshToken?: number;
   canDeleteShifts: boolean;
@@ -174,7 +154,7 @@ function DropperReportView({
 
   const maxOperationalDate = useMemo(() => currentOperationalDateKey(timeZone), [timeZone]);
   const normalizedQuery = useMemo(() => normalizeSearchText(shiftQuery), [shiftQuery]);
-  const baseShiftGroups = selectedDate ? (dateShifts ?? []) : report.shiftGroups;
+  const baseShiftGroups = selectedDate ? (dateShifts ?? []) : (report?.shiftGroups ?? []);
   const filteredShiftGroups = useMemo(() => {
     if (!normalizedQuery) return baseShiftGroups;
     return baseShiftGroups.filter((group) => {
@@ -230,6 +210,8 @@ function DropperReportView({
       return next;
     });
   };
+
+  if (!report) return <ReportLoading />;
 
   const chartRows = report.labels.map((label, index) => {
     const row: Record<string, string | number> = { label };

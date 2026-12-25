@@ -67,14 +67,9 @@ export type DashboardChannelPoint = {
   ppv: number;
 };
 
-export type DashboardSnapshot = {
+type DashboardRevenue = {
   revenue: PeriodRevenue;
-  shifts: ShiftSummary[];
-  clockedIn: ActiveShift[];
-  onShift: boolean;
-  salesByBasis: Record<EarningsBasis, EmployeeSaleTotal[]>;
-  channelsByBasis: Record<EarningsBasis, DashboardChannelPoint[]>;
-  fans: FanCounts | null;
+  channels: Record<EarningsBasis, DashboardChannelPoint[]>;
 };
 
 const WEEKDAY_BY_INDEX: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -1131,12 +1126,9 @@ async function dashboardChannelsAndRevenue(
   hourly: boolean,
   timeZone: string,
   visibleModelIds: ReadonlySet<string> | null,
-): Promise<{
-  channels: Record<EarningsBasis, DashboardChannelPoint[]>;
-  revenue: PeriodRevenue;
-}> {
-  const slots = hourly ? eachZonedHour(from, timeZone) : eachZonedDay(from, to, timeZone);
+): Promise<DashboardRevenue> {
   const days = eachZonedDay(from, to, timeZone);
+  const slots = hourly ? eachZonedHour(from, timeZone) : days;
   const netMap = new Map<string, DashboardChannelPoint>(
     slots.map((slot) => [slot.key, { label: slot.label, subs: 0, tips: 0, posts: 0, ppv: 0 }]),
   );
@@ -1207,48 +1199,33 @@ export function invalidateDashboardCache(): void {
   invalidateCache("dashboard:");
 }
 
-/**
- * Fetches the Dashboard dataset via server-side SQL aggregation (exact 00:00–23:59 day bounds),
- * returning both Net and Gross series so toggling Neto/Bruto in the UI is instantaneous (0ms).
- */
-export async function loadDashboardSnapshot(
-  range: DashboardRange,
-  timeZone = getDashboardTimeZone(),
-): Promise<DashboardSnapshot> {
+// Keep charts independent from the shifts and sales ranking requests.
+export async function loadDashboardRevenue(range: DashboardRange, timeZone = getDashboardTimeZone()): Promise<DashboardRevenue> {
   const profile = await loadMyProfile();
-  const cacheKey = `dashboard:${profile?.id ?? "anon"}:${range}:${timeZone}`;
-  return cachedQuery(cacheKey, 60_000, async () => {
-    const { from, to } = rangeBounds(range, timeZone);
+  if (!profile) throw new Error("No hay una sesión activa");
+  const { from, to } = dashboardWindow(range, timeZone);
+  const key = `dashboard:revenue:${profile.id}:${timeZone}:${range}:${from}:${to}`;
+  return cachedQuery(key, 60_000, async () => {
     const hourly = range === "today" || range === "yesterday";
-
-    const [shifts, activeShifts, fans] = await Promise.all([
-      listMyShiftsForProfile(profile, from, to),
-      listActiveShifts(),
-      getFanCounts().catch(() => null),
-    ]);
-
-    const visibleModelIds = profile && isManager(profile.role)
+    const visibleModelIds = isManager(profile.role)
       ? null
-      : new Set((fans?.accounts ?? []).map((account) => account.modelId));
-    const { channels, revenue } = await dashboardChannelsAndRevenue(
-      from,
-      to,
-      hourly,
-      timeZone,
-      visibleModelIds,
-    );
-    const onShift = Boolean(profile && activeShifts.some((item) => item.userId === profile.id));
+      : new Set((await getFanCounts()).accounts.map((account) => account.modelId));
+    return dashboardChannelsAndRevenue(from, to, hourly, timeZone, visibleModelIds);
+  }, { prefix: "dashboard:revenue:", maxEntries: 8 });
+}
 
-    return {
-      revenue,
-      shifts,
-      clockedIn: activeShifts,
-      onShift,
-      salesByBasis: { net: [], gross: [] },
-      channelsByBasis: channels,
-      fans,
-    };
-  });
+export async function loadDashboardShifts(range: DashboardRange, timeZone: string) {
+  const profile = await loadMyProfile();
+  if (!profile) throw new Error("No hay una sesión activa");
+  const { from, to } = dashboardWindow(range, timeZone);
+  const key = `dashboard:shifts:${profile.id}:${from}:${to}`;
+  const [shifts, clockedIn] = await Promise.all([
+    cachedQuery(key, 60_000, () => listMyShiftsForProfile(profile, from, to), {
+      prefix: "dashboard:shifts:", maxEntries: 8,
+    }),
+    cachedQuery(`dashboard:active:${profile.id}`, 60_000, listActiveShifts),
+  ]);
+  return { shifts, clockedIn };
 }
 
 function eachZonedHour(fromIso: string, timeZone: string): { key: string; label: string }[] {

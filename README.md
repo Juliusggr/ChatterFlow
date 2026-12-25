@@ -319,7 +319,7 @@ ChatterFlow/
 | `AuthGate.tsx` | Comprueba la sesión de Supabase, carga el perfil activo del empleado y sincroniza el JWT con el backend Rust (`setSupabaseSession`). Muestra `LoginScreen` si no hay sesión. |
 | `LoginScreen.tsx` | Pantalla de acceso por usuario y contraseña. |
 | `supabase.ts` | Cliente `@supabase/supabase-js` y helper `usernameToEmail` (`@creatorfloww.local`). |
-| `agency.ts` | Capa de datos CRM en Supabase: login/logout, perfiles, CRUD de empleados, horarios, asignaciones de modelos, *clock in / clock out*, eliminación de turnos, carga paralela del Dashboard (`loadDashboardSnapshot`), registro de ventas (`recordSale`), conteo de fans, notas de fans y suscripciones Realtime. |
+| `agency.ts` | Capa de datos CRM en Supabase: login/logout, perfiles, CRUD de empleados, horarios, asignaciones de modelos, *clock in / clock out*, eliminación de turnos, carga independiente de ingresos y turnos del Dashboard (`loadDashboardRevenue`, `loadDashboardShifts`), registro de ventas (`recordSale`), conteo de fans, notas de fans y suscripciones Realtime. |
 | `shifts.ts` | Presets de horarios por rol (`DROPPER_SHIFTS` y `CHATTER_SHIFTS`, incluyendo turnos que cruzan la medianoche). |
 | `api.ts` | Envoltorio tipado de los comandos IPC de Tauri (`invoke`) para sesiones de modelos, pestañas de mensajes, notificaciones, vault y sincronización de sesión de Supabase. |
 | `types.ts` | Tipos compartidos (`Model`, `ScheduleDay`, `Weekday`) y helpers de formato (`formatMoney`, `formatStamp`, `modelLabel`, `initials`, `avatarColor`, `summarizeSchedule`, `blankSchedule`). |

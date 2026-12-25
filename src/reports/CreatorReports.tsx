@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { errorMessage, type EarningsBasis } from "../api";
+import type { EarningsBasis } from "../api";
+import { useReportQuery } from "./useReportQuery";
 import {
   CARD,
   DONUT,
@@ -21,34 +21,12 @@ import { loadCreatorReport, type CreatorReport, type ReportRangeId } from "./dat
 import { formatPercent, formatReportMoney, formatTrend, moneyAxis } from "./format";
 
 export function CreatorReports({ range, basis, timeZone }: { range: ReportRangeId; basis: EarningsBasis; timeZone: string }) {
-  const [report, setReport] = useState<CreatorReport | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    loadCreatorReport(range, basis, timeZone)
-      .then((next) => {
-        if (!alive) return;
-        setReport(next);
-        setError(null);
-      })
-      .catch((caught) => {
-        if (!alive) return;
-        setReport(null);
-        setError(errorMessage(caught));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [range, basis, timeZone]);
-
-  if (loading) return <ReportLoading />;
-  if (error || !report) return <ReportError message={error ?? "No se pudo cargar el reporte"} />;
+  const { data: report, error } = useReportQuery(
+    `${range}:${timeZone}:${basis}`,
+    () => loadCreatorReport(range, basis, timeZone),
+  );
+  if (error) return <ReportError message={error} />;
+  if (!report) return <ReportLoading />;
   return <CreatorReportView report={report} />;
 }
 

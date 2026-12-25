@@ -22,8 +22,12 @@ export type ZonedParts = {
   second: number;
 };
 
-export function zonedParts(date: Date, timeZone: string): ZonedParts {
-  const formatted = new Intl.DateTimeFormat("en-US", {
+const partFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function partFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = partFormatters.get(timeZone);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
     hourCycle: "h23",
     year: "numeric",
@@ -32,7 +36,13 @@ export function zonedParts(date: Date, timeZone: string): ZonedParts {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  }).formatToParts(date);
+  });
+  partFormatters.set(timeZone, formatter);
+  return formatter;
+}
+
+export function zonedParts(date: Date, timeZone: string): ZonedParts {
+  const formatted = partFormatter(timeZone).formatToParts(date);
   const bag = Object.fromEntries(formatted.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
   const hour = bag.hour === "24" ? 0 : Number(bag.hour);
   return {

@@ -5,6 +5,7 @@ import {
   listShiftTemplates,
   loadMyProfile,
   readLocalDismissedShifts,
+  type AgencyProfile,
   type LocalDismissedShift,
 } from "../agency";
 import { cachedQuery, invalidateCache } from "../cache";
@@ -218,58 +219,53 @@ let dropperSyncTimer: number | undefined;
 export async function loadEmployeeReport(range: ReportRangeId, basis: EarningsBasis, timeZone: string): Promise<EmployeeReport> {
   const profile = await loadMyProfile();
   if (!profile) throw new Error("No hay una sesión activa");
-  const cacheKey = `reports:emp:${profile.id}:${range}:${timeZone}`;
-  const inputs = await cachedQuery<EmployeeReportInputs>(cacheKey, REPORT_CACHE_TTL_MS, async () => {
-    const manager = isManager(profile.role);
-    // Chatters see every peer in the ranking/summary; only the shift log stays private.
-    const seesAllChatters = manager || profile.role === "chatter";
-    const chatters = seesAllChatters ? await listActiveChatters() : [];
-    const chatterIds = chatters.map((chatter) => chatter.id);
-    const shiftLogUserId = manager ? null : profile.id;
-
-    const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
-      listScheduleSlots(chatterIds, "chatter"),
-      listAssignedAccounts(chatterIds),
-      listChatterShifts(chatterIds, range, timeZone),
-      chatterIds.length > 0 ? listModelSaleTransactions(range, timeZone) : Promise.resolve([]),
-      listAccessibleModelNames(),
-    ]);
-    const recordedSales = await listChatterSales(
-      range,
-      timeZone,
-      seesAllChatters ? null : profile.id,
-      chatters,
-      modelNamesById,
-      profile,
-    );
-
-    const sales = mergeAttributedModelSales({
-      chatters,
-      recordedSales,
-      modelSaleTx,
-      slotsByChatter,
-      accountsByChatter,
-      modelNamesById,
-      shifts: chatterShifts,
-      timeZone,
-    });
-
-    return {
-      chatters,
-      sales,
-      slotsByChatter,
-      accountsByChatter,
-      modelNamesById,
-      shifts: chatterShifts,
-      shiftLogUserId,
-      visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
-    };
+  const window = queryWindow(range, timeZone);
+  const cacheKey = `reports:emp:${profile.id}:${range}:${timeZone}:${window.to}`;
+  const inputs = await cachedQuery(cacheKey, REPORT_CACHE_TTL_MS, () => loadChatterInputs(profile, window, timeZone), {
+    prefix: "reports:emp:",
+    maxEntries: 12,
   });
   return buildEmployeeReport({ range, basis, timeZone, ...inputs });
 }
 
+// Use the caller's exact time window. Dashboard days start at midnight, report days at 05:00.
+async function loadChatterInputs(
+  profile: AgencyProfile,
+  window: ReportWindow,
+  timeZone: string,
+): Promise<EmployeeReportInputs> {
+  const manager = isManager(profile.role);
+  const seesAllChatters = manager || profile.role === "chatter";
+  const names = listAccessibleModelNames();
+  const chatters = seesAllChatters ? await listActiveChatters() : [];
+  const chatterIds = chatters.map((chatter) => chatter.id);
+  const [slotsByChatter, accountsByChatter, shifts, modelSaleTx, modelNamesById, recordedSales] = await Promise.all([
+    listScheduleSlots(chatterIds, "chatter"),
+    listAssignedAccounts(chatterIds),
+    listChatterShifts(chatterIds, window, timeZone),
+    chatterIds.length > 0 ? listModelSaleTransactions(window, timeZone) : Promise.resolve([]),
+    names,
+    names.then((models) => listChatterSales(window, timeZone, seesAllChatters ? null : profile.id, chatters, models, profile)),
+  ]);
+
+  const sales = mergeAttributedModelSales({
+    chatters, recordedSales, modelSaleTx, slotsByChatter, accountsByChatter, modelNamesById, shifts, timeZone,
+  });
+  return {
+    chatters,
+    sales,
+    slotsByChatter,
+    accountsByChatter,
+    modelNamesById,
+    shifts,
+    shiftLogUserId: manager ? null : profile.id,
+    visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
+  };
+}
+
 export function invalidateEmployeeReportCache(): void {
   invalidateCache("reports:emp:");
+  invalidateCache("dashboard:ranking:");
 }
 
 export function invalidateCreatorReportCache(): void {
@@ -294,54 +290,8 @@ export async function loadEmployeeShiftsForDate(
   if (!customWindow) return [];
   const profile = await loadMyProfile();
   if (!profile) throw new Error("No hay una sesión activa");
-  const manager = isManager(profile.role);
-  const seesAllChatters = manager || profile.role === "chatter";
-  const chatters = seesAllChatters ? await listActiveChatters() : [];
-  const chatterIds = chatters.map((chatter) => chatter.id);
-  const shiftLogUserId = manager ? null : profile.id;
-
-  const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] =
-    await Promise.all([
-      listScheduleSlots(chatterIds, "chatter"),
-      listAssignedAccounts(chatterIds),
-      listChatterShifts(chatterIds, customWindow, timeZone),
-      chatterIds.length > 0 ? listModelSaleTransactions(customWindow, timeZone) : Promise.resolve([]),
-      listAccessibleModelNames(),
-    ]);
-  const recordedSales = await listChatterSales(
-    customWindow,
-    timeZone,
-    seesAllChatters ? null : profile.id,
-    chatters,
-    modelNamesById,
-    profile,
-  );
-
-  const sales = mergeAttributedModelSales({
-    chatters,
-    recordedSales,
-    modelSaleTx,
-    slotsByChatter,
-    accountsByChatter,
-    modelNamesById,
-    shifts: chatterShifts,
-    timeZone,
-  });
-
-  return buildEmployeeReport({
-    range: "today",
-    customWindow,
-    basis,
-    timeZone,
-    chatters,
-    sales,
-    slotsByChatter,
-    accountsByChatter,
-    modelNamesById,
-    shifts: chatterShifts,
-    shiftLogUserId,
-    visibleModelIds: manager ? null : new Set(modelNamesById.keys()),
-  }).shiftGroups;
+  const inputs = await loadChatterInputs(profile, customWindow, timeZone);
+  return buildEmployeeReport({ range: "today", customWindow, basis, timeZone, ...inputs }).shiftGroups;
 }
 
 /**
@@ -363,34 +313,14 @@ export async function loadChatterRankings(
 ): Promise<{ net: RankedEmployee[]; gross: RankedEmployee[] }> {
   const profile = await loadMyProfile();
   if (!profile) return { net: [], gross: [] };
-  const manager = isManager(profile.role);
-  const seesAllChatters = manager || profile.role === "chatter";
-  const chatters = seesAllChatters ? await listActiveChatters() : [];
-  const chatterIds = chatters.map((chatter) => chatter.id);
-  const [slotsByChatter, accountsByChatter, chatterShifts, modelSaleTx, modelNamesById] = await Promise.all([
-    listScheduleSlots(chatterIds, "chatter"),
-    listAssignedAccounts(chatterIds),
-    listChatterShifts(chatterIds, window, timeZone),
-    chatterIds.length > 0 ? listModelSaleTransactions(window, timeZone) : Promise.resolve([]),
-    listAccessibleModelNames(),
-  ]);
-  const recordedSales = await listChatterSales(
-    window,
-    timeZone,
-    seesAllChatters ? null : profile.id,
-    chatters,
-    modelNamesById,
-    profile,
-  );
-  const sales = mergeAttributedModelSales({
-    chatters,
-    recordedSales,
-    modelSaleTx,
-    slotsByChatter,
-    accountsByChatter,
-    shifts: chatterShifts,
-    timeZone,
-  });
+  const key = `dashboard:ranking:${profile.id}:${timeZone}:${window.from}:${window.to}`;
+  return cachedQuery(key, REPORT_CACHE_TTL_MS, async () => {
+    const inputs = await loadChatterInputs(profile, window, timeZone);
+    return rankChatterSales(inputs);
+  }, { prefix: "dashboard:ranking:", maxEntries: 8 });
+}
+
+function rankChatterSales({ sales, shifts: chatterShifts }: EmployeeReportInputs) {
   const totals = new Map<string, { name: string; gross: number; net: number; count: number }>();
   for (const sale of sales) {
     if (sale.role !== "chatter") continue;
@@ -472,9 +402,8 @@ export function buildEmployeeReport(input: {
     salesByChatter.map((sale) => sale.at),
     input.timeZone,
   );
-  const keys = salesByChatter
-    .map((sale) => bucketKeyFor(granularity, sale.at, input.timeZone))
-    .filter((key): key is string => Boolean(key));
+  const saleKeys = salesByChatter.map((sale) => bucketKeyFor(granularity, sale.at, input.timeZone));
+  const keys = saleKeys.filter((key): key is string => Boolean(key));
   const buckets = collectBuckets(input.range, keys, input.timeZone, granularity, now, firstCheckInMs);
 
   const modelNames = new Map<string, string>(input.modelNamesById ?? []);
@@ -553,12 +482,12 @@ export function buildEmployeeReport(input: {
     map.set(modelId, current);
   };
 
-  for (const sale of salesByChatter) {
+  for (const [index, sale] of salesByChatter.entries()) {
     const raw = input.basis === "net" ? sale.net : sale.gross;
     if (!Number.isFinite(raw)) continue;
     const amount = roundMoney(raw);
     const saleMs = new Date(sale.at).getTime();
-    const key = bucketKeyFor(granularity, sale.at, input.timeZone);
+    const key = saleKeys[index];
     const current = ensure(sale.employeeId, sale.name);
     current.total = roundMoney(current.total + amount);
     current.count += 1;
@@ -1977,54 +1906,39 @@ function findShiftScheduleWindow(
   return null;
 }
 
-function matchingShiftWindows(
-  when: Date,
+function shiftOccurrencesAround(
+  baseParts: ZonedParts,
   slots: ScheduleSlot[],
   timeZone: string,
-  mode: "default" | "dropperFans" | "chatterSales" = "default",
 ): ShiftOccurrenceWindow[] {
-  const whenMs = when.getTime();
-  if (!Number.isFinite(whenMs)) return [];
-  const baseParts = zonedParts(when, timeZone);
-  const matches: ShiftOccurrenceWindow[] = [];
+  const windows: ShiftOccurrenceWindow[] = [];
 
   for (const dayOffset of [-1, 0, 1]) {
     const occParts = dayOffset === 0 ? baseParts : zonedParts(addZonedDays(baseParts, dayOffset, timeZone), timeZone);
     const occDow = (new Date(Date.UTC(occParts.year, occParts.month - 1, occParts.day)).getUTCDay() + 6) % 7;
-    const nextParts = zonedParts(addZonedDays(occParts, 1, timeZone), timeZone);
-
     for (const slot of slots) {
       if (slot.start === slot.end || slot.day !== occDow) continue;
       const start = atMinutes(occParts, slot.start, timeZone).getTime();
-      const end = atMinutes(slot.end > slot.start ? occParts : nextParts, slot.end, timeZone).getTime();
+      const endDay = slot.end > slot.start ? occParts : zonedParts(addZonedDays(occParts, 1, timeZone), timeZone);
+      const end = atMinutes(endDay, slot.end, timeZone).getTime();
       const fanStart = start - fanBeforeMinutesForSlot(slot) * 60_000;
       const fanEnd = end + fanAfterMinutesForSlot(slot) * 60_000;
       const saleEnd = end + chatterSaleAfterMinutesForSlot(slot) * 60_000;
-      const matchStart = mode === "dropperFans" ? fanStart : start;
-      const matchEnd = mode === "dropperFans" ? fanEnd : mode === "chatterSales" ? saleEnd : end;
-
-      if (whenMs >= matchStart && whenMs < matchEnd) {
-        matches.push({
-          start,
-          end,
-          fanStart,
-          fanEnd,
-          saleEnd,
-          label: formatSlotLabel(slot),
-        });
-      }
+      windows.push({ start, end, fanStart, fanEnd, saleEnd, label: formatSlotLabel(slot) });
     }
   }
-  return matches;
+  return windows;
 }
 
 function shiftWindow(
   when: Date,
   slots: ScheduleSlot[],
   timeZone: string,
-  mode: "default" | "dropperFans" | "chatterSales" = "default",
 ): ShiftOccurrenceWindow | null {
-  return matchingShiftWindows(when, slots, timeZone, mode)[0] ?? null;
+  const ms = when.getTime();
+  if (!Number.isFinite(ms) || slots.length === 0) return null;
+  return shiftOccurrencesAround(zonedParts(when, timeZone), slots, timeZone)
+    .find((win) => ms >= win.start && ms < win.end) ?? null;
 }
 
 function formatSlotLabel(slot: ScheduleSlot): string {
@@ -2535,49 +2449,71 @@ function normalizeSaleCategory(value: string | undefined): string {
   return lower === "message" ? "ppv" : lower;
 }
 
-function chatterAllowedAt(
-  atMs: number,
-  slots: ScheduleSlot[],
+// Resolve each check-in once per report, even when many transactions share a shift.
+function createChatterEligibility(
   shifts: DropperShiftRow[],
+  slotsByChatter: Map<string, ScheduleSlot[]>,
   timeZone: string,
   nowMs: number,
-): { allowed: boolean; inClockSpan: boolean } {
+) {
   const minCaracasMs = chatterMinDate(DEFAULT_TIME_ZONE).getTime();
-  const minLocalMs = chatterMinDate(timeZone).getTime();
-  if (!Number.isFinite(atMs) || atMs < minCaracasMs || atMs < minLocalMs) {
-    return { allowed: false, inClockSpan: false };
-  }
-
-  let inClockSpan = false;
+  const minSaleMs = Math.max(minCaracasMs, chatterMinDate(timeZone).getTime());
+  type Schedule = {
+    clockSpans: { start: number; end: number }[];
+    checkedInStarts: Set<number>;
+    windowsByDay: Map<string, ShiftOccurrenceWindow[]>;
+  };
+  const schedules = new Map<string, Schedule>();
   for (const shift of shifts) {
-    const startMs = new Date(shift.clockIn).getTime();
-    if (!Number.isFinite(startMs) || startMs < minCaracasMs) continue;
-    const endMs = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
-    if (atMs >= startMs - 60_000 && atMs <= (Number.isFinite(endMs) ? endMs : nowMs) + 60_000) {
-      inClockSpan = true;
+    const start = Date.parse(shift.clockIn);
+    if (!Number.isFinite(start) || start < minCaracasMs) continue;
+    const rawEnd = shift.clockOut ? Date.parse(shift.clockOut) : nowMs;
+    const end = Number.isFinite(rawEnd) ? rawEnd : nowMs;
+    let schedule = schedules.get(shift.userId);
+    if (!schedule) {
+      schedule = { clockSpans: [], checkedInStarts: new Set(), windowsByDay: new Map() };
+      schedules.set(shift.userId, schedule);
     }
+    schedule.clockSpans.push({ start: start - 60_000, end: end + 60_000 });
+    const slots = slotsByChatter.get(shift.userId);
+    if (!slots?.length) continue;
+    const occurrence = findShiftScheduleWindow(start, end, slots, timeZone);
+    if (occurrence) schedule.checkedInStarts.add(occurrence.start);
   }
 
-  if (slots.length === 0) {
-    return { allowed: inClockSpan, inClockSpan };
-  }
+  return (employeeId: string, atMs: number) => {
+    const schedule = schedules.get(employeeId);
+    if (!schedule || !Number.isFinite(atMs) || atMs < minSaleMs) {
+      return { allowed: false, inClockSpan: false };
+    }
+    const inClockSpan = schedule.clockSpans.some(({ start, end }) => atMs >= start && atMs <= end);
+    const slots = slotsByChatter.get(employeeId);
+    if (!slots?.length) return { allowed: inClockSpan, inClockSpan };
 
-  const windows = matchingShiftWindows(new Date(atMs), slots, timeZone, "chatterSales");
-  if (windows.length === 0) {
-    return { allowed: false, inClockSpan };
-  }
+    // Check all overlapping grace periods, including overnight shifts.
+    const local = zonedParts(new Date(atMs), timeZone);
+    const key = dayKeyFromParts(local);
+    let windows = schedule.windowsByDay.get(key);
+    if (!windows) {
+      windows = shiftOccurrencesAround(local, slots, timeZone)
+        .filter((win) => schedule.checkedInStarts.has(win.start));
+      schedule.windowsByDay.set(key, windows);
+    }
+    const allowed = windows.some((win) => atMs >= win.start && atMs < win.saleEnd);
+    return { allowed, inClockSpan };
+  };
+}
 
-  // Same scheduled occurrence as a real check-in. Checking all matching windows
-  // ensures a sale during Shift A's grace period still matches Shift A even if
-  // Shift B begins immediately when Shift A ends.
-  const allowed = shifts.some((shift) => {
-    const startMs = new Date(shift.clockIn).getTime();
-    if (!Number.isFinite(startMs) || startMs < minCaracasMs) return false;
-    const endRaw = shift.clockOut ? new Date(shift.clockOut).getTime() : nowMs;
-    const shiftWin = findShiftScheduleWindow(startMs, Number.isFinite(endRaw) ? endRaw : nowMs, slots, timeZone);
-    return shiftWin !== null && windows.some((win) => shiftWin.start === win.start);
-  });
-  return { allowed, inClockSpan };
+// Both matching passes use time-sorted sales. Keep the original tie order within the window.
+function firstSaleAtOrAfter(rows: { ms: number }[], fromMs: number): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (rows[mid].ms < fromMs) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 function dedupeChatterSales(sales: SalePoint[]): SalePoint[] {
@@ -2609,13 +2545,16 @@ function dedupeChatterSales(sales: SalePoint[]): SalePoint[] {
 
     const fanId = normalizeFanId(sale.fanId);
     const windowMs = category === "ppv" ? 5 * 60_000 : 2 * 60_000;
-    const duplicate = kept.find((prev) => {
-      if ((prev.sale.modelId ?? "") !== (sale.modelId ?? "")) return false;
-      if (prev.category !== category) return false;
-      if (Math.abs(prev.gross - gross) > 0.01) return false;
-      if (fanId && prev.fanId && fanId !== prev.fanId) return false;
-      return Math.abs(ms - prev.ms) < windowMs;
-    });
+    let duplicate;
+    for (let i = firstSaleAtOrAfter(kept, ms - windowMs + 1); i < kept.length; i++) {
+      const prev = kept[i];
+      if ((prev.sale.modelId ?? "") !== (sale.modelId ?? "")) continue;
+      if (prev.category !== category) continue;
+      if (Math.abs(prev.gross - gross) > 0.01) continue;
+      if (fanId && prev.fanId && fanId !== prev.fanId) continue;
+      duplicate = prev;
+      break;
+    }
     if (duplicate) {
       if (!duplicate.fanId && fanId) {
         duplicate.fanId = fanId;
@@ -2641,7 +2580,7 @@ function dedupeChatterSales(sales: SalePoint[]): SalePoint[] {
   return kept.map((item) => item.sale);
 }
 
-function mergeAttributedModelSales(input: {
+export function mergeAttributedModelSales(input: {
   chatters: { id: string; name: string }[];
   recordedSales: SalePoint[];
   modelSaleTx: ModelSaleTxRow[];
@@ -2652,24 +2591,12 @@ function mergeAttributedModelSales(input: {
   timeZone: string;
 }): SalePoint[] {
   const nowMs = Date.now();
-  const shiftsByChatter = new Map<string, DropperShiftRow[]>();
-  for (const shift of input.shifts) {
-    const list = shiftsByChatter.get(shift.userId) ?? [];
-    list.push(shift);
-    shiftsByChatter.set(shift.userId, list);
-  }
-
+  const eligible = createChatterEligibility(input.shifts, input.slotsByChatter, input.timeZone, nowMs);
   const allowedRecorded = input.recordedSales.filter((sale) => {
     if (sale.role !== "chatter") return false;
     const cat = normalizeSaleCategory(sale.category);
     if (cat !== "ppv" && cat !== "tip") return false;
-    return chatterAllowedAt(
-      new Date(sale.at).getTime(),
-      input.slotsByChatter.get(sale.employeeId) ?? [],
-      shiftsByChatter.get(sale.employeeId) ?? [],
-      input.timeZone,
-      nowMs,
-    ).allowed;
+    return eligible(sale.employeeId, Date.parse(sale.at)).allowed;
   });
   const chatterSales = dedupeChatterSales(allowedRecorded);
   if (input.modelSaleTx.length === 0 || input.chatters.length === 0) {
@@ -2722,14 +2649,17 @@ function mergeAttributedModelSales(input: {
     const txGross = roundMoney(tx.gross);
     let bestMatch: (typeof recordedIndex)[number] | null = null;
     let bestDelta = Number.POSITIVE_INFINITY;
-    for (const entry of recordedIndex) {
+    const toleranceMs = 10 * 60_000;
+    for (let i = firstSaleAtOrAfter(recordedIndex, txMs - toleranceMs); i < recordedIndex.length; i++) {
+      const entry = recordedIndex[i];
+      if (entry.ms > txMs + toleranceMs) break;
       if (entry.consumed) continue;
       if (entry.sale.modelId && entry.sale.modelId !== tx.modelId) continue;
       if (entry.category && entry.category !== tx.category) continue;
       if (Math.abs(entry.gross - txGross) > 0.01) continue;
       if (tx.fanId && entry.fanId && tx.fanId !== entry.fanId) continue;
       const delta = Math.abs(entry.ms - txMs);
-      if (delta <= 10 * 60_000 && delta < bestDelta) {
+      if (delta < bestDelta) {
         bestMatch = entry;
         bestDelta = delta;
       }
@@ -2745,13 +2675,7 @@ function mergeAttributedModelSales(input: {
     let chosen: { id: string; name: string } | null = null;
     let chosenInClockSpan = false;
     for (const chatter of candidates) {
-      const check = chatterAllowedAt(
-        txMs,
-        input.slotsByChatter.get(chatter.id) ?? [],
-        shiftsByChatter.get(chatter.id) ?? [],
-        input.timeZone,
-        nowMs,
-      );
+      const check = eligible(chatter.id, txMs);
       if (!check.allowed) continue;
       if (
         !chosen ||
