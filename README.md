@@ -150,7 +150,6 @@ npm run tauri:dev
 ```powershell
 .\scripts\build-installer.ps1
 ```
-
 ---
 
 ## Scripts disponibles

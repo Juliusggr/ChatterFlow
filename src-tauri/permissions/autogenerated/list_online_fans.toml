@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-online-fans"
+description = "Enables the list_online_fans command without any pre-configured scope."
+commands.allow = ["list_online_fans"]
+
+[[permission]]
+identifier = "deny-list-online-fans"
+description = "Denies the list_online_fans command without any pre-configured scope."
+commands.deny = ["list_online_fans"]

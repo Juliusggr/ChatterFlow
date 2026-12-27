@@ -3,6 +3,20 @@ export type Activity = {
   at: string; fan: string | null; state: string; ms: number | null; qty: number;
 };
 
+const MAX_WAIT_MS = 60 * 60_000;
+
+export function reportActivity(activity: Activity[], now: number) {
+  let nextExpiry = Infinity;
+  const rows = activity.filter(row => {
+    if (row.state !== "pending") return true;
+    const expiresAt = Date.parse(row.at) + MAX_WAIT_MS;
+    if (expiresAt <= now) return false;
+    if (expiresAt < nextExpiry) nextExpiry = expiresAt;
+    return true;
+  });
+  return { rows, nextExpiry };
+}
+
 export function summarize(rows: Activity[]) {
   // One sample per completed wait. Never average the averages of individual shifts.
   const times = rows.flatMap(r => r.state === "answered" && r.ms !== null && Number.isFinite(r.ms) && r.ms >= 0

@@ -2,7 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { summarize, duration, responseSpeed } from "../src/reports/responseStats.ts";
+import { summarize, duration, reportActivity, responseSpeed } from "../src/reports/responseStats.ts";
+
+test("pending chats leave the live list and totals exactly at 60 minutes", () => {
+  const now = Date.parse("2026-12-26T12:00:00Z");
+  const pending = at => ({ state: "pending", at, ms: null, qty: 1 });
+  const recent = pending("2026-12-26T11:50:00Z");
+  const almostExpired = pending("2026-12-26T11:00:00.001Z");
+  const live = reportActivity([
+    recent, pending("2026-12-26T11:00:00Z"), almostExpired, pending("2026-12-26T05:45:00Z"),
+  ], now);
+  assert.deepEqual(live.rows, [recent, almostExpired]);
+  assert.equal(summarize(live.rows).pending, 2);
+  assert.equal(live.nextExpiry, now + 1);
+  const next = reportActivity(live.rows, live.nextExpiry);
+  assert.deepEqual(next.rows, [recent]);
+  assert.equal(next.nextExpiry, Date.parse("2026-12-26T12:50:00Z"));
+  assert.deepEqual(reportActivity(next.rows, next.nextExpiry), { rows: [], nextExpiry: Infinity });
+});
+
+test("expiring waits preserves long response times and unanswered chats at shift end", () => {
+  const at = "2026-12-26T09:00:00Z";
+  const { rows } = reportActivity([
+    { state: "answered", at, ms: 4_000_000, qty: 1 },
+    { state: "unanswered", at, ms: null, qty: 1 },
+    { state: "pending", at, ms: null, qty: 1 },
+  ], Date.parse("2026-12-26T12:00:00Z"));
+  const stats = summarize(rows);
+  assert.equal(stats.mean, 4_000_000);
+  assert.equal(stats.missed, 1);
+  assert.equal(stats.pending, 0);
+});
 
 test("team ART weights each confirmed response equally across shifts", () => {
   const rows = [10000, 10000, 10000, 90000].map((ms, i) => ({

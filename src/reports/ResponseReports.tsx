@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../supabase";
 import { Select } from "../components/ui";
 import { queryWindow, type ReportRangeId } from "./data";
-import { duration, responseSpeed, summarize, type Activity } from "./responseStats";
+import { duration, reportActivity, responseSpeed, summarize, type Activity } from "./responseStats";
 
 function ArtSummary({rows}: {rows: Activity[]}) {
   const stats = useMemo(() => summarize(rows), [rows]);
@@ -65,18 +65,27 @@ function Pending({rows}: {rows: Activity[]}) {
 export function ResponseReports({live=false,compact=false,range="today",timeZone="America/Caracas"}:{
   live?:boolean;compact?:boolean;range?:ReportRangeId;timeZone?:string;
 }) {
-  const [data,setData] = useState<Activity[] | null>(null);
+  const [report,setReport] = useState<ReturnType<typeof reportActivity> | null>(null);
+  const data = report?.rows;
   const [error,setError] = useState("");
   const [employee,setEmployee] = useState("");
   const [model,setModel] = useState("");
   const [shift,setShift] = useState("");
   const [revision,retry] = useState(0);
+  // Expire waits between refreshes, including in reports that don't poll.
+  useEffect(() => {
+    if (!report || !Number.isFinite(report.nextExpiry)) return;
+    const timer = setTimeout(() => {
+      setReport(current => current && reportActivity(current.rows, Date.now()));
+    }, Math.max(0, report.nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [report]);
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const intervalMs = live ? 30_000 : 60_000;
     const shouldPoll = live || range === "today";
-    setData(null); setError(""); setEmployee(""); setModel(""); setShift("");
+    setReport(null); setError(""); setEmployee(""); setModel(""); setShift("");
     const scheduleNext = () => {
       if (!shouldPoll || stopped) return;
       if (timer !== undefined) clearTimeout(timer);
@@ -97,7 +106,7 @@ export function ResponseReports({live=false,compact=false,range="today",timeZone
         });
         if (stopped) return;
         if (result.error || !Array.isArray(result.data)) throw new Error();
-        setData(result.data as Activity[]); setError("");
+        setReport(reportActivity(result.data as Activity[], Date.now())); setError("");
       } catch {
         if (!stopped) setError("No se pudo actualizar la actividad.");
       } finally {

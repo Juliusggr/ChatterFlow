@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ChevronDown, PanelRightClose, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorMessage, setInsightsOpen } from "./api";
+import { OnlineFans } from "./messages/OnlineFans";
 import {
   invalidateFanSpend,
   loadFanNote,
@@ -11,12 +12,13 @@ import {
   type FanSpendBreakdown,
 } from "./agency";
 
-type InsightsTab = "insights" | "sales" | "notes";
+type InsightsTab = "insights" | "sales" | "notes" | "online";
 
 const TABS: { id: InsightsTab; label: string }[] = [
   { id: "insights", label: "Insights" },
   { id: "sales", label: "Ventas" },
   { id: "notes", label: "Notas" },
+  { id: "online", label: "En línea" },
 ];
 
 const NOTES_AUTOSAVE_MS = 1200;
@@ -177,7 +179,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
       }}
     >
       <header
-        className="flex items-center justify-between px-4 py-3.5"
+        className="flex flex-wrap items-center justify-between gap-1 px-3 py-3"
         style={{ borderBottom: "1px solid var(--border-subtle)" }}
       >
         <div className="flex items-center gap-2">
@@ -185,7 +187,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
           <h1 className="text-sm font-semibold tracking-tight">Fan Insights</h1>
         </div>
         <div className="flex items-center gap-2">
-          {ofFanId ? (
+          {tab === "online" ? null : ofFanId ? (
             <span className="cf-badge cf-badge-brand text-xs font-medium tabular-nums">Fan #{ofFanId}</span>
           ) : (
             <span className="cf-badge cf-badge-neutral text-xs">Sin fan activo</span>
@@ -218,6 +220,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {tab === "online" && <OnlineFans key={modelId} modelId={modelId} selectedId={ofFanId} />}
         {tab === "insights" ? (
           <>
             <Section title="Spending behavior" open={openSections.spending} onToggle={() => toggleSection("spending")}>
@@ -300,7 +303,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
 
       <nav
         aria-label="Secciones de Fan Insights"
-        className="grid shrink-0 grid-cols-3 gap-1 p-2"
+        className="grid shrink-0 grid-cols-4 gap-0.5 p-1.5"
         style={{ borderTop: "1px solid var(--border-subtle)", background: "var(--bg-sidebar)" }}
       >
         {TABS.map((item) => {
@@ -310,7 +313,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
               key={item.id}
               type="button"
               aria-pressed={active}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+              className="rounded-lg px-0.5 py-2 text-xs font-medium transition-colors"
               style={
                 active
                   ? { background: "var(--action-primary-bg)", color: "var(--action-primary-fg)" }
@@ -318,6 +321,7 @@ export function FanInsightsPanel({ modelId }: { modelId: string }) {
               }
               onClick={() => setTab(item.id)}
             >
+              {item.id === "online" && <span aria-hidden className="mr-1 inline-block size-1.5 rounded-full bg-[var(--status-success)] align-middle" />}
               {item.label}
             </button>
           );

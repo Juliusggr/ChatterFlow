@@ -2,6 +2,7 @@ mod commands;
 mod notif_logger;
 mod notifications;
 mod of_api;
+mod online_fans;
 mod saved_accounts;
 mod sessions;
 pub mod supabase;
@@ -46,6 +47,9 @@ pub fn run() {
             commands::set_app_theme,
             commands::open_model_session,
             commands::open_messages,
+            online_fans::list_online_fans,
+            online_fans::list_chat_presence,
+            online_fans::open_fan_chat,
             commands::get_message_tabs,
             commands::set_message_bar_placement,
             commands::set_insights_open,
