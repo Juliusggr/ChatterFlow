@@ -1,4 +1,6 @@
+import { MessageSquare } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { errorMessage } from "../api";
 import { supabase } from "../supabase";
 import { Select } from "../components/ui";
 import { queryWindow, type ReportRangeId } from "./data";
@@ -32,14 +34,35 @@ function ArtSummary({rows}: {rows: Activity[]}) {
   </section>;
 }
 
-function Pending({rows}: {rows: Activity[]}) {
+function Pending({
+  rows,
+  onOpenChat,
+}: {
+  rows: Activity[];
+  onOpenChat?: (modelId: string, fanId: string) => Promise<void> | void;
+}) {
   const [now,setNow] = useState(Date.now);
   const [limit,setLimit] = useState(() => Number(localStorage.getItem("cf.waitMinutes")) || 5);
+  const [openingKey, setOpeningKey] = useState<string | null>(null);
+  const [openError, setOpenError] = useState("");
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()),1000);
     return () => clearInterval(tick);
   },[]);
   const late = rows.filter(r => now-Date.parse(r.at)>=limit*60000).length;
+  async function handleOpen(row: Activity) {
+    if (!onOpenChat || !row.fan) return;
+    const key = row.modelId + ":" + row.fan;
+    setOpeningKey(key);
+    setOpenError("");
+    try {
+      await onOpenChat(row.modelId, row.fan);
+    } catch (caught) {
+      setOpenError(errorMessage(caught));
+    } finally {
+      setOpeningKey(current => (current === key ? null : current));
+    }
+  }
   return <>
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold">Chats en espera ({rows.length})</h2>
@@ -50,20 +73,49 @@ function Pending({rows}: {rows: Activity[]}) {
       </label>
     </div>
     {late > 0 && <p role="status" className="mb-2 text-sm text-[var(--status-danger)]">{late} conversaciones llevan al menos {limit} min esperando.</p>}
+    {openError && <p role="alert" className="mb-2 text-sm text-[var(--status-danger)]">{openError}</p>}
     {!rows.length ? <p className="text-sm text-[var(--text-secondary)]">Sin conversaciones pendientes en turnos activos.</p> :
       <div className="max-h-72 overflow-auto"><table className="w-full text-left text-sm">
-        <thead><tr>{["Chatter","Modelo","ID de fan","Espera"].map(t => <th key={t} className="cf-th">{t}</th>)}</tr></thead>
+        <thead><tr>
+          {["Chatter","Modelo","ID de fan","Espera"].map(t => <th key={t} className="cf-th">{t}</th>)}
+          {onOpenChat && <th className="cf-th text-right"><span className="sr-only">Acción</span></th>}
+        </tr></thead>
         <tbody>{rows.map(r => {
           const age = now-Date.parse(r.at);
+          const rowKey = r.modelId + ":" + (r.fan ?? "");
+          const isOpening = openingKey === rowKey;
           return <tr className="cf-row" key={r.modelId+r.fan+r.at}><td className="p-2">@{r.employee}</td><td>{r.model}</td>
-            <td>{r.fan}</td><td className="tabular-nums" style={{color:age>=limit*60000?"var(--status-danger)":undefined}}>{duration(age)}</td></tr>;
+            <td>{r.fan}</td><td className="tabular-nums" style={{color:age>=limit*60000?"var(--status-danger)":undefined}}>{duration(age)}</td>
+            {onOpenChat && <td className="p-2 text-right">
+              <button
+                type="button"
+                className="cf-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs"
+                disabled={!r.fan || openingKey !== null}
+                onClick={() => void handleOpen(r)}
+                title={r.fan ? `Abrir chat con ${r.fan} en ${r.model}` : "Sin ID de fan"}
+              >
+                <MessageSquare size={13} aria-hidden />
+                <span>{isOpening ? "Abriendo…" : "Ir al chat"}</span>
+              </button>
+            </td>}
+          </tr>;
         })}</tbody>
       </table></div>}
   </>;
 }
 
-export function ResponseReports({live=false,compact=false,range="today",timeZone="America/Caracas"}:{
-  live?:boolean;compact?:boolean;range?:ReportRangeId;timeZone?:string;
+export function ResponseReports({
+  live=false,
+  compact=false,
+  range="today",
+  timeZone="America/Caracas",
+  onOpenChat,
+}:{
+  live?:boolean;
+  compact?:boolean;
+  range?:ReportRangeId;
+  timeZone?:string;
+  onOpenChat?: (modelId: string, fanId: string) => Promise<void> | void;
 }) {
   const [report,setReport] = useState<ReturnType<typeof reportActivity> | null>(null);
   const data = report?.rows;
@@ -141,7 +193,7 @@ export function ResponseReports({live=false,compact=false,range="today",timeZone
   const chatters = groups.filter(g => g.answered + g.pending + g.missed + g.other > 0);
   return <section className="cf-card p-5">
     {error && <p role="alert">{error} <button className="cf-btn-secondary" onClick={() => retry(n=>n+1)}>Reintentar</button></p>}
-    {!data ? !error && <p>Cargando actividad…</p> : live ? <Pending rows={data}/> : compact ? <>
+    {!data ? !error && <p>Cargando actividad…</p> : live ? <Pending rows={data} onOpenChat={onOpenChat}/> : compact ? <>
       <ArtSummary rows={data}/>
       {chatters.length > 0 && <div className="max-h-64 overflow-auto">
         <table className="w-full whitespace-nowrap text-left text-sm tabular-nums">

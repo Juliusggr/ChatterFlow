@@ -77,7 +77,57 @@ const UI_PREFS_FILE: &str = "ui_preferences.json";
 static HUB_VISIBLE: AtomicBool = AtomicBool::new(false);
 static APP_QUITTING: AtomicBool = AtomicBool::new(false);
 static STARTUP_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
-static HUB_GATE: Mutex<()> = Mutex::new(());
+static URGENT_OPEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn hub_async_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct UrgentOpenGuard;
+
+impl UrgentOpenGuard {
+    fn enter() -> Self {
+        URGENT_OPEN_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for UrgentOpenGuard {
+    fn drop(&mut self) {
+        URGENT_OPEN_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn run_on_main_async<F, T>(app: &AppHandle, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|err| err.to_string())?;
+    rx.await
+        .map_err(|_| "El hilo principal cerró antes de completar la operación".to_owned())?
+}
+
+fn normalize_fan_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('u')
+        .or_else(|| trimmed.strip_prefix('U'))
+        .unwrap_or(trimmed);
+    if (1..=24).contains(&stripped.len())
+        && stripped.bytes().all(|b| b.is_ascii_digit())
+        && stripped != "0"
+    {
+        Some(stripped.to_owned())
+    } else {
+        None
+    }
+}
 
 struct HubRest {
     x: i32,
@@ -860,8 +910,22 @@ pub fn start_background_monitors(app: AppHandle) {
             {
                 return;
             }
-            schedule_background_monitor(&app, model_id.clone());
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            for _ in 0..40 {
+                if URGENT_OPEN_COUNT.load(Ordering::SeqCst) == 0
+                    || APP_QUITTING.load(Ordering::SeqCst)
+                    || STARTUP_SYNC_GEN.load(Ordering::SeqCst) != my_gen
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if APP_QUITTING.load(Ordering::SeqCst)
+                || STARTUP_SYNC_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                return;
+            }
+            let _ = ensure_background_monitor(&app, model_id).await;
+            tokio::time::sleep(Duration::from_millis(450)).await;
         }
 
         // Wait briefly for the parked OnlyFans WebViews to initialize their signed API client,
@@ -1103,27 +1167,39 @@ pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {
     }
     let app_async = app.clone();
     tauri::async_runtime::spawn(async move {
-        let (model, remote_session) = {
-            let Some(store) = app_async.try_state::<SupabaseStore>() else {
-                return;
-            };
-            if !store.has_session() {
-                return;
-            }
-            let Ok(model) = store.get_model(&model_id).await else {
-                return;
-            };
-            if model.of_user_id.is_none() {
-                return;
-            }
-            let session = store.fetch_model_session(&model.id).await.ok();
-            (model, session)
-        };
-        let app_inner = app_async.clone();
-        let _ = app_async.run_on_main_thread(move || {
-            let _ = ensure_background_monitor_on_main(&app_inner, &model, remote_session.as_ref());
-        });
+        let _ = ensure_background_monitor(&app_async, &model_id).await;
     });
+}
+
+async fn ensure_background_monitor(app: &AppHandle, model_id: &str) -> Result<(), String> {
+    if APP_QUITTING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (model, remote_session) = {
+        let Some(store) = app.try_state::<SupabaseStore>() else {
+            return Ok(());
+        };
+        if !store.has_session() {
+            return Ok(());
+        }
+        let Ok(model) = store.get_model(model_id).await else {
+            return Ok(());
+        };
+        if model.of_user_id.is_none() {
+            return Ok(());
+        }
+        let session = store.fetch_model_session(&model.id).await.ok();
+        (model, session)
+    };
+    let _gate = hub_async_gate().lock().await;
+    if APP_QUITTING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let app_inner = app.clone();
+    run_on_main_async(app, move || {
+        ensure_background_monitor_on_main(&app_inner, &model, remote_session.as_ref())
+    })
+    .await
 }
 
 fn ensure_background_monitor_on_main(
@@ -1134,7 +1210,6 @@ fn ensure_background_monitor_on_main(
     if APP_QUITTING.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let _gate = HUB_GATE.lock().unwrap_or_else(|poison| poison.into_inner());
     if model.of_user_id.is_none() {
         return Ok(());
     }
@@ -1718,7 +1793,7 @@ pub async fn select_message_tab(
             && app.get_webview(&messages_of_label(model_id)).is_some()
     };
     if !already_open {
-        return open_messages(app, store, model_id).await;
+        return open_messages(app, store, model_id, None).await;
     }
     {
         let mut state = messages_hub_state()
@@ -1960,141 +2035,221 @@ pub async fn open_messages(
     app: &AppHandle,
     store: &SupabaseStore,
     model_id: &str,
+    fan_id: Option<&str>,
 ) -> Result<(), String> {
+    let _urgent = UrgentOpenGuard::enter();
     let model = store.get_model(model_id).await.map_err(|err| err.to_string())?;
     remember_model_id(&model.id);
+    let target_chat_url = match fan_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let clean = normalize_fan_id(raw).ok_or_else(|| "ID de fan inválido.".to_owned())?;
+            if model.of_user_id.as_deref() == Some(clean.as_str()) {
+                return Err("ID de fan inválido.".to_owned());
+            }
+            let url_str = format!("https://onlyfans.com/my/chats/chat/{clean}");
+            let parsed = url_str
+                .parse::<Url>()
+                .map_err(|_| "Chat inválido.".to_owned())?;
+            Some(parsed)
+        }
+        _ => None,
+    };
     let remote_session = store.fetch_model_session(&model.id).await.ok();
 
     let of_label = messages_of_label(model_id);
     let insights_label = messages_insights_label(model_id);
     let standalone = window_label(model_id);
-    let closed_standalone = app.get_webview_window(&standalone).is_some();
-    close_label(app, &standalone);
-    if closed_standalone {
-        tokio::time::sleep(Duration::from_millis(450)).await;
-    }
 
     {
-        let _gate = HUB_GATE.lock().unwrap_or_else(|poison| poison.into_inner());
-        let placement = messages_hub_state()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .bar_placement;
-        let initial_panes = default_message_panes(placement);
-        let window = ensure_hub_window(app, &model.display_name, true, &initial_panes)?;
-        reveal_messages_hub(&window);
+        let _gate = hub_async_gate().lock().await;
+        if APP_QUITTING.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let app_close = app.clone();
+        let standalone_close = standalone.clone();
+        let closed_standalone = run_on_main_async(app, move || {
+            let existed = app_close.get_webview_window(&standalone_close).is_some();
+            if existed {
+                close_label(&app_close, &standalone_close);
+            }
+            Ok(existed)
+        })
+        .await?;
+        if closed_standalone {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
 
-        if app.get_webview(&of_label).is_none() {
-            let directory = partition_dir(app, &model.partition_id)?;
-            std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
-            let init_script = match remote_session.as_ref() {
-                Some(session) => with_seeded_local_storage(
-                    capture_script(&model.id, true, model.of_user_id.as_deref()),
-                    &session.local_storage,
-                ),
-                None => capture_script(&model.id, true, model.of_user_id.as_deref()),
-            };
-            let remote_ua = remote_session
-                .as_ref()
-                .map(|s| s.user_agent.trim())
-                .filter(|ua| !ua.is_empty());
-            let mut last_err = String::new();
-            let mut attached = false;
-            for attempt in 0..8 {
-                let nav_id = model.id.clone();
-                let builder = tauri::webview::WebviewBuilder::new(
-                    of_label.clone(),
-                    WebviewUrl::External(chats_url()?),
-                )
-                .background_color(tauri::window::Color(15, 23, 42, 255))
-                .data_directory(directory.clone())
-                .initialization_script(init_script.clone())
-                .on_navigation(move |url| navigation_allowed(&nav_id, url))
-                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-                .on_page_load(|webview, payload| {
-                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
-                        && payload
-                            .url()
-                            .host_str()
-                            .is_some_and(|h| h == "onlyfans.com" || h.ends_with(".onlyfans.com"))
-                    {
-                        let _ = webview.eval("window.__cfPollNotifications?.()");
-                    }
-                })
-                .focused(true);
-                let builder = if let Some(ua) = remote_ua {
-                    builder.user_agent(ua)
-                } else {
-                    builder
-                };
-                #[cfg(target_os = "windows")]
-                let builder = builder.additional_browser_args(FAST_WEBVIEW_ARGS);
-                match window.add_child(
-                    builder,
-                    tauri::LogicalPosition::new(initial_panes.chat_x, initial_panes.chat_y),
-                    tauri::LogicalSize::new(initial_panes.chat_width, initial_panes.chat_height),
-                ) {
-                    Ok(_) => {
-                        attached = true;
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = err.to_string();
-                        let retry = last_err.contains("8007139F")
-                            || last_err.contains("estado correcto")
-                            || last_err.contains("correct state");
-                        if !retry || attempt == 7 {
-                            return Err(last_err);
+        let directory = partition_dir(app, &model.partition_id)?;
+        std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+        let init_script = match remote_session.as_ref() {
+            Some(session) => with_seeded_local_storage(
+                capture_script(&model.id, true, model.of_user_id.as_deref()),
+                &session.local_storage,
+            ),
+            None => capture_script(&model.id, true, model.of_user_id.as_deref()),
+        };
+        let remote_ua = remote_session
+            .as_ref()
+            .map(|s| s.user_agent.trim().to_owned())
+            .filter(|ua| !ua.is_empty());
+
+        let mut last_err = String::new();
+        let mut attached = false;
+        for attempt in 0..8 {
+            if APP_QUITTING.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let app_step = app.clone();
+            let model_id_step = model.id.clone();
+            let display_name_step = model.display_name.clone();
+            let partition_id_step = model.partition_id.clone();
+            let of_label_step = of_label.clone();
+            let insights_label_step = insights_label.clone();
+            let directory_step = directory.clone();
+            let init_script_step = init_script.clone();
+            let remote_ua_step = remote_ua.clone();
+            let target_url_step = target_chat_url.clone();
+            let step_result = run_on_main_async(app, move || {
+                let placement = messages_hub_state()
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .bar_placement;
+                let initial_panes = default_message_panes(placement);
+                let window =
+                    ensure_hub_window(&app_step, &display_name_step, true, &initial_panes)?;
+                reveal_messages_hub(&window);
+
+                let mut created_of = false;
+                if app_step.get_webview(&of_label_step).is_none() {
+                    let nav_id = model_id_step.clone();
+                    let initial_url = match target_url_step.clone() {
+                        Some(url) => url,
+                        None => chats_url()?,
+                    };
+                    let builder = tauri::webview::WebviewBuilder::new(
+                        of_label_step.clone(),
+                        WebviewUrl::External(initial_url),
+                    )
+                    .background_color(tauri::window::Color(15, 23, 42, 255))
+                    .data_directory(directory_step)
+                    .initialization_script(init_script_step)
+                    .on_navigation(move |url| navigation_allowed(&nav_id, url))
+                    .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                    .on_page_load(|webview, payload| {
+                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                            && payload.url().host_str().is_some_and(|h| {
+                                h == "onlyfans.com" || h.ends_with(".onlyfans.com")
+                            })
+                        {
+                            let _ = webview.eval("window.__cfPollNotifications?.()");
                         }
-                        std::thread::sleep(Duration::from_millis(250));
+                    })
+                    .focused(true);
+                    let builder = if let Some(ua) = remote_ua_step.as_deref() {
+                        builder.user_agent(ua)
+                    } else {
+                        builder
+                    };
+                    #[cfg(target_os = "windows")]
+                    let builder = builder.additional_browser_args(FAST_WEBVIEW_ARGS);
+                    window
+                        .add_child(
+                            builder,
+                            tauri::LogicalPosition::new(initial_panes.chat_x, initial_panes.chat_y),
+                            tauri::LogicalSize::new(
+                                initial_panes.chat_width,
+                                initial_panes.chat_height,
+                            ),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    created_of = true;
+                }
+
+                if app_step.get_webview(&insights_label_step).is_none() {
+                    let insights_builder = tauri::webview::WebviewBuilder::new(
+                        insights_label_step,
+                        WebviewUrl::App("index.html".into()),
+                    )
+                    .initialization_script(insights_script(&model_id_step, &partition_id_step));
+                    #[cfg(target_os = "windows")]
+                    let insights_builder =
+                        insights_builder.additional_browser_args(APP_WEBVIEW_ARGS);
+                    window
+                        .add_child(
+                            insights_builder,
+                            tauri::LogicalPosition::new(
+                                initial_panes.insights_x,
+                                initial_panes.insights_y,
+                            ),
+                            tauri::LogicalSize::new(
+                                initial_panes.insights_width,
+                                initial_panes.insights_height,
+                            ),
+                        )
+                        .map_err(|err| err.to_string())?;
+                }
+
+                HUB_VISIBLE.store(true, Ordering::SeqCst);
+                {
+                    let mut state = messages_hub_state()
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if !state.open_model_ids.iter().any(|id| id == &model_id_step) {
+                        state.open_model_ids.push(model_id_step.clone());
                     }
+                    state.active_model_id = Some(model_id_step.clone());
+                }
+                reveal_messages_hub(&window);
+                focus_window(&window)?;
+                layout_messages_hub(&app_step);
+
+                if let Some(of_view) = app_step.get_webview(&of_label_step) {
+                    if !created_of {
+                        if let Some(target_url) = target_url_step {
+                            let same = of_view
+                                .url()
+                                .ok()
+                                .as_ref()
+                                .map(|current| current.as_str())
+                                == Some(target_url.as_str());
+                            if !same {
+                                of_view
+                                    .navigate(target_url)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                    let _ = of_view.set_focus();
+                }
+                Ok(())
+            })
+            .await;
+
+            match step_result {
+                Ok(()) => {
+                    attached = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                    let retry = last_err.contains("8007139F")
+                        || last_err.contains("estado correcto")
+                        || last_err.contains("correct state");
+                    if !retry || attempt == 7 {
+                        return Err(last_err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
-            if !attached {
-                return Err(last_err);
-            }
         }
-        if app.get_webview(&insights_label).is_none() {
-            let insights_builder = tauri::webview::WebviewBuilder::new(
-                insights_label,
-                WebviewUrl::App("index.html".into()),
-            )
-            .initialization_script(insights_script(&model.id, &model.partition_id));
-            #[cfg(target_os = "windows")]
-            let insights_builder = insights_builder.additional_browser_args(APP_WEBVIEW_ARGS);
-            window
-                .add_child(
-                    insights_builder,
-                    tauri::LogicalPosition::new(initial_panes.insights_x, initial_panes.insights_y),
-                    tauri::LogicalSize::new(
-                        initial_panes.insights_width,
-                        initial_panes.insights_height,
-                    ),
-                )
-                .map_err(|err| err.to_string())?;
+        if !attached {
+            return Err(last_err);
         }
-
-        HUB_VISIBLE.store(true, Ordering::SeqCst);
-        {
-            let mut state = messages_hub_state()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if !state.open_model_ids.iter().any(|id| id == model_id) {
-                state.open_model_ids.push(model_id.to_owned());
-            }
-            state.active_model_id = Some(model_id.to_owned());
-        }
-        reveal_messages_hub(&window);
-        focus_window(&window)?;
     }
 
     update_hub_title(app, store, Some(model_id)).await;
-    layout_messages_hub(app);
     spawn_reader(app.clone(), of_label.clone(), model_id.to_owned());
     schedule_session_sync(app, model_id.to_owned(), of_label.clone());
-    if let Some(of_view) = app.get_webview(&of_label) {
-        let _ = of_view.set_focus();
-    }
     emit_tabs_changed(app).await;
     let _ = app.emit("models-changed", ());
     Ok(())
@@ -2232,8 +2387,23 @@ fn close_label(app: &AppHandle, label: &str) {
     }
 }
 
+pub async fn prepare_for_update(app: &AppHandle) {
+    APP_QUITTING.store(true, Ordering::SeqCst);
+    STARTUP_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
+    HUB_VISIBLE.store(false, Ordering::SeqCst);
+    let _gate = tokio::time::timeout(Duration::from_secs(3), hub_async_gate().lock()).await;
+    let app_main = app.clone();
+    let _ = run_on_main_async(app, move || {
+        shutdown_secondary_windows(&app_main);
+        Ok(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
 pub fn shutdown_secondary_windows(app: &AppHandle) {
     APP_QUITTING.store(true, Ordering::SeqCst);
+    STARTUP_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
     HUB_VISIBLE.store(false, Ordering::SeqCst);
     let webview_labels: Vec<String> = app
         .webviews()

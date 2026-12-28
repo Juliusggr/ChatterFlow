@@ -116,8 +116,8 @@ export type MessageTabsState = {
   notificationsOpen: boolean;
 };
 
-export function openMessages(modelId: string): Promise<void> {
-  return invoke("open_messages", { modelId });
+export function openMessages(modelId: string, fanId?: string): Promise<void> {
+  return invoke("open_messages", fanId ? { modelId, fanId } : { modelId });
 }
 
 export type OnlineFan = {

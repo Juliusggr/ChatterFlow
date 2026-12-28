@@ -128,8 +128,9 @@ pub async fn open_messages(
     app: AppHandle,
     store: State<'_, SupabaseStore>,
     model_id: String,
+    fan_id: Option<String>,
 ) -> Result<(), String> {
-    sessions::open_messages(&app, &store, &model_id).await
+    sessions::open_messages(&app, &store, &model_id, fan_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -424,8 +425,8 @@ pub async fn download_viewer_media(
 }
 
 #[tauri::command]
-pub fn prepare_for_update(app: AppHandle) {
-    sessions::shutdown_secondary_windows(&app);
+pub async fn prepare_for_update(app: AppHandle) {
+    sessions::prepare_for_update(&app).await;
 }
 
 #[tauri::command]

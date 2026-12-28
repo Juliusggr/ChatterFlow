@@ -278,12 +278,6 @@ function AppShell({
   useEffect(() => { void reload(); }, [reload]);
 
   useEffect(() => {
-    if (canOpenMessages && section === "messages" && selectedModelId) {
-      void openMessages(selectedModelId).catch((caught) => setError(errorMessage(caught)));
-    }
-  }, [canOpenMessages, section, selectedModelId]);
-
-  useEffect(() => {
     if ((!canManage && section === "teams") || (!canOpenMessages && section === "messages")) {
       setSection("dashboard");
     }
@@ -426,6 +420,12 @@ function AppShell({
     setSelectedModelId(modelId);
     setSection("messages");
     void openMessages(modelId).catch((caught) => setError(errorMessage(caught)));
+  }, [canOpenMessages]);
+
+  const handleOpenWaitingChat = useCallback(async (modelId: string, fanId: string) => {
+    if (!canOpenMessages) return;
+    setSelectedModelId(modelId);
+    await openMessages(modelId, fanId);
   }, [canOpenMessages]);
 
   const handleChangeBarPlacement = useCallback((next: MessageBarPlacement) => {
@@ -635,7 +635,12 @@ function AppShell({
             ) : null}
 
             {loaded && section === "dashboard" ? <DashboardView canDeleteShifts={profile.role === "owner"} onOpenAnalytics={() => setSection("analytics")} /> : null}
-            {loaded && section === "dashboard" && canManage && <ResponseReports live />}
+            {loaded && section === "dashboard" && canManage && (
+              <ResponseReports
+                live
+                onOpenChat={canOpenMessages ? handleOpenWaitingChat : undefined}
+              />
+            )}
             {loaded && section === "teams" && canManage ? (
               <TeamsView models={models} currentUserId={profile.id} currentUserRole={profile.role} />
             ) : null}
