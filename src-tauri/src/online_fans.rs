@@ -2,7 +2,6 @@ use crate::{sessions, supabase::SupabaseStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Webview};
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -29,7 +28,12 @@ pub async fn list_chat_presence(
         .get_webview(&sessions::messages_of_label(&model_id))
         .ok_or("Abre Mensajes para esta cuenta.")?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    chat.eval_with_callback(include_str!("chat_presence.js"), move |raw| {
+    let script = format!(
+        "window.__CF_CREATOR_ID === {} ? ({}) : null",
+        serde_json::to_string(&creator).map_err(|_| "Cuenta inválida.")?,
+        include_str!("chat_presence.js"),
+    );
+    chat.eval_with_callback(script, move |raw| {
         let _ = tx.try_send(raw);
     })
     .map_err(|_| "No se pudo consultar la bandeja.")?;
@@ -99,7 +103,15 @@ impl Drop for Scan {
 #[serde(untagged)]
 enum SubscriberBatch {
     Failure { error: String },
-    Page { fans: Vec<Fan>, next: Option<u32> },
+    Page(OnlinePage),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct OnlinePage {
+    fans: Vec<Fan>,
+    next: Option<u32>,
+    #[serde(default)]
+    inbox: bool,
 }
 
 #[tauri::command]
@@ -108,8 +120,9 @@ pub async fn list_online_fans(
     webview: Webview,
     store: State<'_, SupabaseStore>,
     model_id: String,
-    on_page: tauri::ipc::Channel<Vec<Fan>>,
-) -> Result<(), String> {
+    offset: u32,
+    inbox: bool,
+) -> Result<OnlinePage, String> {
     let owner = check_panel(&app, &webview, &store, &model_id).await?;
     let actor = store.active_user_id().ok_or("Sin sesión")?;
     if !valid_id(&owner) {
@@ -120,49 +133,35 @@ pub async fn list_online_fans(
     let chat = app
         .get_webview(&sessions::messages_of_label(&model_id))
         .ok_or("Abre Mensajes para esta cuenta.")?;
-    let mut seen = HashSet::new();
-    let mut offset = 0;
-    loop {
-        let raw = crate::of_api::online_fans_page(&chat, &account, &owner, offset).await?;
-        if store.active_user_id().as_ref() != Some(&actor)
-            || check_panel(&app, &webview, &store, &model_id).await? != owner
-        {
-            return Err("Cambió la sesión de la cuenta.".into());
+    let raw = crate::of_api::online_fans_page(&chat, &account, &owner, offset, inbox).await?;
+    if store.active_user_id().as_ref() != Some(&actor)
+        || check_panel(&app, &webview, &store, &model_id).await? != owner
+    {
+        return Err("Cambió la sesión de la cuenta.".into());
+    }
+    match serde_json::from_str::<SubscriberBatch>(&raw)
+        .map_err(|_| "Respuesta de fans inválida.")?
+    {
+        SubscriberBatch::Failure { error } => Err(match error.as_str() {
+            "session" => "Abre Mensajes en OnlyFans y vuelve a actualizar.",
+            "account" => "La sesión de OnlyFans corresponde a otra cuenta.",
+            "limited" => "OnlyFans limitó las consultas. Vuelve a intentarlo más tarde.",
+            "busy" => "Ya hay una consulta de fans en curso.",
+            "scroll" => "Desplázate por la bandeja de Mensajes para ver más chats.",
+            "unauthorized" => "OnlyFans rechazó la consulta de suscriptores (401).",
+            "forbidden" => "OnlyFans denegó el acceso a los suscriptores (403).",
+            _ => "No se pudo consultar la lista de fans.",
         }
-        match serde_json::from_str::<SubscriberBatch>(&raw)
-            .map_err(|_| "Respuesta de fans inválida.")?
-        {
-            SubscriberBatch::Failure { error } => {
-                return Err(match error.as_str() {
-                    "session" => {
-                        "Comprueba la sesión de OnlyFans en Mensajes y vuelve a actualizar."
-                    }
-                    "account" => "La sesión de OnlyFans corresponde a otra cuenta.",
-                    "limited" => "OnlyFans limitó las consultas. Vuelve a intentarlo más tarde.",
-                    _ => "No se pudo consultar la lista de fans.",
-                }
-                .into())
+        .into()),
+        SubscriberBatch::Page(mut page) => {
+            if page.next.is_some_and(|next| next <= offset) {
+                return Err("La lista de fans no avanzó.".into());
             }
-            SubscriberBatch::Page { mut fans, next } => {
-                fans.retain(|fan| {
-                    fan.online
-                        && valid_id(&fan.id)
-                        && fan.id != owner
-                        && seen.insert(fan.id.clone())
-                });
-                on_page.send(fans).map_err(|_| "Se cerró el panel.")?;
-                let Some(next) = next else { return Ok(()) };
-                if next <= offset {
-                    return Err("La lista de fans no avanzó.".into());
-                }
-                offset = next;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        if store.active_user_id().as_ref() != Some(&actor)
-            || check_panel(&app, &webview, &store, &model_id).await? != owner
-        {
-            return Err("Cambió la sesión de la cuenta.".into());
+            let mut seen = HashSet::new();
+            page.fans.retain(|fan| {
+                fan.online && valid_id(&fan.id) && fan.id != owner && seen.insert(fan.id.clone())
+            });
+            Ok(page)
         }
     }
 }
@@ -214,7 +213,10 @@ mod tests {
     #[test]
     fn empty_pages_may_still_have_more_fans() {
         let page = serde_json::from_str::<SubscriberBatch>(r#"{"fans":[],"next":10}"#).unwrap();
-        assert!(matches!(page, SubscriberBatch::Page { next: Some(10), .. }));
+        assert!(matches!(
+            page,
+            SubscriberBatch::Page(OnlinePage { next: Some(10), .. })
+        ));
         assert!(serde_json::from_str::<SubscriberBatch>("{}").is_err());
     }
 }

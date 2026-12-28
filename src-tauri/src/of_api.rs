@@ -99,10 +99,11 @@ pub(crate) async fn online_fans_page(
     model_id: &str,
     owner: &str,
     offset: u32,
+    inbox: bool,
 ) -> Result<String, String> {
     let limiter = model_limiter(model_id);
-    let _permit = limiter.acquire().await.map_err(|err| err.to_string())?;
-    let online = json!({ "owner": owner, "offset": offset });
+    let _permit = limiter.acquire_many(2).await.map_err(|err| err.to_string())?;
+    let online = json!({ "owner": owner, "offset": offset, "inbox": inbox });
     request_on_webview(chat, "GET", "", None, Some(online)).await
 }
 

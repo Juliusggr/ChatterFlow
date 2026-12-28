@@ -1,7 +1,7 @@
 import { combinePresence } from "./combinePresence";
 import { listen } from "@tauri-apps/api/event";
 import { MessageCircle, RefreshCw, Search } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { errorMessage, listChatPresence, listOnlineFans, openFanChat, type MessageTabsState, type OnlineFan } from "../api";
 
 export function OnlineFans({ modelId, selectedId }: { modelId: string; selectedId: string }) {
@@ -27,17 +27,22 @@ function FanList({ modelId, selectedId }: {
   modelId: string; selectedId: string;
 }) {
   const [account, setAccount] = useState<OnlineFan[]>([]);
-  const [scanning, setScanning] = useState(true);
+  const [scanning, setScanning] = useState(false);
   const [updated, setUpdated] = useState("");
   const [query, setQuery] = useState("");
-  const [revision, setRevision] = useState(0);
+  const [next, setNext] = useState<number | null>(null);
+  const [inbox, setInbox] = useState(false);
+  const pending = useRef(false);
+  const started = useRef(false);
+  const mounted = useRef(false);
   const [chats, setChats] = useState<OnlineFan[] | null>(null);
   const [opening, setOpening] = useState("");
   const [error, setError] = useState("");
   const [chatError, setChatError] = useState("");
 
-  // Read the dots independently so a slow subscriber request cannot block the inbox.
+  // Local WebView snapshot only. This timer never requests a subscriber page.
   useEffect(() => {
+    mounted.current = true;
     let stopped = false;
     let timer: number;
     async function refreshChats() {
@@ -45,54 +50,49 @@ function FanList({ modelId, selectedId }: {
         const rows = await listChatPresence(modelId);
         if (stopped) return;
         setChats(rows);
-
+        if (!started.current) void loadPage(0);
       } catch {
         if (stopped) return;
         setChats(null);
+        setAccount([]);
+        setNext(null);
       } finally {
         if (!stopped) timer = window.setTimeout(refreshChats, 3_000);
       }
     }
     timer = window.setTimeout(refreshChats, 0);
     return () => {
+      mounted.current = false;
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [modelId, revision]);
+  }, [modelId]);
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: number;
-    async function refreshSubscribers() {
-      const results: OnlineFan[] = [];
-      setScanning(true);
-      setError("");
-      try {
-        await listOnlineFans(modelId, fans => {
-          if (stopped) return;
-          results.push(...fans);
-          setAccount([...results]);
-        });
-        if (stopped) return;
-        setAccount(results);
-        setUpdated(new Date().toLocaleTimeString("es", {hour: "2-digit", minute: "2-digit"}));
-      } catch (err) {
-        if (stopped) return;
-        setAccount(results);
-        setError(errorMessage(err));
-      } finally {
-        if (!stopped) {
-          setScanning(false);
-          timer = window.setTimeout(refreshSubscribers, 60_000);
-        }
+  async function loadPage(offset: number) {
+    if (pending.current) return;
+    started.current = true;
+    pending.current = true;
+    setScanning(true);
+    setError("");
+    try {
+      const page = await listOnlineFans(modelId, offset, offset > 0 && inbox);
+      if (!mounted.current) return;
+      if (page.inbox) {
+        const rows = await listChatPresence(modelId);
+        if (!mounted.current) return;
+        setChats(rows);
       }
+      setInbox(page.inbox);
+      setNext(page.next);
+      setAccount(previous => offset === 0 ? page.fans : combinePresence(previous, page.fans));
+      setUpdated(new Date().toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" }));
+    } catch (err) {
+      if (mounted.current) setError(errorMessage(err));
+    } finally {
+      pending.current = false;
+      if (mounted.current) setScanning(false);
     }
-    timer = window.setTimeout(refreshSubscribers, 0);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, [modelId, revision]);
+  }
 
   const online = combinePresence(account, chats ?? []);
   const term = query.trim().toLowerCase().replace(/^@/, "");
@@ -140,12 +140,13 @@ function FanList({ modelId, selectedId }: {
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold">Fans en línea ({online.length})</h2>
           <button className="cf-btn-ghost !h-8 !px-2" type="button" title="Actualizar" aria-label="Actualizar fans"
-            disabled={scanning} onClick={() => setRevision(n => n + 1)}>
+            disabled={scanning} onClick={() => void loadPage(0)}>
             <RefreshCw size={14} className={scanning ? "animate-spin" : ""} />
           </button>
         </div>
         <p role="status" className="mb-2 text-[var(--text-secondary)]">
-          {scanning ? "Consultando toda la cuenta…" : error ? "Lista parcial" : "Actualizado a las " + updated}
+          {scanning ? "Actualizando…" : error ? "Lista parcial" : !chats ? "Esperando a Mensajes…" :
+            inbox ? "En los chats cargados" : "Actualizado a las " + updated}
         </p>
         <label className="relative block">
           <Search aria-hidden size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -154,10 +155,16 @@ function FanList({ modelId, selectedId }: {
         </label>
       </div>
       {(error || chatError) && <p role="alert" className="p-3 text-[var(--status-danger)]">{error || chatError}</p>}
-      {!matches.length && !scanning && !error && <p className="p-3 text-[var(--text-secondary)]">
+      {chats && !matches.length && !scanning && !error && <p className="p-3 text-[var(--text-secondary)]">
         {term ? "Sin coincidencias." : "No hay fans con conexión visible."}
       </p>}
       {matches.map(row)}
+      {next !== null && (
+        <button type="button" className="cf-btn-ghost my-2 w-full" disabled={scanning}
+          onClick={() => void loadPage(next)}>
+          {inbox ? "Cargar más chats" : "Cargar más"}
+        </button>
+      )}
     </section>
   );
 }

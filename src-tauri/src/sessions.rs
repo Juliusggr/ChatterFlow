@@ -1027,12 +1027,8 @@ async fn pull_model_api_startup(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    // Recent active subscribers (up to 100) for dropper & fan metrics.
-    for page_idx in 0..2_u32 {
-        let Ok(page) = crate::of_api::list_subscribers(app, model_id, "active", 50, page_idx * 50).await else {
-            break;
-        };
-        let count = crate::of_api::page_list(&page).map(|list| list.len()).unwrap_or(0);
+    // One sample for dashboard metrics. Additional pages belong to manual sync.
+    if let Ok(page) = crate::of_api::list_subscribers(app, model_id, "active", 20, 0).await {
         if let Ok(body) = serde_json::to_string(&page) {
             let _ = record_capture(
                 app,
@@ -1046,10 +1042,6 @@ async fn pull_model_api_startup(
             )
             .await;
         }
-        if count < 50 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     // Recent subscription notifications (up to 3 pages) for Dropper reports.
@@ -3154,6 +3146,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     let dark = app_is_dark();
     let activity = include_str!("activity.js");
     let subscriber_presence = include_str!("subscriber_presence.js");
+    let inbox_presence = include_str!("inbox_presence.js");
     let base = format!(
         r##"
 (() => {{
@@ -3161,6 +3154,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
   const knownCreatorId = {creator_id_json};
   const activity = ({activity})(modelId, notifMapChatMessage);
   const stayInChats = {stay_in_chats};
+  const presence = ({inbox_presence})();
+  if (stayInChats) window.__cfInboxSnapshot = presence.snapshot;
   let ofDark = {dark};
   window.__CF_FORCE_LINK = (force) => {{
     try {{
@@ -3623,6 +3618,9 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
   function deliver(url, status, body) {{
     const text = String(body || "");
     rememberCreator(url, text);
+    if (stayInChats) {{
+      try {{ presence.observe(url, status, text); }} catch (error) {{}}
+    }}
     rememberVault(url, text);
     try {{
       if (new URL(url, location.href).pathname.indexOf("/api2/v2/vault/") === 0) return;
@@ -3720,7 +3718,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     const lastSubs = window.__CF_LAST_SUBS_AT || 0;
     const lastSubNotifs = window.__CF_LAST_SUB_NOTIFS_AT || 0;
     const needTx = (now - lastTx >= 45000);
-    const needSubs = (now - lastSubs >= 60000);
+    const needSubs = !stayInChats && (now - lastSubs >= 60000);
     const needSubNotifs = (now - lastSubNotifs >= 45000);
     if (!needTx && !needSubs && !needSubNotifs) return;
     bgPollBusy = true;
@@ -4393,6 +4391,9 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       return [];
     }}
     const items = [];
+    if (stayInChats) {{
+      try {{ presence.socket(parsed); }} catch (error) {{}}
+    }}
     const seenFrameKeys = {{}};
     const pushItem = (ev) => {{
       if (!ev || !ev.msg_id) return;
@@ -5229,7 +5230,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
   installVaultButton();
   if (!window.__CF_API_BRIDGE_INSTALLED) {{
     window.__CF_API_BRIDGE_INSTALLED = true;
-    const readOnline = ({subscriber_presence})(findSignedClient);
+    const readOnline = ({subscriber_presence})(findSignedClient, presence);
     window.__CF_API_CALL = async (reqId, method, path, payload, online) => {{
       const internals = window.__TAURI_INTERNALS__;
       const reply = (status, body, error) => {{
@@ -5244,7 +5245,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
       }};
       try {{
         if (online) {{
-          const page = await readOnline(online.owner, online.offset);
+          const page = await readOnline(online.owner, online.offset, online.inbox);
           reply(200, JSON.stringify(page), "");
           return;
         }}

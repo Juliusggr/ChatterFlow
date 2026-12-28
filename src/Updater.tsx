@@ -630,6 +630,15 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.9.2": {
+    headline: "Fans en línea en Mensajes",
+    subtitle: "La lista se actualiza con la actividad del chat y carga más resultados cuando los pides.",
+    items: [
+      { title: "Carga inicial", description: "Al abrir En línea se consulta una sola página. Si la consulta de suscriptores no está disponible, verás los fans en línea de los chats cargados." },
+      { title: "Cargar más", description: "Pulsa Cargar más o Cargar más chats para ampliar la lista. El botón Actualizar vuelve a consultar el estado de los fans." },
+      { title: "Estado de conexión", description: "El panel aprovecha los cambios de conexión que recibe Mensajes y evita recorrer toda la cuenta cada minuto." },
+    ],
+  },
   "0.9.1": {
     headline: "Mejoras en Fans en línea",
     subtitle: "Corregimos un problema que podía cerrar la sesión de OnlyFans en algunas cuentas.",

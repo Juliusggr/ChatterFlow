@@ -20,5 +20,6 @@
       username: online ? label(".b-chats__item__user .g-user-username").replace(/^@/, "") : "",
     });
   }
-  return [...rows.values()];
+  const dots = [...rows.values()];
+  return globalThis.__cfInboxSnapshot?.(dots) ?? dots;
 })()

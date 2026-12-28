@@ -1,4 +1,4 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import type { Model } from "./types";
 
 export type SyncReport = {
@@ -131,10 +131,10 @@ export function listChatPresence(modelId: string): Promise<OnlineFan[]> {
   return invoke("list_chat_presence", { modelId });
 }
 
-export function listOnlineFans(modelId: string, receive: (fans: OnlineFan[]) => void): Promise<void> {
-  const onPage = new Channel<OnlineFan[]>();
-  onPage.onmessage = receive;
-  return invoke("list_online_fans", { modelId, onPage });
+export function listOnlineFans(modelId: string, offset: number, inbox: boolean) {
+  return invoke<{ fans: OnlineFan[]; next: number | null; inbox: boolean }>(
+    "list_online_fans", { modelId, offset, inbox },
+  );
 }
 
 export function openFanChat(modelId: string, fanId: string): Promise<void> {
