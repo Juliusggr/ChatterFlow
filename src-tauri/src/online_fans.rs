@@ -1,7 +1,8 @@
 use crate::{sessions, supabase::SupabaseStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Webview};
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -65,11 +66,32 @@ async fn check_panel(
         .ok_or_else(|| "Inicia sesión en la cuenta de OnlyFans.".into())
 }
 
-struct SubscriberView(Webview);
+fn scans() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
 
-impl Drop for SubscriberView {
+struct Scan(String);
+
+impl Scan {
+    fn start(model: String) -> Result<Self, String> {
+        if !scans()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model.clone())
+        {
+            return Err("Ya hay una consulta de fans en curso.".into());
+        }
+        Ok(Self(model))
+    }
+}
+
+impl Drop for Scan {
     fn drop(&mut self) {
-        let _ = self.0.close();
+        scans()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -78,27 +100,6 @@ impl Drop for SubscriberView {
 enum SubscriberBatch {
     Failure { error: String },
     Page { fans: Vec<Fan>, next: Option<u32> },
-}
-
-async fn read_page(
-    view: &Webview,
-    owner: &str,
-    offset: u32,
-) -> Result<Option<SubscriberBatch>, String> {
-    if !valid_id(owner) {
-        return Err("Cuenta de OnlyFans inválida.".into());
-    }
-    let script = format!("window.__cfReadOnline?.('{owner}', {offset}) ?? null");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    view.eval_with_callback(script, move |raw| {
-        let _ = tx.try_send(raw);
-    })
-    .map_err(|_| "No se pudo consultar la cuenta.")?;
-    let raw = tokio::time::timeout(std::time::Duration::from_secs(4), rx.recv())
-        .await
-        .map_err(|_| "OnlyFans no respondió.")?
-        .ok_or("Se cerró la consulta.")?;
-    serde_json::from_str(&raw).map_err(|_| "Respuesta de fans inválida.".into())
 }
 
 #[tauri::command]
@@ -111,35 +112,38 @@ pub async fn list_online_fans(
 ) -> Result<(), String> {
     let owner = check_panel(&app, &webview, &store, &model_id).await?;
     let actor = store.active_user_id().ok_or("Sin sesión")?;
-    let model = store
-        .get_model(&sessions::resolve_model_alias(&model_id))
-        .await
-        .map_err(|_| "Cuenta no disponible.")?;
-    let label = format!("fans-{model_id}");
-    if app.get_webview(&label).is_some() {
-        return Err("Ya hay una consulta de fans en curso.".into());
+    if !valid_id(&owner) {
+        return Err("Cuenta de OnlyFans inválida.".into());
     }
-    let view = SubscriberView(sessions::open_fans_view(&app, &model, &label)?);
+    let account = sessions::resolve_model_alias(&model_id);
+    let _scan = Scan::start(account.clone())?;
+    let chat = app
+        .get_webview(&sessions::messages_of_label(&model_id))
+        .ok_or("Abre Mensajes para esta cuenta.")?;
     let mut seen = HashSet::new();
     let mut offset = 0;
-    let mut progress = Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        let raw = crate::of_api::online_fans_page(&chat, &account, &owner, offset).await?;
         if store.active_user_id().as_ref() != Some(&actor)
             || check_panel(&app, &webview, &store, &model_id).await? != owner
         {
             return Err("Cambió la sesión de la cuenta.".into());
         }
-        match read_page(&view.0, &owner, offset).await? {
-            Some(SubscriberBatch::Failure { error }) => {
+        match serde_json::from_str::<SubscriberBatch>(&raw)
+            .map_err(|_| "Respuesta de fans inválida.")?
+        {
+            SubscriberBatch::Failure { error } => {
                 return Err(match error.as_str() {
+                    "session" => {
+                        "Comprueba la sesión de OnlyFans en Mensajes y vuelve a actualizar."
+                    }
                     "account" => "La sesión de OnlyFans corresponde a otra cuenta.",
                     "limited" => "OnlyFans limitó las consultas. Vuelve a intentarlo más tarde.",
                     _ => "No se pudo consultar la lista de fans.",
                 }
                 .into())
             }
-            Some(SubscriberBatch::Page { mut fans, next }) => {
+            SubscriberBatch::Page { mut fans, next } => {
                 fans.retain(|fan| {
                     fan.online
                         && valid_id(&fan.id)
@@ -152,12 +156,13 @@ pub async fn list_online_fans(
                     return Err("La lista de fans no avanzó.".into());
                 }
                 offset = next;
-                progress = Instant::now();
             }
-            None if progress.elapsed() > Duration::from_secs(22) => {
-                return Err("OnlyFans no terminó de cargar todos los fans.".into());
-            }
-            None => {}
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if store.active_user_id().as_ref() != Some(&actor)
+            || check_panel(&app, &webview, &store, &model_id).await? != owner
+        {
+            return Err("Cambió la sesión de la cuenta.".into());
         }
     }
 }
@@ -185,54 +190,6 @@ pub async fn open_fan_chat(
     chat.set_focus().map_err(|e| e.to_string())
 }
 
-#[cfg(debug_assertions)]
-pub fn verify_pagination(app: &AppHandle, model: &crate::supabase::Model) {
-    if !model.display_name.eq_ignore_ascii_case("Sandysins") && !model.username.eq_ignore_ascii_case("sandysinx") {return}
-    let Some(owner) = model.of_user_id.clone() else {return};
-    let file=concat!(env!("CARGO_MANIFEST_DIR"),"/target/verify-pages-local.txt");
-    let _ = std::fs::write(file,"start");
-    let Ok(v)=sessions::open_fans_view(app, model, "fans-diagnostic") else {return};
-    let view=SubscriberView(v);
-    let app=app.clone();
-    let model_id=model.id.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut seen=HashSet::new();
-        let mut offset=0u32;
-        let mut summary=String::new();
-        for _ in 0..110 {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            if !app.state::<SupabaseStore>().has_session(){break;}
-            match read_page(&view.0,&owner,offset).await {
-                Ok(Some(SubscriberBatch::Page{fans,next}))=>{
-                    let len=fans.len();
-                    for f in fans {seen.insert(f.id);}
-                    summary.push_str(&format!("\n{offset} count {len} unique {} next {next:?}",seen.len()));
-                    let _=std::fs::write(file,&summary);
-                    if let Some(more)=next {offset=more;}else{
-                        if let Some(inbox)=app.get_webview(&sessions::messages_of_label(&model_id)) {
-                            let _=inbox.eval_with_callback(include_str!("chat_presence.js"),move |raw|{
-                                if let Ok(rows)=serde_json::from_str::<Vec<Fan>>(&raw) {
-                                    let loaded=rows.len();
-                                    let online=rows.iter().filter(|f|f.online).count();
-                                    let overlap=rows.iter().filter(|f|f.online && seen.contains(&f.id)).count();
-                                    let additional=seen.iter().filter(|id|!rows.iter().any(|f|&f.id==*id)).count();
-                                    let _=std::fs::write(file,format!("{summary}\nloaded {loaded} visibleOnline {online} overlap {overlap} outside {additional}"));
-                                }
-                            });
-                        }
-                        return;
-                    }
-                }
-                Ok(None)=>{
-                    let summary=summary.clone();
-                    let _=view.0.eval_with_callback(r##"({ modal:!!document.querySelector('.filter-modal.show'), cards:document.querySelectorAll('.b-users__item.m-fans').length, dots:document.querySelectorAll('.g-avatar__svg-online-dot').length, stats:window.__stats, active:!!document.querySelector('button.m-active use[href$="#icon-filter"]'),y:scrollY,height:document.documentElement.scrollHeight })"##, move |raw|{let _=std::fs::write(file,format!("{summary}\nwaiting {raw}"));});
-                }
-                Ok(Some(SubscriberBatch::Failure{error}))|Err(error)=>{let _=std::fs::write(file,format!("error {error}"));return;}
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +200,15 @@ mod tests {
             assert!(!valid_id(id));
         }
         assert!(valid_id("123"));
+    }
+
+    #[test]
+    fn scans_are_exclusive_per_account_and_release_on_drop() {
+        let scan = Scan::start("one".into()).unwrap();
+        assert!(Scan::start("one".into()).is_err());
+        assert!(Scan::start("two".into()).is_ok());
+        drop(scan);
+        assert!(Scan::start("one".into()).is_ok());
     }
 
     #[test]

@@ -82,7 +82,7 @@ async fn request_once(
     let webviews = sessions::onlyfans_webviews(app, model_id)?;
     let mut last_err = "Abre la ventana de la modelo e inicia sesión en OnlyFans.".to_owned();
     for webview in webviews {
-        match request_on_webview(&webview, method, path, payload.clone()).await {
+        match request_on_webview(&webview, method, path, payload.clone(), None).await {
             Ok(body) => return Ok(body),
             Err(err) if err.contains("CLIENT_NOT_READY") => {
                 last_err = err;
@@ -94,11 +94,24 @@ async fn request_once(
     Err(last_err)
 }
 
+pub(crate) async fn online_fans_page(
+    chat: &tauri::Webview,
+    model_id: &str,
+    owner: &str,
+    offset: u32,
+) -> Result<String, String> {
+    let limiter = model_limiter(model_id);
+    let _permit = limiter.acquire().await.map_err(|err| err.to_string())?;
+    let online = json!({ "owner": owner, "offset": offset });
+    request_on_webview(chat, "GET", "", None, Some(online)).await
+}
+
 async fn request_on_webview(
     webview: &tauri::Webview,
     method: &str,
     path: &str,
     payload: Option<Value>,
+    online: Option<Value>,
 ) -> Result<String, String> {
     let req_id = format!("req-{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
     let (sender, receiver) = oneshot::channel();
@@ -108,11 +121,12 @@ async fn request_on_webview(
         .insert(req_id.clone(), sender);
 
     let js = format!(
-        "window.__CF_API_CALL && window.__CF_API_CALL({}, {}, {}, {});",
+        "window.__CF_API_CALL && window.__CF_API_CALL({}, {}, {}, {}, {});",
         serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_owned()),
         serde_json::to_string(method).unwrap_or_else(|_| "\"GET\"".to_owned()),
         serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_owned()),
         serde_json::to_string(&payload.unwrap_or(Value::Null)).unwrap_or_else(|_| "null".to_owned()),
+        online.unwrap_or(Value::Null),
     );
     if let Err(err) = webview.eval(&js) {
         pending_replies()

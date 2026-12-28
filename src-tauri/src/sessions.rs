@@ -1130,8 +1130,6 @@ pub fn schedule_background_monitor(app: &AppHandle, model_id: String) {
         let app_inner = app_async.clone();
         let _ = app_async.run_on_main_thread(move || {
             let _ = ensure_background_monitor_on_main(&app_inner, &model, remote_session.as_ref());
-            #[cfg(debug_assertions)]
-            crate::online_fans::verify_pagination(&app_inner, &model);
         });
     });
 }
@@ -2501,25 +2499,6 @@ fn partition_dir(app: &AppHandle, partition_id: &str) -> Result<PathBuf, String>
         .join(partition_id))
 }
 
-pub(crate) fn open_fans_view(app: &AppHandle, model: &Model, label: &str) -> Result<tauri::Webview, String> {
-    let host = app.get_window(MESSAGES_WINDOW_LABEL).ok_or("Abre Mensajes.")?;
-    let url = "https://onlyfans.com/my/collections/user-lists/subscribers".parse().map_err(|_| "URL de fans inválida.")?;
-    let builder = tauri::webview::WebviewBuilder::new(label, WebviewUrl::External(url))
-        .initialization_script(include_str!("subscriber_presence.js"))
-        .data_directory(partition_dir(app, &model.partition_id)?)
-        .focused(false)
-        .on_navigation(|url| url.scheme() == "https" && url.host_str() == Some("onlyfans.com")
-            && url.path().starts_with("/my/collections"))
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-    #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args(FAST_WEBVIEW_ARGS);
-    host.add_child(
-        builder,
-        tauri::LogicalPosition::new(-1400.0, 0.0),
-        tauri::LogicalSize::new(1100.0, 760.0),
-    ).map_err(|err| err.to_string())
-}
-
 fn chats_url() -> Result<Url, String> {
     "https://onlyfans.com/my/chats"
         .parse::<Url>()
@@ -3174,6 +3153,7 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         .unwrap_or_else(|_| "\"\"".to_owned());
     let dark = app_is_dark();
     let activity = include_str!("activity.js");
+    let subscriber_presence = include_str!("subscriber_presence.js");
     let base = format!(
         r##"
 (() => {{
@@ -5249,7 +5229,8 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
   installVaultButton();
   if (!window.__CF_API_BRIDGE_INSTALLED) {{
     window.__CF_API_BRIDGE_INSTALLED = true;
-    window.__CF_API_CALL = async (reqId, method, path, payload) => {{
+    const readOnline = ({subscriber_presence})(findSignedClient);
+    window.__CF_API_CALL = async (reqId, method, path, payload, online) => {{
       const internals = window.__TAURI_INTERNALS__;
       const reply = (status, body, error) => {{
         if (internals && typeof internals.invoke === "function") {{
@@ -5262,6 +5243,11 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
         }}
       }};
       try {{
+        if (online) {{
+          const page = await readOnline(online.owner, online.offset);
+          reply(200, JSON.stringify(page), "");
+          return;
+        }}
         const client = findSignedClient();
         if (!client) {{
           reply(0, "", "CLIENT_NOT_READY");

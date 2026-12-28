@@ -630,6 +630,15 @@ type VersionChangelog = {
 };
 
 const CHANGELOG_BY_VERSION: Record<string, VersionChangelog> = {
+  "0.9.1": {
+    headline: "Mejoras en Fans en línea",
+    subtitle: "Corregimos un problema que podía cerrar la sesión de OnlyFans en algunas cuentas.",
+    items: [
+      { title: "Actualización manual y automática", description: "Ambas consultas usan la sesión del chat abierto." },
+      { title: "Una consulta por cuenta", description: "Si la lista ya se está actualizando, la aplicación evita iniciar otra consulta al mismo tiempo." },
+      { title: "Cambio de cuenta", description: "Si cambias de cuenta durante la carga, la aplicación descarta los resultados pendientes de la anterior." },
+    ],
+  },
   "0.8.0": {
     headline: "Novedades en CreatorFloww v0.8.0",
     subtitle: "Autoría, tiempos de respuesta y asignaciones por turno.",
