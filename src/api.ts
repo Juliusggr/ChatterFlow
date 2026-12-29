@@ -157,6 +157,14 @@ export function setNotificationsOpen(open: boolean): Promise<MessageTabsState> {
   return invoke("set_notifications_open", { open });
 }
 
+export function setEmojiPickerOpen(open: boolean): Promise<boolean> {
+  return invoke("set_emoji_picker_open", { open });
+}
+
+export function insertChatEmoji(emoji: string): Promise<void> {
+  return invoke("insert_chat_emoji", { emoji });
+}
+
 export function selectMessageTab(modelId: string): Promise<void> {
   return invoke("select_message_tab", { modelId });
 }

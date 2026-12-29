@@ -3,6 +3,7 @@ import {
   FileText,
   LayoutDashboard,
   MessageSquare,
+  MessagesSquare,
   Moon,
   PanelLeft,
   PanelTop,
@@ -25,6 +26,8 @@ import {
   selectMessageTab,
   setMessageBarPlacement,
   setNotificationsOpen,
+  setEmojiPickerOpen,
+  insertChatEmoji,
   type MessageBarPlacement,
   type MessageTabsState,
 } from "./api";
@@ -43,11 +46,15 @@ import { DashboardView } from "./DashboardView";
 import { FanInsightsPanel } from "./FanInsights";
 import { MessagesTabBar } from "./MessagesTabBar";
 import { ModelsView } from "./ModelsView";
+import { TeamChatView } from "./TeamChatView";
 import { TeamsView } from "./TeamsView";
 import { NotificationCenter } from "./components/NotificationCenter";
+import { TeamEmojiPicker } from "./components/TeamEmojiPicker";
 import { Topbar } from "./components/Topbar";
 import { HolidayPicker, WinterScene } from "./holiday/Holiday";
 import { useNotifications, type IncomingCfNotification } from "./hooks/useNotifications";
+import { useTeamChat } from "./hooks/useTeamChat";
+import { formatUnreadBadge } from "./teamChat";
 import {
   AppUpdaterProvider,
   MandatoryUpdateModal,
@@ -59,13 +66,14 @@ import { syncDropperShiftRecords } from "./reports/data";
 import { ScriptsManager } from "./messages/scripts/ScriptsManager";
 import { avatarColor, initials, modelLabel, type Model } from "./types";
 
-type Section = "dashboard" | "teams" | "models" | "messages" | "analytics";
+type Section = "dashboard" | "teams" | "models" | "messages" | "team-chat" | "analytics";
 
 const NAV: { id: Section; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "teams", label: "Equipos y Roles", icon: Users },
   { id: "models", label: "Modelos", icon: UserRound },
   { id: "messages", label: "Messages", icon: MessageSquare },
+  { id: "team-chat", label: "Chat Interno", icon: MessagesSquare },
   { id: "analytics", label: "Analytics", icon: BarChart3 },
 ];
 
@@ -110,6 +118,9 @@ function useDarkMode(): [boolean, () => void] {
 /* ── Entry point ──────────────────────────────────────────────────── */
 export function App() {
   const [dark, toggleDark] = useDarkMode();
+  if (window.__CF_VIEW__ === "messages-emoji") {
+    return <MessagesEmojiPickerPane dark={dark} />;
+  }
   const isChildView = Boolean(window.__CF_VIEW__);
   const content = (
     <AuthGate>
@@ -148,6 +159,35 @@ declare global {
     __CF_MODEL_ID__?: string;
     __CF_PARTITION_ID__?: string;
   }
+}
+
+/* ── MessagesEmojiPickerPane ──────────────────────────────────────── */
+function MessagesEmojiPickerPane({ dark }: { dark: boolean }) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        void setEmojiPickerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  return (
+    <main className="h-screen w-screen overflow-hidden" style={{ background: "var(--bg-surface)" }}>
+      <TeamEmojiPicker
+        dark={dark}
+        width="100%"
+        height="100%"
+        onClickOutside={() => {
+          void setEmojiPickerOpen(false);
+        }}
+        onSelect={(emoji) => {
+          void insertChatEmoji(emoji);
+        }}
+      />
+    </main>
+  );
 }
 
 /* ── MessagesNotificationsPane ────────────────────────────────────── */
@@ -259,6 +299,7 @@ function AppShell({
     isFanMuted,
     toggleMuteFan,
   } = useNotifications(modelIds);
+  const teamChat = useTeamChat(profile.id, section === "team-chat");
 
   const reload = useCallback(async () => {
     try {
@@ -501,14 +542,18 @@ function AppShell({
           {NAV.filter((item) => (canManage || item.id !== "teams") && (canOpenMessages || item.id !== "messages")).map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
+            const chatBadge =
+              item.id === "team-chat" && teamChat.totalUnread > 0
+                ? formatUnreadBadge(teamChat.totalUnread)
+                : "";
             return (
               <button
                 key={item.id}
                 type="button"
-                title={item.label}
-                aria-label={item.label}
+                title={chatBadge ? `${item.label} (${chatBadge} sin leer)` : item.label}
+                aria-label={chatBadge ? `${item.label} (${chatBadge} sin leer)` : item.label}
                 aria-current={active ? "page" : undefined}
-                className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${navOpen ? "" : "justify-center px-0"} ${
+                className={`relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${navOpen ? "" : "justify-center px-0"} ${
                   active
                     ? "cf-nav-active font-medium"
                     : "hover:bg-[var(--bg-surface-subtle)] hover:text-[var(--text-primary)]"
@@ -517,7 +562,21 @@ function AppShell({
                 onClick={() => setSection(item.id)}
               >
                 <Icon size={17} strokeWidth={active ? 2 : 1.75} />
-                {navOpen ? <span className="truncate">{item.label}</span> : null}
+                {navOpen ? <span className="min-w-0 flex-1 truncate">{item.label}</span> : null}
+                {chatBadge ? (
+                  <span
+                    aria-hidden="true"
+                    className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums text-white ${
+                      navOpen ? "" : "absolute right-1.5 top-1 h-4 min-w-4 px-1 text-[9px]"
+                    }`}
+                    style={{
+                      background: "var(--accent-terracotta)",
+                      boxShadow: navOpen ? undefined : "0 0 0 2px var(--bg-sidebar)",
+                    }}
+                  >
+                    {chatBadge}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -597,9 +656,36 @@ function AppShell({
             />
           }
         />
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+        <main
+          className={
+            section === "team-chat"
+              ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+              : "min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
+          }
+        >
           <UpdateBanner />
-          {loaded && section === "analytics" ? (
+          {section === "team-chat" ? (
+            <TeamChatView
+              myUserId={profile.id}
+              dark={dark}
+              overview={teamChat.overview}
+              overviewLoading={teamChat.overviewLoading}
+              overviewRefreshing={teamChat.overviewRefreshing}
+              overviewError={teamChat.overviewError}
+              activePeerKey={teamChat.activePeerKey}
+              activeThread={teamChat.activeThread}
+              sending={teamChat.sending}
+              soundEnabled={teamChat.soundEnabled}
+              connectionStatus={teamChat.connectionStatus}
+              onSelectPeer={teamChat.selectPeer}
+              onLoadOlder={teamChat.loadOlder}
+              onSendMessage={teamChat.sendMessage}
+              onToggleSound={teamChat.toggleSound}
+              onRefresh={teamChat.manualRefresh}
+              onAtBottomChange={teamChat.setAtBottom}
+              onRetryThread={teamChat.retryActiveThread}
+            />
+          ) : loaded && section === "analytics" ? (
             <AnalyticsView canManage={canManage} canDeleteShifts={profile.role === "owner"} />
           ) : (
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-8">

@@ -163,6 +163,30 @@ pub async fn set_notifications_open(
 }
 
 #[tauri::command]
+pub fn set_emoji_picker_open(
+    app: AppHandle,
+    open: bool,
+    toggle: Option<bool>,
+    model_id: Option<String>,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<bool, String> {
+    sessions::set_emoji_picker_open(
+        &app,
+        open,
+        toggle.unwrap_or(false),
+        model_id,
+        anchor_x,
+        anchor_y,
+    )
+}
+
+#[tauri::command]
+pub fn insert_chat_emoji(app: AppHandle, emoji: String) -> Result<(), String> {
+    sessions::insert_chat_emoji(&app, &emoji)
+}
+
+#[tauri::command]
 pub async fn activity_io(
     app: AppHandle,
     webview: tauri::Webview,

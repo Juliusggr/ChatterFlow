@@ -647,3 +647,30 @@ select option {
   outline: 2px solid var(--border-strong);
   outline-offset: 2px;
 }
+
+/* Auto-sizing internal chat composer (graceful fixed-height fallback where unsupported) */
+.cf-chat-textarea {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2.25rem;
+  max-block-size: 7.5rem;
+  line-height: 1.4;
+}
+
+/* Harmonize emoji-picker-react with CreatorFloww warm stone/charcoal tokens */
+.cf-emoji-picker .EmojiPickerReact {
+  --epr-bg-color: var(--bg-surface);
+  --epr-category-label-bg-color: var(--bg-surface);
+  --epr-search-input-bg-color: var(--bg-surface-subtle);
+  --epr-search-input-bg-color-active: var(--bg-surface-subtle);
+  --epr-text-color: var(--text-primary);
+  --epr-search-input-text-color: var(--text-primary);
+  --epr-search-input-placeholder-color: var(--text-muted);
+  --epr-hover-bg-color: var(--bg-pill);
+  --epr-focus-bg-color: var(--bg-pill);
+  --epr-picker-border-color: var(--border-subtle);
+  --epr-highlight-color: var(--accent-terracotta);
+  --epr-picker-border-radius: 14px;
+  font-family: var(--font-ui);
+}

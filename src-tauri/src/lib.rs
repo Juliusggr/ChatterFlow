@@ -54,6 +54,8 @@ pub fn run() {
             commands::set_message_bar_placement,
             commands::set_insights_open,
             commands::set_notifications_open,
+            commands::set_emoji_picker_open,
+            commands::insert_chat_emoji,
             commands::select_message_tab,
             commands::close_message_tab,
             commands::ingest_of_notification_batch,

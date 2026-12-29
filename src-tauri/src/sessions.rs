@@ -68,10 +68,14 @@ fn default_insights_open() -> bool {
 const MESSAGES_WINDOW_LABEL: &str = "messages-hub";
 const MESSAGES_TABS_LABEL: &str = "messages-tabs";
 const MESSAGES_NOTIFS_LABEL: &str = "messages-notifications";
+const MESSAGES_EMOJI_LABEL: &str = "messages-emoji";
 const TAB_BAR_HEIGHT: f64 = 44.0;
 const SIDEBAR_WIDTH: f64 = 60.0;
 const INSIGHTS_WIDTH: f64 = 300.0;
 const NOTIFS_WIDTH: f64 = 360.0;
+const EMOJI_PICKER_WIDTH: f64 = 320.0;
+const EMOJI_PICKER_HEIGHT: f64 = 380.0;
+static EMOJI_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
 static APP_DARK: AtomicBool = AtomicBool::new(false);
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 static HUB_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -551,6 +555,157 @@ fn notifications_pane_script() -> String {
         "window.__CF_VIEW__ = \"messages-notifications\";{}",
         theme_bootstrap()
     )
+}
+
+fn emoji_picker_pane_script() -> String {
+    format!(
+        "window.__CF_VIEW__ = \"messages-emoji\";{}",
+        theme_bootstrap()
+    )
+}
+
+fn emoji_target_model_id() -> &'static Mutex<Option<String>> {
+    static TARGET: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
+    TARGET.get_or_init(|| Mutex::new(None))
+}
+
+pub fn hide_emoji_picker(app: &AppHandle) {
+    EMOJI_PICKER_OPEN.store(false, Ordering::SeqCst);
+    *emoji_target_model_id()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = None;
+    if let Some(view) = app.get_webview(MESSAGES_EMOJI_LABEL) {
+        let _ = view.hide();
+    }
+}
+
+pub fn set_emoji_picker_open(
+    app: &AppHandle,
+    open: bool,
+    toggle: bool,
+    model_id: Option<String>,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<bool, String> {
+    if !open {
+        hide_emoji_picker(app);
+        return Ok(false);
+    }
+
+    let state = messages_hub_state()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let target_id = model_id
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| state.active_model_id.clone());
+    let Some(target_id) = target_id else {
+        hide_emoji_picker(app);
+        return Ok(false);
+    };
+
+    let current_target = emoji_target_model_id()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if toggle
+        && EMOJI_PICKER_OPEN.load(Ordering::SeqCst)
+        && current_target.as_deref() == Some(target_id.as_str())
+    {
+        hide_emoji_picker(app);
+        return Ok(false);
+    }
+
+    let Some(window) = app.get_window(MESSAGES_WINDOW_LABEL) else {
+        return Ok(false);
+    };
+    let size = window.inner_size().map_err(|err| err.to_string())?;
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let logical_w = size.width as f64 / scale;
+    let logical_h = size.height as f64 / scale;
+    let Some(panes) = message_panes(
+        logical_w,
+        logical_h,
+        state.bar_placement,
+        state.insights_open,
+        state.notifications_open,
+    ) else {
+        return Ok(false);
+    };
+
+    let picker_w = EMOJI_PICKER_WIDTH.min((panes.chat_width - 16.0).max(240.0));
+    let picker_h = EMOJI_PICKER_HEIGHT.min((panes.chat_height - 16.0).max(240.0));
+    let raw_x = panes.chat_x + anchor_x.unwrap_or(16.0);
+    let max_x = (panes.chat_x + panes.chat_width - picker_w - 8.0).max(panes.chat_x + 8.0);
+    let x = raw_x.clamp(panes.chat_x + 8.0, max_x);
+
+    let anchor_top = panes.chat_y + anchor_y.unwrap_or(panes.chat_height - 56.0);
+    let preferred_y = anchor_top - picker_h - 8.0;
+    let min_y = panes.chat_y + 8.0;
+    let max_y = (panes.chat_y + panes.chat_height - picker_h - 8.0).max(min_y);
+    let y = if preferred_y >= min_y {
+        preferred_y.min(max_y)
+    } else {
+        (anchor_top + 40.0).clamp(min_y, max_y)
+    };
+
+    let emoji_view = if let Some(existing) = app.get_webview(MESSAGES_EMOJI_LABEL) {
+        existing
+    } else {
+        let builder = tauri::webview::WebviewBuilder::new(
+            MESSAGES_EMOJI_LABEL,
+            WebviewUrl::App("index.html".into()),
+        )
+        .background_color(if APP_DARK.load(Ordering::SeqCst) {
+            tauri::window::Color(24, 24, 22, 255)
+        } else {
+            tauri::window::Color(250, 248, 244, 255)
+        })
+        .initialization_script(emoji_picker_pane_script());
+        #[cfg(target_os = "windows")]
+        let builder = builder.additional_browser_args(APP_WEBVIEW_ARGS);
+        window
+            .add_child(
+                builder,
+                tauri::LogicalPosition::new(x, y),
+                tauri::LogicalSize::new(picker_w, picker_h),
+            )
+            .map_err(|err| err.to_string())?
+    };
+
+    *emoji_target_model_id()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(target_id);
+    EMOJI_PICKER_OPEN.store(true, Ordering::SeqCst);
+    place_webview(&emoji_view, x, y, picker_w, picker_h);
+    let _ = emoji_view.set_focus();
+    Ok(true)
+}
+
+pub fn insert_chat_emoji(app: &AppHandle, emoji: &str) -> Result<(), String> {
+    if emoji.is_empty() || emoji.len() > 64 {
+        return Ok(());
+    }
+    let target_id = emoji_target_model_id()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+        .or_else(|| {
+            messages_hub_state()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .active_model_id
+                .clone()
+        });
+    let Some(model_id) = target_id else {
+        return Ok(());
+    };
+    let Some(of_view) = app.get_webview(&messages_of_label(&model_id)) else {
+        return Ok(());
+    };
+    let emoji_json = serde_json::to_string(emoji).map_err(|err| err.to_string())?;
+    let js = format!("window.__CF_INSERT_CHAT_EMOJI && window.__CF_INSERT_CHAT_EMOJI({emoji_json});");
+    of_view.eval(&js).map_err(|err| err.to_string())
 }
 
 async fn emit_tabs_changed(app: &AppHandle) {
@@ -1801,6 +1956,7 @@ pub async fn select_message_tab(
             .unwrap_or_else(|poison| poison.into_inner());
         state.active_model_id = Some(model_id.to_owned());
     }
+    hide_emoji_picker(app);
     update_hub_title(app, store, Some(model_id)).await;
     layout_messages_hub(app);
     if let Some(window) = app.get_window(MESSAGES_WINDOW_LABEL) {
@@ -1819,6 +1975,7 @@ pub async fn close_message_tab(
     store: Option<&SupabaseStore>,
     model_id: &str,
 ) -> Result<(), String> {
+    hide_emoji_picker(app);
     if let Some(of_view) = app.get_webview(&messages_of_label(model_id)) {
         park_of_webview(&of_view);
     }
@@ -1994,6 +2151,7 @@ fn ensure_hub_window(
                 if let Some(notifs_view) = app_for_events.get_webview(MESSAGES_NOTIFS_LABEL) {
                     let _ = notifs_view.hide();
                 }
+                hide_emoji_picker(&app_for_events);
                 for id in removed_ids {
                     if let Some(of_view) = app_for_events.get_webview(&messages_of_label(&id)) {
                         park_of_webview(&of_view);
@@ -2008,8 +2166,14 @@ fn ensure_hub_window(
                 let _ = app_for_events.emit("models-changed", ());
                 false
             }
-            tauri::WindowEvent::Resized(size) => size.width > 0 && size.height > 0,
-            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => true,
+            tauri::WindowEvent::Resized(size) => {
+                hide_emoji_picker(&app_for_events);
+                size.width > 0 && size.height > 0
+            }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                hide_emoji_picker(&app_for_events);
+                true
+            }
             _ => false,
         };
         if relayout && !layout_queued.swap(true, Ordering::AcqRel) {
@@ -2247,6 +2411,7 @@ pub async fn open_messages(
         }
     }
 
+    hide_emoji_picker(app);
     update_hub_title(app, store, Some(model_id)).await;
     spawn_reader(app.clone(), of_label.clone(), model_id.to_owned());
     schedule_session_sync(app, model_id.to_owned(), of_label.clone());
@@ -5236,7 +5401,6 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     }}, 100);
   }}
 
-  const CHAT_EMOJIS = ["😀","😂","🥰","😍","😘","😉","😊","🔥","❤️","💋","👍","🙏","😭","🤔","😏","🎉","✨","💯","🌹","😈","😎","🤗"];
   function findSendButton() {{
     const buttons = document.querySelectorAll("button, [role='button']");
     for (const btn of buttons) {{
@@ -5274,6 +5438,18 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     }} catch (error) {{}}
     target.dispatchEvent(new InputEvent("input", {{ bubbles: true, data: emoji, inputType: "insertText" }}));
   }}
+  window.__CF_INSERT_CHAT_EMOJI = insertChatEmoji;
+  if (!window.__CF_EMOJI_OUTSIDE_BOUND) {{
+    window.__CF_EMOJI_OUTSIDE_BOUND = true;
+    document.addEventListener("mousedown", (event) => {{
+      const target = event.target;
+      if (target && target.closest && target.closest("#cf-emoji-dock")) return;
+      const internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === "function") {{
+        internals.invoke("set_emoji_picker_open", {{ open: false }}).catch(() => undefined);
+      }}
+    }}, true);
+  }}
   function mountChatEmoji() {{
     const send = findSendButton();
     const existing = document.getElementById("cf-emoji-dock");
@@ -5294,30 +5470,21 @@ fn capture_script(model_id: &str, stay_in_chats: bool, creator_of_id: Option<&st
     toggle.title = "Emojis";
     toggle.setAttribute("aria-label", "Insertar emoji");
     toggle.style.cssText = "width:32px;height:32px;border:1px solid #c5d4f5;border-radius:8px;background:#e8f0ff;font-size:18px;line-height:30px;cursor:pointer;padding:0;";
-    const panel = document.createElement("div");
-    panel.style.cssText = "display:none;position:absolute;bottom:38px;left:0;width:228px;padding:8px;border-radius:12px;background:#111827;box-shadow:0 10px 24px rgba(0,0,0,.32);";
-    for (const emoji of CHAT_EMOJIS) {{
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = emoji;
-      button.style.cssText = "width:32px;height:32px;border:0;border-radius:8px;background:transparent;font-size:18px;cursor:pointer;";
-      button.addEventListener("mousedown", (event) => event.preventDefault());
-      button.addEventListener("click", (event) => {{
-        event.preventDefault();
-        event.stopPropagation();
-        insertChatEmoji(emoji);
-      }});
-      panel.appendChild(button);
-    }}
     toggle.addEventListener("mousedown", (event) => event.preventDefault());
     toggle.addEventListener("click", (event) => {{
       event.preventDefault();
       event.stopPropagation();
-      panel.style.display = panel.style.display === "none" ? "grid" : "none";
+      const internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.invoke !== "function") return;
+      const rect = toggle.getBoundingClientRect();
+      internals.invoke("set_emoji_picker_open", {{
+        open: true,
+        toggle: true,
+        modelId: modelId,
+        anchorX: rect.left,
+        anchorY: rect.top,
+      }}).catch(() => undefined);
     }});
-    panel.style.gridTemplateColumns = "repeat(6, 32px)";
-    panel.style.gap = "4px";
-    dock.appendChild(panel);
     dock.appendChild(toggle);
     bar.insertBefore(dock, bar.firstChild);
   }}
